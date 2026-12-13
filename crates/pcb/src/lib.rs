@@ -283,6 +283,22 @@ impl PcbDesign {
         ids
     }
 
+    /// Declared and assigned net ids available to interactive routing.
+    ///
+    /// Declared nets retain their declaration order; any additional nets used
+    /// only by existing copper are appended in the same deterministic order as
+    /// [`PcbDesign::net_ids`]. The nil UUID is omitted.
+    pub fn routable_net_ids(&self) -> Vec<uuid::Uuid> {
+        let mut ids: Vec<uuid::Uuid> =
+            self.nets.iter().map(|net| net.id).filter(|id| !id.is_nil()).collect();
+        for id in self.net_ids() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// Top copper layer, which is where surface-mount pads live.
     pub(crate) fn top_copper_layer(&self) -> Option<u16> {
         self.copper_layer_ids().first().copied()

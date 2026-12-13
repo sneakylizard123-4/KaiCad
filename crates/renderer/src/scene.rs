@@ -6,16 +6,35 @@ use crate::framebuffer::pixel_count;
 use crate::{Camera, Color, Framebuffer, RendererError, ViewMode};
 
 const BOARD_THICKNESS: f64 = 1.6;
-const BACKGROUND: Color = Color::rgb(10, 13, 19);
-const BOARD_FILL: Color = Color::rgb(19, 79, 46);
-const BOARD_EDGE: Color = Color::rgb(151, 214, 172);
-const COPPER_TOP: Color = Color::rgb(232, 145, 51);
-const COPPER_BOTTOM: Color = Color::rgb(74, 139, 231);
-const COPPER_INNER_A: Color = Color::rgb(183, 82, 190);
-const COPPER_INNER_B: Color = Color::rgb(73, 190, 151);
-const PAD_COPPER: Color = Color::rgb(225, 187, 80);
-const VIA_COPPER: Color = Color::rgb(221, 196, 117);
-const DRILL: Color = Color::rgb(28, 24, 17);
+
+// KiCad 10 "KiCad Default" PCB colours, taken from the `board` section of
+// ~/.config/kicad/10.0/colors/user.json. The canvas and the unfilled board
+// area are both the near-black PCB background, as in KiCad's 2D board view.
+const BACKGROUND: Color = Color::rgb(0, 16, 35);
+const BOARD_FILL: Color = BACKGROUND;
+const BOARD_EDGE: Color = Color::rgb(208, 210, 205);
+const COPPER_TOP: Color = Color::rgb(200, 52, 52);
+const COPPER_BOTTOM: Color = Color::rgb(77, 127, 196);
+/// KiCad's inner-copper colours (`copper.in1` through `copper.in8`), cycled
+/// when a board has more than eight inner layers.
+const COPPER_INNER: [Color; 8] = [
+    Color::rgb(127, 200, 127),
+    Color::rgb(206, 125, 44),
+    Color::rgb(79, 203, 203),
+    Color::rgb(219, 98, 139),
+    Color::rgb(167, 165, 198),
+    Color::rgb(40, 204, 217),
+    Color::rgb(232, 178, 167),
+    Color::rgb(242, 237, 161),
+];
+/// `pad_plated_hole`; pads have no layer in [`pcb::footprint::PadPosition`],
+/// so the renderer always draws them in KiCad's plated-hole gold.
+const PAD_COPPER: Color = Color::rgb(194, 194, 0);
+/// `via_hole`. KiCad draws a via's annular ring in the copper layer colour and
+/// its hole in this gold; the simplified renderer has no per-layer ring, so it
+/// uses the gold for the ring and shows the board background through the drill.
+const VIA_COPPER: Color = Color::rgb(227, 183, 46);
+const DRILL: Color = BACKGROUND;
 
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
@@ -39,22 +58,22 @@ pub(crate) fn render_pcb(
     board_view: crate::BoardView,
 ) -> Result<(), RendererError> {
     match view {
-        ViewMode::TwoD => render_2d(design, framebuffer, board_view),
-        ViewMode::ThreeD => render_3d(design, framebuffer, depth, camera),
+        ViewMode::TwoD => render_2d(design, framebuffer, &board_view),
+        ViewMode::ThreeD => render_3d(design, framebuffer, depth, camera, &board_view),
     }
 }
 
 fn render_2d(
     design: &PcbDesign,
     framebuffer: &mut Framebuffer,
-    board_view: crate::BoardView,
+    board_view: &crate::BoardView,
 ) -> Result<(), RendererError> {
     framebuffer.clear(BACKGROUND);
     let transform = crate::BoardTransform::for_view(
         design,
         framebuffer.width(),
         framebuffer.height(),
-        board_view,
+        board_view.clone(),
     )?;
     let scale = transform.scale();
     let map = |point: (f64, f64)| {
@@ -69,7 +88,9 @@ fn render_2d(
     let copper = copper_layers(design);
     for layer in copper.iter().rev() {
         let colour = copper_colour(design, *layer);
-        for track in design.tracks.iter().filter(|track| track.layer == *layer) {
+        for track in design.tracks.iter().filter(|track| {
+            track.layer == *layer && layer_visible(&board_view.visible_layers, track.layer)
+        }) {
             if !track.width.is_finite() || track.width <= 0.0 {
                 continue;
             }
@@ -86,12 +107,17 @@ fn render_2d(
         }
     }
 
+    // Pads have no layer in `PadPosition`, so they stay visible regardless of
+    // `visible_layers`; hiding a copper layer does not hide its pads.
     for pad in pad_shapes(design) {
         let corners: Vec<(f64, f64)> = pad.corners.iter().copied().map(map).collect();
         fill_polygon(framebuffer, &corners, PAD_COPPER);
     }
 
     for via in &design.vias {
+        if !via_visible(design, via, &board_view.visible_layers) {
+            continue;
+        }
         if !via.position.x.is_finite()
             || !via.position.y.is_finite()
             || !via.diameter.is_finite()
@@ -125,6 +151,7 @@ fn render_3d(
     framebuffer: &mut Framebuffer,
     depth: &mut [f64],
     camera: &Camera,
+    board_view: &crate::BoardView,
 ) -> Result<(), RendererError> {
     let pixel_count = pixel_count(framebuffer.width(), framebuffer.height())
         .ok_or_else(|| RendererError::InvalidConfig("framebuffer has no pixels".to_string()))?;
@@ -141,6 +168,9 @@ fn render_3d(
     let mut faces = Vec::new();
     add_board(&mut faces, design);
     for track in &design.tracks {
+        if !layer_visible(&board_view.visible_layers, track.layer) {
+            continue;
+        }
         if !track.width.is_finite() || track.width <= 0.0 {
             continue;
         }
@@ -161,6 +191,9 @@ fn render_3d(
         add_quad(&mut faces, quad, PAD_COPPER);
     }
     for via in &design.vias {
+        if !via_visible(design, via, &board_view.visible_layers) {
+            continue;
+        }
         if !via.position.x.is_finite()
             || !via.position.y.is_finite()
             || !via.diameter.is_finite()
@@ -232,14 +265,39 @@ fn copper_layers(design: &PcbDesign) -> Vec<u16> {
     layers
 }
 
+fn layer_visible(visible_layers: &[u16], layer: u16) -> bool {
+    visible_layers.is_empty() || visible_layers.contains(&layer)
+}
+
+/// Whether a via's copper span intersects `visible_layers`.
+///
+/// An empty list means every layer is visible. `Via` stores only its start and
+/// end layer ids, so the intermediate copper layers are derived from the
+/// board's stackup order. If either endpoint is not a copper layer in the
+/// stackup, only the two stored endpoints are checked.
+fn via_visible(design: &PcbDesign, via: &pcb::Via, visible_layers: &[u16]) -> bool {
+    if visible_layers.is_empty() {
+        return true;
+    }
+    let copper = copper_layers(design);
+    let start = copper.iter().position(|id| *id == via.layer_start);
+    let end = copper.iter().position(|id| *id == via.layer_end);
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            let (first, last) = if start <= end { (start, end) } else { (end, start) };
+            copper[first..=last].iter().any(|id| visible_layers.contains(id))
+        }
+        _ => visible_layers.contains(&via.layer_start) || visible_layers.contains(&via.layer_end),
+    }
+}
+
 fn copper_colour(design: &PcbDesign, layer: u16) -> Color {
     let layers = copper_layers(design);
     match layers.iter().position(|id| *id == layer) {
-        Some(0) if layers.len() == 1 => COPPER_TOP,
         Some(0) => COPPER_TOP,
         Some(index) if index + 1 == layers.len() => COPPER_BOTTOM,
-        Some(index) if index % 2 == 0 => COPPER_INNER_A,
-        _ => COPPER_INNER_B,
+        Some(index) => COPPER_INNER[(index - 1) % COPPER_INNER.len()],
+        None => COPPER_TOP,
     }
 }
 
@@ -703,4 +761,135 @@ fn normalize(vector: [f64; 3]) -> Option<[f64; 3]> {
         return None;
     }
     Some([vector[0] / length, vector[1] / length, vector[2] / length])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BoardTransform, BoardView, Renderer, RendererConfig, WindowConfig};
+    use core::{LayerKind, PcbLayer, Point, Stackup};
+
+    const WIDTH: u32 = 160;
+    const HEIGHT: u32 = 120;
+
+    /// A blank two-layer board with one horizontal F.Cu track and one
+    /// horizontal B.Cu track. There are no pads or vias, so a pixel probe at
+    /// either track only sees that track (or the board background).
+    fn two_layer_design() -> PcbDesign {
+        PcbDesign {
+            outline: core::PcbOutline::rectangle(20.0, 16.0),
+            layers: vec![
+                PcbLayer::new(0, "F.Cu", LayerKind::Copper),
+                PcbLayer::new(1, "B.Cu", LayerKind::Copper),
+            ],
+            stackup: Stackup { layers: vec![0, 1] },
+            tracks: vec![
+                pcb::Track {
+                    layer: 0,
+                    width: 0.6,
+                    path: vec![Point::new(3.0, 12.0), Point::new(17.0, 12.0)],
+                    ..pcb::Track::default()
+                },
+                pcb::Track {
+                    layer: 1,
+                    width: 0.6,
+                    path: vec![Point::new(3.0, 4.0), Point::new(17.0, 4.0)],
+                    ..pcb::Track::default()
+                },
+            ],
+            ..PcbDesign::default()
+        }
+    }
+
+    fn render(design: &PcbDesign, view: &BoardView) -> Renderer {
+        let mut renderer = Renderer::new(RendererConfig {
+            window: WindowConfig::new("palette-test", WIDTH, HEIGHT),
+            ..RendererConfig::default()
+        })
+        .expect("test renderer");
+        renderer.render_pcb_view(design, view.clone()).expect("2D render");
+        renderer
+    }
+
+    fn probe(
+        design: &PcbDesign,
+        view: &BoardView,
+        renderer: &Renderer,
+        board: (f64, f64),
+    ) -> Color {
+        let transform =
+            BoardTransform::for_view(design, WIDTH, HEIGHT, view.clone()).expect("board transform");
+        let [x, y] = transform.board_to_pixel(board.0, board.1);
+        renderer
+            .framebuffer()
+            .pixel(x.round() as u32, y.round() as u32)
+            .expect("probe pixel is inside the image")
+    }
+
+    fn has_colour(renderer: &Renderer, colour: Color) -> bool {
+        renderer
+            .framebuffer()
+            .pixels()
+            .chunks_exact(4)
+            .any(|pixel| pixel[0] == colour.r && pixel[1] == colour.g && pixel[2] == colour.b)
+    }
+
+    #[test]
+    fn two_d_draws_front_and_back_copper_in_kicad_colours() {
+        let design = two_layer_design();
+        let view = BoardView::default();
+        let renderer = render(&design, &view);
+
+        assert_eq!(COPPER_TOP, Color::rgb(200, 52, 52));
+        assert_eq!(COPPER_BOTTOM, Color::rgb(77, 127, 196));
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 12.0)), COPPER_TOP);
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 4.0)), COPPER_BOTTOM);
+    }
+
+    #[test]
+    fn hiding_front_copper_removes_its_tracks_and_keeps_back_copper() {
+        let design = two_layer_design();
+        let view = BoardView { visible_layers: vec![1], ..BoardView::default() };
+        let renderer = render(&design, &view);
+
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 12.0)), BACKGROUND);
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 4.0)), COPPER_BOTTOM);
+        assert!(!has_colour(&renderer, COPPER_TOP), "hidden F.Cu should draw no red pixels");
+    }
+
+    #[test]
+    fn empty_visible_layers_shows_every_copper_layer() {
+        let design = two_layer_design();
+        let view = BoardView { visible_layers: Vec::new(), ..BoardView::default() };
+        let renderer = render(&design, &view);
+
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 12.0)), COPPER_TOP);
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 4.0)), COPPER_BOTTOM);
+    }
+
+    #[test]
+    fn via_is_visible_when_any_layer_in_its_span_is_visible() {
+        let mut design = two_layer_design();
+        design.tracks.clear();
+        design.vias = vec![pcb::Via {
+            position: Point::new(10.0, 8.0),
+            layer_start: 0,
+            layer_end: 1,
+            diameter: 1.2,
+            drill: 0.5,
+            ..pcb::Via::default()
+        }];
+
+        let all = BoardView::default();
+        assert!(has_colour(&render(&design, &all), VIA_COPPER));
+
+        let back_only = BoardView { visible_layers: vec![1], ..BoardView::default() };
+        assert!(
+            has_colour(&render(&design, &back_only), VIA_COPPER),
+            "a through via touches B.Cu even when F.Cu is hidden"
+        );
+
+        let unrelated = BoardView { visible_layers: vec![7], ..BoardView::default() };
+        assert!(!has_colour(&render(&design, &unrelated), VIA_COPPER));
+    }
 }

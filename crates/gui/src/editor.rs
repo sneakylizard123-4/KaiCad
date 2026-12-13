@@ -126,6 +126,26 @@ impl fmt::Display for RouteEditError {
 
 impl std::error::Error for RouteEditError {}
 
+/// Why a board-local net could not be created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetEditError {
+    /// Net names must contain a non-whitespace character.
+    EmptyName,
+    /// A declared net already has this exact name.
+    DuplicateName(String),
+}
+
+impl fmt::Display for NetEditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => write!(formatter, "enter a non-empty net name"),
+            Self::DuplicateName(name) => write!(formatter, "net `{name}` already exists"),
+        }
+    }
+}
+
+impl std::error::Error for NetEditError {}
+
 impl From<RouteError> for RouteEditError {
     fn from(error: RouteError) -> Self {
         Self::Route(error)
@@ -245,6 +265,33 @@ impl TrackEditor {
         self.width = width;
         self.pending_start = None;
         true
+    }
+
+    /// Set the routing grid in millimetres. Invalid pitches are ignored.
+    pub fn set_grid(&mut self, pitch_mm: f64) -> bool {
+        if !pitch_mm.is_finite() || pitch_mm <= 0.0 {
+            return false;
+        }
+        self.config.grid = pitch_mm;
+        self.pending_start = None;
+        true
+    }
+
+    /// Create and select a declared board-local net as one undoable edit.
+    pub fn create_net(&mut self, design: &mut PcbDesign, name: &str) -> Result<Uuid, NetEditError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(NetEditError::EmptyName);
+        }
+        if design.nets.iter().any(|net| net.name == name) {
+            return Err(NetEditError::DuplicateName(name.to_string()));
+        }
+        let before = design.clone();
+        let id = Uuid::new_v4();
+        design.nets.push(pcb::PcbNet { id, name: name.to_string() });
+        self.record_edit(before);
+        self.set_net(id);
+        Ok(id)
     }
 
     /// Set the first endpoint of a route.

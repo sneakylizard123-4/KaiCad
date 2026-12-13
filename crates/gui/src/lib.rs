@@ -17,8 +17,11 @@ mod app;
 mod demo;
 mod document;
 mod editor;
+pub mod icons;
 mod launcher;
 mod schematic;
+pub mod theme;
+pub mod workspace;
 
 pub use app::{
     MAX_VIEWPORT_SIDE, Notice, NoticeKind, StudioApp, StudioState, StudioTool, viewport_size,

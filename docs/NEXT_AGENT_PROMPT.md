@@ -9,7 +9,8 @@ the foundation release-readiness audit**. Do not add dynamic plugin execution
 or new engineering engines.
 
 This brief is release hardening, not the full-KiCad replacement program. The
-current Studio shell starts at a document launcher with session-only recents
+current Studio shell starts at a KiCad Project Manager-style launcher with
+filtered, session-only recents and compact dark editor toolbars/docks
 (command-line document paths still open an editor directly), has track routing, and the CLI
 can convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro`
 files, including semantic zones/arcs/graphics/keepouts, project DRC rules and
@@ -23,7 +24,7 @@ document fully before writing code.
 ## 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 427 passing, 0 failing
+- **Tests:** 454 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later
@@ -64,14 +65,15 @@ find requirements, plans and historical records under `docs/`.
 - A post-Phase-2 `gui` crate adds KaiCad Studio: a native eframe window with
   native `.kicad_pcb` open/save (JSON optional), a software-rendered 2D/3D
   viewport with 2D wheel zoom, drag panning and fit-to-board, layer/footprint
-  inspection, DRC and undoable click-to-route track editing with DRC preflight.
+  inspection, configurable grid/copper-layer visibility, named board-local nets,
+  DRC location focus and undoable click-to-route track editing with DRC preflight.
   A Select tool highlights footprints, tracks and vias; arrow keys nudge by
   0.5 mm, `Ctrl+R` rotates a footprint, `F` flips it between board sides and
   `Del` deletes it, all through the shared undo history. A second workspace
   opens/saves `.kicad_sch`, draws the supported schematic model on a pan/zoom
-  canvas, selects component placeholders and root-sheet wires by UUID, edits
-  existing Value/Footprint fields, deletes wires and captures two-point wires
-  with shared undo/redo. Footprint placement from a library, schematic symbol
+  canvas, selects/deletes component placeholders and supported root-sheet objects
+  by UUID, edits existing Value/Footprint fields and places two-point wires,
+  junctions, no-connects and local/global labels with shared undo/redo. Footprint placement from a library, schematic symbol
   graphics/placement, component deletion, Reference editing and cross-probing
   are not implemented.
 - `kicad-parser` imports/exports the documented `.kicad_pcb` subset with
@@ -144,8 +146,9 @@ Add `docs/USER_GUIDE.md` covering:
 - Discovery, registration, listing, showing, enabling and disabling plugins.
 - The default `kaicad.db` location and how `--db` changes it.
 - What "enabled" means: registry state only; no code is executed.
-- Current limitations: the GUI supports 2D zoom/pan, track routing, schematic
-  wire capture and selection/nudge/rotate/flip/delete of existing board objects
+- Current limitations: the GUI supports 2D zoom/pan, grid/layer visibility,
+  named-net track routing, schematic object placement and selection/nudge/rotate/
+  flip/delete of existing board objects
   but not footprint placement from a library, pad/via editing, schematic symbol
   graphics or symbol/label placement; no Vulkan GPU backend (a headless
   software renderer is available); `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/
@@ -195,7 +198,7 @@ Add `docs/RELEASE.md` with a beta checklist that records, at minimum:
 The checklist must distinguish verified items from deferred ones; do not mark
 future work complete.
 
-### 3.5 Tests (target: 12–16 new tests, at least 427 total)
+### 3.5 Tests (target: 12–16 new tests, at least 454 total)
 
 Cover at least:
 
@@ -221,7 +224,7 @@ Cover at least:
 - [ ] `docs/USER_GUIDE.md` and `docs/RELEASE.md` exist and are linked.
 - [ ] Benchmarks compile and are documented.
 - [ ] Existing 415 tests still pass.
-- [ ] Test count rises to at least 427, all passing.
+- [ ] Test count rises to at least 454, all passing.
 - [ ] No plugin code is loaded or executed.
 - [ ] Clippy, fmt, strict rustdoc, links, examples and release build pass.
 - [ ] Documentation updated (§5).

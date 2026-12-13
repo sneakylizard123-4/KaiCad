@@ -29,6 +29,8 @@ pub const SCHEMATIC_ZOOM_STEP: f64 = 1.25;
 pub const WIRE_GRID: f64 = 1.27;
 /// Maximum number of schematic snapshots retained for undo.
 pub const MAX_SCHEMATIC_HISTORY: usize = 64;
+/// Maximum number of characters accepted in a placed net label name.
+pub const LABEL_NAME_MAX_LEN: usize = 128;
 /// Placeholder component body width in schematic millimetres.
 pub(crate) const COMPONENT_WIDTH: f64 = 6.35;
 /// Placeholder component body height in schematic millimetres.
@@ -41,6 +43,14 @@ pub enum SchematicTool {
     Select,
     /// Capture two grid-snapped wire endpoints.
     Wire,
+    /// Place a junction on the grid.
+    Junction,
+    /// Place a no-connect marker on the grid.
+    NoConnect,
+    /// Place a local net label on the grid.
+    LocalLabel,
+    /// Place a global net label on the grid.
+    GlobalLabel,
 }
 
 /// Selected root-sheet object, identified independently of list positions.
@@ -50,6 +60,12 @@ pub enum SchematicSelection {
     Component(Uuid),
     /// A wire on the active root sheet.
     Wire(Uuid),
+    /// A junction on the active root sheet.
+    Junction(Uuid),
+    /// A no-connect marker on the active root sheet.
+    NoConnect(Uuid),
+    /// A net label on the active root sheet.
+    Label(Uuid),
 }
 
 /// What a schematic click did.
@@ -82,6 +98,17 @@ pub enum SchematicEditError {
     ComponentDeletionUnsupported,
     /// The selected wire is not on the root sheet.
     MissingWire,
+    /// The selected junction is not on the root sheet.
+    MissingJunction,
+    /// The selected no-connect marker is not on the root sheet.
+    MissingNoConnect,
+    /// The selected label is not on the root sheet.
+    MissingLabel,
+    /// A label name was empty after trimming, or longer than
+    /// `LABEL_NAME_MAX_LEN` characters.
+    InvalidLabelName,
+    /// The requested label type has no toolbar placement tool (hierarchical or power).
+    UnsupportedLabelType,
 }
 
 impl fmt::Display for SchematicEditError {
@@ -102,6 +129,20 @@ impl fmt::Display for SchematicEditError {
                 "component deletion is deferred until reference instance records are editable"
             ),
             Self::MissingWire => write!(formatter, "the selected wire is not on the root sheet"),
+            Self::MissingJunction => {
+                write!(formatter, "the selected junction is not on the root sheet")
+            }
+            Self::MissingNoConnect => {
+                write!(formatter, "the selected no-connect is not on the root sheet")
+            }
+            Self::MissingLabel => write!(formatter, "the selected label is not on the root sheet"),
+            Self::InvalidLabelName => write!(
+                formatter,
+                "the label name must be nonempty and at most {LABEL_NAME_MAX_LEN} characters"
+            ),
+            Self::UnsupportedLabelType => {
+                write!(formatter, "only local and global labels can be placed from the toolbar")
+            }
         }
     }
 }
@@ -358,7 +399,7 @@ impl SchematicDocument {
 
     /// Current 2D zoom and pan.
     pub fn view(&self) -> BoardView {
-        self.view
+        self.view.clone()
     }
 
     /// Whether the schematic has unsaved wire edits.
@@ -413,7 +454,8 @@ impl SchematicDocument {
         let Some(fit) = SchematicTransform::for_data(&self.data, size[0], size[1]) else {
             return false;
         };
-        let Some(current) = SchematicTransform::for_view(&self.data, size[0], size[1], self.view)
+        let Some(current) =
+            SchematicTransform::for_view(&self.data, size[0], size[1], self.view.clone())
         else {
             return false;
         };
@@ -426,7 +468,8 @@ impl SchematicDocument {
         if !scale.is_finite() || scale <= 0.0 || center.iter().any(|value| !value.is_finite()) {
             return false;
         }
-        self.view = BoardView { center: Some(center), zoom };
+        self.view.center = Some(center);
+        self.view.zoom = zoom;
         true
     }
 
@@ -514,21 +557,46 @@ impl SchematicDocument {
         selection
     }
 
-    /// Delete the selected root-sheet wire as one undoable operation.
+    /// Delete the selected root-sheet wire, junction, no-connect or label as
+    /// one undoable operation.
     ///
     /// Component deletion deliberately remains unavailable because preserved
     /// KiCad reference-instance records must change along with placed symbols.
     pub fn delete_selected(&mut self) -> Result<SchematicSelection, SchematicEditError> {
         let selection = self.selection.ok_or(SchematicEditError::NoSelection)?;
-        let SchematicSelection::Wire(id) = selection else {
+        if matches!(selection, SchematicSelection::Component(_)) {
             return Err(SchematicEditError::ComponentDeletionUnsupported);
-        };
-        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
-        if !self.data.sheets[root].wires.iter().any(|wire| wire.id == id) {
-            return Err(SchematicEditError::MissingWire);
         }
+        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[root];
         let mut candidate = self.data.clone();
-        candidate.sheets[root].wires.retain(|wire| wire.id != id);
+        match selection {
+            SchematicSelection::Component(_) => unreachable!("component deletion rejected above"),
+            SchematicSelection::Wire(id) => {
+                if !sheet.wires.iter().any(|wire| wire.id == id) {
+                    return Err(SchematicEditError::MissingWire);
+                }
+                candidate.sheets[root].wires.retain(|wire| wire.id != id);
+            }
+            SchematicSelection::Junction(id) => {
+                if !sheet.junctions.iter().any(|junction| junction.id == id) {
+                    return Err(SchematicEditError::MissingJunction);
+                }
+                candidate.sheets[root].junctions.retain(|junction| junction.id != id);
+            }
+            SchematicSelection::NoConnect(id) => {
+                if !sheet.no_connects.iter().any(|no_connect| no_connect.id == id) {
+                    return Err(SchematicEditError::MissingNoConnect);
+                }
+                candidate.sheets[root].no_connects.retain(|no_connect| no_connect.id != id);
+            }
+            SchematicSelection::Label(id) => {
+                if !sheet.labels.iter().any(|label| label.id == id) {
+                    return Err(SchematicEditError::MissingLabel);
+                }
+                candidate.sheets[root].labels.retain(|label| label.id != id);
+            }
+        }
         self.commit_candidate(candidate);
         self.selection = None;
         Ok(selection)
@@ -656,6 +724,117 @@ impl SchematicDocument {
         self.pending_start = None;
     }
 
+    /// Place a grid-snapped junction on the root sheet as one undoable edit.
+    ///
+    /// The returned UUID is derived from the root-sheet id, the object kind,
+    /// the snapped position and the current junction count, so repeating the
+    /// same placement produces the same id.
+    pub fn place_junction(&mut self, point: Point) -> Result<Uuid, SchematicEditError> {
+        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let position = self.snap_wire_point(point)?;
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        let id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-junction|{}|{}|{}",
+                position.x,
+                position.y,
+                sheet.junctions.len()
+            )
+            .as_bytes(),
+        );
+        sheet.junctions.push(Junction { id, position, preserved: Vec::new() });
+        self.commit_candidate(candidate);
+        self.selection = None;
+        self.tool = SchematicTool::Junction;
+        Ok(id)
+    }
+
+    /// Place a grid-snapped no-connect marker on the root sheet as one
+    /// undoable edit.
+    ///
+    /// The returned UUID is derived from the root-sheet id, the object kind,
+    /// the snapped position and the current no-connect count.
+    pub fn place_no_connect(&mut self, point: Point) -> Result<Uuid, SchematicEditError> {
+        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let position = self.snap_wire_point(point)?;
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        let id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-no-connect|{}|{}|{}",
+                position.x,
+                position.y,
+                sheet.no_connects.len()
+            )
+            .as_bytes(),
+        );
+        sheet.no_connects.push(NoConnect { id, position, preserved: Vec::new() });
+        self.commit_candidate(candidate);
+        self.selection = None;
+        self.tool = SchematicTool::NoConnect;
+        Ok(id)
+    }
+
+    /// Place a grid-snapped local or global net label as one undoable edit.
+    ///
+    /// The name is trimmed and must contain between 1 and
+    /// `LABEL_NAME_MAX_LEN` characters. Hierarchical and power labels have
+    /// no placement tool and are rejected before any data changes. The
+    /// returned UUID is derived from the root-sheet id, the label kind, the
+    /// snapped position, the name and the current label count.
+    pub fn place_label(
+        &mut self,
+        point: Point,
+        label_type: LabelType,
+        name: &str,
+    ) -> Result<Uuid, SchematicEditError> {
+        let tool = match label_type {
+            LabelType::Local => SchematicTool::LocalLabel,
+            LabelType::Global => SchematicTool::GlobalLabel,
+            LabelType::Hierarchical | LabelType::Power => {
+                return Err(SchematicEditError::UnsupportedLabelType);
+            }
+        };
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > LABEL_NAME_MAX_LEN {
+            return Err(SchematicEditError::InvalidLabelName);
+        }
+        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let position = self.snap_wire_point(point)?;
+        let kind = match label_type {
+            LabelType::Local => "local",
+            LabelType::Global => "global",
+            LabelType::Hierarchical | LabelType::Power => unreachable!("validated label type"),
+        };
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        let id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-label|{kind}|{}|{}|{}|{}",
+                position.x,
+                position.y,
+                name,
+                sheet.labels.len()
+            )
+            .as_bytes(),
+        );
+        sheet.labels.push(Label {
+            id,
+            name: name.to_string(),
+            label_type,
+            position: LabelPosition { x: position.x, y: position.y, rotation: 0.0 },
+            preserved: Vec::new(),
+        });
+        self.commit_candidate(candidate);
+        self.selection = None;
+        self.tool = tool;
+        Ok(id)
+    }
+
     /// Restore the schematic before the most recent edit.
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo_stack.pop() else {
@@ -694,14 +873,50 @@ impl SchematicDocument {
             }
         }
         let root = self.root_sheet()?;
-        root.wires
-            .iter()
-            .find(|wire| {
-                wire.points
-                    .windows(2)
-                    .any(|points| point.distance_to_segment(&points[0], &points[1]) <= tolerance)
-            })
-            .map(|wire| SchematicSelection::Wire(wire.id))
+
+        let mut wire_hit: Option<(f64, Uuid)> = None;
+        for wire in &root.wires {
+            let distance = wire
+                .points
+                .windows(2)
+                .map(|points| point.distance_to_segment(&points[0], &points[1]))
+                .fold(f64::INFINITY, f64::min);
+            if distance <= tolerance
+                && wire_hit.is_none_or(|(best_distance, _)| distance < best_distance)
+            {
+                wire_hit = Some((distance, wire.id));
+            }
+        }
+        if let Some((_, id)) = wire_hit {
+            return Some(SchematicSelection::Wire(id));
+        }
+
+        let mut point_hit: Option<(f64, SchematicSelection)> = None;
+        for junction in &root.junctions {
+            consider_hit(
+                &mut point_hit,
+                tolerance,
+                point.distance_to(&junction.position),
+                SchematicSelection::Junction(junction.id),
+            );
+        }
+        for no_connect in &root.no_connects {
+            consider_hit(
+                &mut point_hit,
+                tolerance,
+                point.distance_to(&no_connect.position),
+                SchematicSelection::NoConnect(no_connect.id),
+            );
+        }
+        for label in &root.labels {
+            consider_hit(
+                &mut point_hit,
+                tolerance,
+                point.distance_to(&Point::new(label.position.x, label.position.y)),
+                SchematicSelection::Label(label.id),
+            );
+        }
+        point_hit.map(|(_, selection)| selection)
     }
 
     fn commit_candidate(&mut self, candidate: SchematicData) {
@@ -719,6 +934,15 @@ impl SchematicDocument {
             }
             SchematicSelection::Wire(id) => {
                 self.root_sheet().is_some_and(|root| root.wires.iter().any(|wire| wire.id == id))
+            }
+            SchematicSelection::Junction(id) => self
+                .root_sheet()
+                .is_some_and(|root| root.junctions.iter().any(|junction| junction.id == id)),
+            SchematicSelection::NoConnect(id) => self
+                .root_sheet()
+                .is_some_and(|root| root.no_connects.iter().any(|no_connect| no_connect.id == id)),
+            SchematicSelection::Label(id) => {
+                self.root_sheet().is_some_and(|root| root.labels.iter().any(|label| label.id == id))
             }
         });
     }
@@ -752,6 +976,17 @@ fn clamped_zoom(current: f64, factor: f64) -> Option<f64> {
 
 fn snap_point(point: Point, grid: f64) -> Point {
     Point::new((point.x / grid).round() * grid, (point.y / grid).round() * grid)
+}
+
+fn consider_hit(
+    best: &mut Option<(f64, SchematicSelection)>,
+    tolerance: f64,
+    distance: f64,
+    selection: SchematicSelection,
+) {
+    if distance <= tolerance && best.is_none_or(|(best_distance, _)| distance < best_distance) {
+        *best = Some((distance, selection));
+    }
 }
 
 fn push_bounded(stack: &mut Vec<SchematicData>, data: SchematicData) {
@@ -1121,7 +1356,7 @@ mod tests {
             &data,
             800.0,
             500.0,
-            BoardView { center: Some([40.0, 50.0]), zoom: 2.0 },
+            BoardView { center: Some([40.0, 50.0]), zoom: 2.0, ..BoardView::default() },
         )
         .expect("transform");
         for (x, y) in [(40.0, 50.0), (20.0, 20.0), (60.0, 50.0)] {
@@ -1164,5 +1399,297 @@ mod tests {
         assert!(document.pan(4.0, -2.0));
         assert!(document.view().center.is_some());
         assert!(!document.pan(f64::NAN, 0.0));
+    }
+
+    #[test]
+    fn junction_placement_snaps_is_deterministic_and_undoable() {
+        let mut document = SchematicDocument::empty();
+        let id = document.place_junction(Point::new(10.1, 9.9)).expect("junction");
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.junctions.len(), 1);
+        assert_eq!(root.junctions[0].id, id);
+        assert!((root.junctions[0].position.x - 10.16).abs() < 1e-9);
+        assert!((root.junctions[0].position.y - 10.16).abs() < 1e-9);
+        assert!(root.wires.is_empty());
+        assert!(root.no_connects.is_empty());
+        assert!(root.labels.is_empty());
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.dirty());
+        assert_eq!(document.tool(), SchematicTool::Junction);
+        assert_eq!(document.selection(), None);
+
+        assert!(document.undo());
+        assert!(document.can_redo());
+        assert!(document.root_sheet().expect("root").junctions.is_empty());
+        let replacement = document.place_junction(Point::new(10.1, 9.9)).expect("junction again");
+        assert_eq!(replacement, id);
+        assert!(!document.can_redo());
+        assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn no_connect_placement_snaps_is_deterministic_and_undoable() {
+        let mut document = SchematicDocument::empty();
+        let id = document.place_no_connect(Point::new(20.1, 19.9)).expect("no-connect");
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.no_connects.len(), 1);
+        assert_eq!(root.no_connects[0].id, id);
+        assert!((root.no_connects[0].position.x - 20.32).abs() < 1e-9);
+        assert!((root.no_connects[0].position.y - 20.32).abs() < 1e-9);
+        assert!(root.wires.is_empty());
+        assert!(root.junctions.is_empty());
+        assert!(root.labels.is_empty());
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.dirty());
+        assert_eq!(document.tool(), SchematicTool::NoConnect);
+        assert_eq!(document.selection(), None);
+
+        assert!(document.undo());
+        assert!(document.can_redo());
+        assert!(document.root_sheet().expect("root").no_connects.is_empty());
+        let replacement =
+            document.place_no_connect(Point::new(20.1, 19.9)).expect("no-connect again");
+        assert_eq!(replacement, id);
+        assert!(!document.can_redo());
+        assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn label_placement_trims_snaps_and_is_deterministic() {
+        let mut document = SchematicDocument::empty();
+        let id = document
+            .place_label(Point::new(20.1, 9.9), LabelType::Local, "  DATA  ")
+            .expect("label");
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.labels.len(), 1);
+        assert_eq!(root.labels[0].id, id);
+        assert_eq!(root.labels[0].name, "DATA");
+        assert!(matches!(root.labels[0].label_type, LabelType::Local));
+        assert!((root.labels[0].position.x - 20.32).abs() < 1e-9);
+        assert!((root.labels[0].position.y - 10.16).abs() < 1e-9);
+        assert_eq!(root.labels[0].position.rotation, 0.0);
+        assert!(root.wires.is_empty());
+        assert!(root.junctions.is_empty());
+        assert!(root.no_connects.is_empty());
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.dirty());
+        assert_eq!(document.tool(), SchematicTool::LocalLabel);
+        assert_eq!(document.selection(), None);
+
+        assert!(document.undo());
+        assert!(document.can_redo());
+        assert!(document.root_sheet().expect("root").labels.is_empty());
+        let replacement = document
+            .place_label(Point::new(20.1, 9.9), LabelType::Local, "DATA")
+            .expect("label again");
+        assert_eq!(replacement, id);
+        assert!(!document.can_redo());
+        assert_eq!(document.undo_len(), 1);
+
+        document.place_label(Point::new(30.0, 30.0), LabelType::Global, "GND").expect("global");
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.labels.len(), 2);
+        assert!(matches!(root.labels[1].label_type, LabelType::Global));
+        assert_eq!(document.tool(), SchematicTool::GlobalLabel);
+    }
+
+    #[test]
+    fn invalid_placements_are_atomic_and_bound_label_names() {
+        let mut document = SchematicDocument::empty();
+        for name in ["", "   ", "\t\n"] {
+            assert_eq!(
+                document.place_label(Point::new(10.0, 10.0), LabelType::Local, name),
+                Err(SchematicEditError::InvalidLabelName)
+            );
+        }
+        let too_long = "x".repeat(LABEL_NAME_MAX_LEN + 1);
+        assert_eq!(
+            document.place_label(Point::new(10.0, 10.0), LabelType::Global, &too_long),
+            Err(SchematicEditError::InvalidLabelName)
+        );
+        for label_type in [LabelType::Hierarchical, LabelType::Power] {
+            assert_eq!(
+                document.place_label(Point::new(10.0, 10.0), label_type, "GND"),
+                Err(SchematicEditError::UnsupportedLabelType)
+            );
+        }
+        assert_eq!(
+            document.place_label(Point::new(f64::NAN, 0.0), LabelType::Local, "A"),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(
+            document.place_junction(Point::new(f64::INFINITY, 0.0)),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(
+            document.place_no_connect(Point::new(0.0, f64::NEG_INFINITY)),
+            Err(SchematicEditError::InvalidPoint)
+        );
+
+        let root = document.root_sheet().expect("root");
+        assert!(root.labels.is_empty());
+        assert!(root.junctions.is_empty());
+        assert!(root.no_connects.is_empty());
+        assert!(root.wires.is_empty());
+        assert!(!document.can_undo());
+        assert!(!document.dirty());
+        assert_eq!(document.tool(), SchematicTool::Select);
+        assert_eq!(document.selection(), None);
+
+        let maximum = "x".repeat(LABEL_NAME_MAX_LEN);
+        document
+            .place_label(Point::new(10.16, 10.16), LabelType::Local, &maximum)
+            .expect("maximum length");
+        assert_eq!(
+            document.root_sheet().expect("root").labels[0].name.chars().count(),
+            LABEL_NAME_MAX_LEN
+        );
+    }
+
+    #[test]
+    fn junction_selection_deletion_undo_and_redo() {
+        let mut document = SchematicDocument::empty();
+        let id = document.place_junction(Point::new(10.16, 10.16)).expect("junction");
+        assert_eq!(
+            document.select_at(Point::new(10.3, 10.1), 0.5),
+            Some(SchematicSelection::Junction(id))
+        );
+
+        assert!(document.undo());
+        assert_eq!(document.selection(), None);
+        assert!(document.redo());
+        assert_eq!(document.selection(), None);
+
+        assert_eq!(
+            document.select_at(Point::new(10.3, 10.1), 0.5),
+            Some(SchematicSelection::Junction(id))
+        );
+        assert_eq!(document.delete_selected(), Ok(SchematicSelection::Junction(id)));
+        assert!(document.root_sheet().expect("root").junctions.is_empty());
+        assert_eq!(document.selection(), None);
+        assert_eq!(document.undo_len(), 2);
+
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").junctions.len(), 1);
+        assert!(document.redo());
+        assert!(document.root_sheet().expect("root").junctions.is_empty());
+    }
+
+    #[test]
+    fn no_connect_selection_deletion_undo_and_redo() {
+        let mut document = SchematicDocument::empty();
+        let id = document.place_no_connect(Point::new(15.24, 15.24)).expect("no-connect");
+        assert_eq!(
+            document.select_at(Point::new(15.4, 15.1), 0.5),
+            Some(SchematicSelection::NoConnect(id))
+        );
+        assert_eq!(document.delete_selected(), Ok(SchematicSelection::NoConnect(id)));
+        assert!(document.root_sheet().expect("root").no_connects.is_empty());
+        assert_eq!(document.selection(), None);
+        assert_eq!(document.undo_len(), 2);
+
+        assert!(document.undo());
+        assert_eq!(
+            document.root_sheet().expect("root").no_connects[0].id,
+            id,
+            "undo restores the no-connect"
+        );
+        assert!(document.redo());
+        assert!(document.root_sheet().expect("root").no_connects.is_empty());
+    }
+
+    #[test]
+    fn label_selection_deletion_undo_and_redo() {
+        let mut document = SchematicDocument::empty();
+        let id =
+            document.place_label(Point::new(25.4, 25.4), LabelType::Global, "SIG").expect("label");
+        assert_eq!(
+            document.select_at(Point::new(25.5, 25.3), 0.5),
+            Some(SchematicSelection::Label(id))
+        );
+        assert_eq!(document.delete_selected(), Ok(SchematicSelection::Label(id)));
+        assert!(document.root_sheet().expect("root").labels.is_empty());
+        assert_eq!(document.selection(), None);
+        assert_eq!(document.undo_len(), 2);
+
+        assert!(document.undo());
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.labels.len(), 1);
+        assert_eq!(root.labels[0].id, id);
+        assert_eq!(root.labels[0].name, "SIG");
+        assert!(document.redo());
+        assert!(document.root_sheet().expect("root").labels.is_empty());
+    }
+
+    #[test]
+    fn point_selection_prefers_the_nearest_object_and_wires_win() {
+        let mut document = SchematicDocument::empty();
+        let junction = document.place_junction(Point::new(10.16, 10.16)).expect("junction");
+        let no_connect = document.place_no_connect(Point::new(12.7, 10.16)).expect("no-connect");
+        let label =
+            document.place_label(Point::new(15.24, 10.16), LabelType::Local, "NET").expect("label");
+
+        assert_eq!(
+            document.select_at(Point::new(10.3, 10.16), 0.5),
+            Some(SchematicSelection::Junction(junction))
+        );
+        assert_eq!(
+            document.select_at(Point::new(12.8, 10.2), 0.5),
+            Some(SchematicSelection::NoConnect(no_connect))
+        );
+        assert_eq!(
+            document.select_at(Point::new(15.3, 10.1), 0.5),
+            Some(SchematicSelection::Label(label))
+        );
+        assert_eq!(document.select_at(Point::new(30.48, 30.48), 0.5), None);
+
+        document.begin_wire(Point::new(8.89, 10.16)).expect("start");
+        document.add_wire(Point::new(16.51, 10.16)).expect("wire");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        assert_eq!(
+            document.select_at(Point::new(10.16, 10.16), 0.5),
+            Some(SchematicSelection::Wire(wire_id)),
+            "wires outrank point objects"
+        );
+    }
+
+    #[test]
+    fn placements_preserve_existing_wires_and_components() {
+        let mut document = SchematicDocument::demo();
+        let original = document.data().clone();
+        let original_component = original.components[0].clone();
+
+        document.place_junction(Point::new(1.27, 1.27)).expect("junction");
+        document.place_no_connect(Point::new(2.54, 2.54)).expect("no-connect");
+        document
+            .place_label(Point::new(3.81, 3.81), LabelType::Local, "LOCAL")
+            .expect("local label");
+        document
+            .place_label(Point::new(5.08, 5.08), LabelType::Global, "GLOBAL")
+            .expect("global label");
+
+        assert_eq!(document.undo_len(), 4);
+        assert_eq!(document.tool(), SchematicTool::GlobalLabel);
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.wires.len(), original.sheets[0].wires.len());
+        for (current, before) in root.wires.iter().zip(&original.sheets[0].wires) {
+            assert_eq!(current.id, before.id);
+            assert_eq!(current.points, before.points);
+        }
+        assert_eq!(root.junctions.len(), original.sheets[0].junctions.len() + 1);
+        assert_eq!(root.no_connects.len(), original.sheets[0].no_connects.len() + 1);
+        assert_eq!(root.labels.len(), original.sheets[0].labels.len() + 2);
+        assert_eq!(root.labels.last().map(|label| label.name.as_str()), Some("GLOBAL"));
+
+        assert_eq!(document.data().components.len(), original.components.len());
+        let component = &document.data().components[0];
+        assert_eq!(component.id, original_component.id);
+        assert_eq!(component.reference_designator, original_component.reference_designator);
+        assert_eq!(component.placement.position, original_component.placement.position);
+        assert_eq!(component.properties.len(), original_component.properties.len());
+        for (current, before) in component.properties.iter().zip(&original_component.properties) {
+            assert_eq!(current.name, before.name);
+            assert_eq!(current.value, before.value);
+        }
     }
 }

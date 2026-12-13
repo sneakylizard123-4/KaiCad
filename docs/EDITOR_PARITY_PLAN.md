@@ -2,9 +2,10 @@
 
 ## Status and scope
 
-**Status:** M0 and the first M1 vertical slice are implemented and verified
-(427 workspace tests). M2 is the next schematic increment; a bounded standalone
-PCB slice can proceed in parallel. This plan does not claim KiCad feature parity.
+**Status:** M0, M1 and the bounded UI-1 visual/workflow increment are
+implemented and verified (454 workspace tests). M2 is the next schematic
+increment; a bounded standalone PCB slice can proceed in parallel. This plan
+does not claim KiCad feature parity.
 
 This document breaks the editor portions of the
 [KiCad parity program](KICAD_PARITY.md) into testable vertical slices. The gap
@@ -20,12 +21,13 @@ not identical menus, shortcuts or rendering pixels.
 
 KaiCad already has reusable schematic, PCB, routing, DRC, library and KiCad
 interchange engines. Studio can open supported board and schematic files, edit
-some objects and retain many unmodelled KiCad constructs. The schematic canvas
-now has Select/Wire tools, component and wire selection, existing Value/Footprint
-field editing, wire deletion and shared undo/redo, but it still renders placeholder
-symbol bodies and edits only the supported root-sheet subset. Board and schematic
-documents are independent, and several engine capabilities are not connected to
-the GUI.
+some objects and retain many unmodelled KiCad constructs. A KiCad-style dark
+shell surrounds a light schematic sheet and dark PCB canvas. The schematic has
+Select/Wire/Junction/No-Connect/Local Label/Global Label tools, root-sheet
+selection/deletion, existing Value/Footprint editing and shared undo/redo, but
+still renders placeholder symbol bodies. The PCB exposes grid/layer visibility,
+named board-local nets and DRC location focus. Board and schematic documents
+remain independent, and several engine capabilities are not connected to the GUI.
 
 The first milestone must therefore improve an actual editor workflow without
 creating another disconnected engine. Every milestone must make clear whether
@@ -63,7 +65,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 427.
+the current verified workspace total is 454.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -133,6 +135,28 @@ are in `gui`. Headless tests cover non-default-view hit testing, atomic field
 validation, mixed undo/redo, grid preview/commit and imported save/reopen
 preservation. Reference editing, component deletion, real pins, connectivity
 and component movement remain explicitly deferred.
+
+### UI-1 — KiCad 10 shell and bounded object workflows
+
+**Status: complete for the documented visual/interaction subset.** This increment
+improves recognition and daily editing ergonomics; it does not satisfy M2 or
+PCB-1 acceptance gates and is not a pixel-identical KiCad clone.
+
+- Rebuild the launcher as a Project Manager-style workspace and the editors with
+  compact menus, icon toolbars, a left tool palette, Appearance/Properties dock
+  and coordinate/grid/units status bar. Icons are self-contained vector drawing.
+- Use the installed KiCad 10 default schematic and PCB canvas palettes. Add a
+  light schematic worksheet/grid and PCB grid/copper-layer visibility controls.
+- Add undoable root-sheet junction, no-connect and local/global-label placement,
+  selection and deletion to the schematic, using the existing 1.27 mm snap.
+- Add validated named board-local net creation, declared-plus-used route net
+  selection and clickable DRC locations that centre the PCB canvas.
+- Keep native-window-independent tests for commands and complete launcher/editor
+  shell rendering. Real symbol graphics, footprint placement, connectivity,
+  forward annotation and integrated projects remain in their original milestones.
+
+**Verified evidence:** 454 workspace tests pass, including headless shell renders,
+placement/undo, atomic net validation, layer/grid behavior and DRC focus.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 

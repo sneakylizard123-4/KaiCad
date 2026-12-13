@@ -39,12 +39,12 @@ or pixel.
 | Area | Current KaiCad PCB editor |
 |------|--------------------------|
 | Documents | Create a blank two-layer board, open/save KiCad `.kicad_pcb` and KaiCad JSON, and load the demo. |
-| Navigation and display | Pan, zoom and fit; choose the copper layer for a new route; switch between 2D and a simple 3D software preview. The 2D renderer does not display every retained zone, arc, graphic/text or component model. |
+| Navigation and display | Pan, zoom and fit a KiCad-palette canvas; configure visible grid pitch, toggle copper-layer visibility, choose the copper layer for a new route, and switch between 2D and a simple 3D software preview. The 2D renderer does not display every retained zone, arc, graphic/text or component model. |
 | Selection | Select footprints, tracks and vias and inspect a compact summary in the side panel; primary drag pans rather than moving objects. |
 | Footprint transforms | Arrow-key nudge selected objects by 0.5 mm, rotate footprints in 90° increments and flip them between board sides. |
-| Tracks | Select a net, width and copper layer, then create a complete A* route with two endpoint clicks; default routing can insert through vias. No collision/corner/router algorithm mode is exposed. |
+| Tracks | Create validated named board-local nets, select a net, width and copper layer, then create a complete A* route with two endpoint clicks; default routing can insert through vias. No collision/corner/router algorithm mode is exposed. |
 | Deletion and history | Delete selected footprints, tracks and vias and undo/redo supported board-edit operations. |
-| DRC | Show an event-driven DRC report after open/committed edits or manual invocation, plus selected global rule values; this is not continuous interactive feedback. |
+| DRC | Show an event-driven DRC report after open/committed edits or manual invocation, with clickable locations that centre the 2D canvas and selected global rule values; this is not continuous interactive feedback. |
 | Engines and interchange | Use a richer board model, shape-aware DRC and A* routing below the GUI; retain supported and opaque KiCad source constructs on save. |
 
 These capabilities form an early proof of the editing loop, not full parity.
@@ -65,7 +65,7 @@ has no corresponding user-facing workflow.
 | Netlist/ratsnest workflow | **Missing** | No schematic-derived connectivity, dynamic ratsnest, connection-line controls or live update as nets are routed. |
 | Cross-probing and net highlighting | **Missing** | No synchronized symbol/footprint, pin/pad or net selection/highlighting between schematic, PCB and 3D. |
 | Physical stackup editor | **Missing** | The model stores ordered layer IDs and validates copper order, but has no dielectric/material/thickness/finish data or KiCad-style physical stackup editor. |
-| Layer management | **Partial** | Copper activity can be selected, but complete non-copper/user-layer enablement, naming, visibility, colors and custom presets are missing. |
+| Layer management | **Partial** | Copper activity and visibility can be controlled in the Appearance dock. Complete non-copper/user-layer enablement, naming, visibility, colors and custom presets are missing. |
 | Rich board setup | **Missing** | No integrated setup for mask/paste expansion, zone defaults, text/graphics defaults, custom fields or embedded project files. |
 
 KiCad documents this workflow under
@@ -121,16 +121,16 @@ DRC are foundations to build on, not claims that these tools already exist.
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Interactive DRC tools | **Partial** | Reports refresh after edits, but there is no KiCad-style violation navigator, marker suppression/exclusion, severity editor, zoom-to-error or complete rule configuration. |
+| Interactive DRC tools | **Partial** | Reports refresh after edits and locations can centre the 2D canvas. Marker suppression/exclusion, severity editing, filtering and a complete rule-configuration navigator are missing. |
 | Comprehensive DRC coverage | **Partial** | The engine implements useful geometry checks, but does not cover KiCad's complete connectivity, hole/mask/silk/courtyard, custom-rule and advanced manufacturing checks. |
 | Footprint/checker tools | **Missing** | No footprint-library consistency checker or footprint editor validation tool. |
 | Find/search | **Missing** | No reference/value/net/item search tool or search-results navigation. |
-| Net Inspector | **Missing** | No editable net list, net statistics, class assignment or click-to-highlight inspector. |
+| Net Inspector | **Partial** | Named board-local nets can be created and selected for routing; net statistics, class assignment and click-to-highlight inspection are missing. |
 | Board statistics | **Missing** | No detailed item/layer/assembly statistics comparable to KiCad's inspection tools. |
 | Measurement | **Missing** | No interactive measurement tool, relative origin workflow or marker clearance/distance measurements. |
-| Display controls | **Partial** | Basic 2D/3D viewing exists; full layer/object opacity, dim/hide inactive layers, outline-only copper, net colors, presets and saved viewports are missing. |
+| Display controls | **Partial** | Basic 2D/3D viewing, grid display and copper-layer visibility exist; full layer/object opacity, dim/hide inactive layers, outline-only copper, net colors, presets and saved viewports are missing. |
 | Bottom-board view | **Missing** | No mirrored board-view workflow or equivalent display/selection behavior. |
-| Configurable grids/snapping | **Partial** | Routing uses a fixed 0.1 mm grid and snaps endpoints to pad centers within 2 mm; rotated/back-side snapping is currently inconsistent. Configurable grids, general magnetic snapping, grid overrides, units and polar/cursor options are missing. |
+| Configurable grids/snapping | **Partial** | A visible grid with configurable pitch is shared with routing, and status coordinates support mm/mil display. Endpoints still use basic pad-center snapping within 2 mm; rotated/back-side snapping is inconsistent. General magnetic snapping, grid overrides, polar/cursor options and persistent grid profiles are missing. |
 | Preferences and shortcuts | **Missing** | No theme/toolbar/hotkey editor, configurable router/mouse behavior or persistent per-project display settings. |
 
 See KiCad's [board inspection](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#inspecting_a_board),
@@ -151,7 +151,7 @@ and [appearance panel](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#appeara
 | Design variants | **Missing** | No inherited schematic variants, DNP/exclusion display or variant-aware fabrication/model output. |
 | Reusable layouts | **Missing** | No PCB design blocks or multichannel placement/routing-copy workflow. |
 | Scripting and automation | **Missing** | No footprint wizards, Python-compatible scripting, plugin execution UI or custom rule scripting. |
-| Project/file ergonomics | **Partial** | Typed file paths and session-only recent documents exist; a native file picker, project library discovery, backup/autosave and unsaved-change project flow remain missing. |
+| Project/file ergonomics | **Partial** | Typed file paths and filtered, session-only recent documents exist; a native file picker, project library discovery, backup/autosave and unsaved-change project flow remain missing. |
 
 KiCad documents these areas under
 [generating outputs](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#generating_outputs),

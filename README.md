@@ -15,10 +15,10 @@ documentation, examples and a Criterion benchmark. It is **not yet a complete
 EDA tool**.
 
 ## Features
-- Native Studio GUI for board viewing, 2D zoom/pan, DRC, undoable track routing, and a schematic workspace with Select/Wire tools, component/wire selection, existing Value/Footprint editing, wire deletion and undo/redo (footprint and schematic symbol placement planned)
-- Deterministic software 2D/3D rendering (Vulkan GPU backend planned)
+- Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing (footprint placement planned)
+- Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
-- Schematic workspace for `.kicad_sch` with a pan/zoom canvas, UUID-based component/wire selection, existing Value/Footprint editing, two-point wire capture and 64-step undo/redo (symbol graphics, component deletion, Reference editing, symbol placement and cross-probing planned)
+- Light-worksheet schematic workspace for `.kicad_sch` with Select/Wire/Junction/No-Connect/Local Label/Global Label tools, UUID-based selection, existing Value/Footprint editing, 1.27 mm placement and 64-step undo/redo (real symbol graphics, component deletion, Reference editing, symbol placement and cross-probing planned)
 - Full schematic and PCB design capabilities target (not complete)
 - Integrated design-rule and electrical-rule checking
 - Advanced PCB routing and engineering analysis
@@ -52,7 +52,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (427 tests across the workspace)
+# Run tests (454 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -146,9 +146,12 @@ KaiCad/
 │   │       ├── app.rs          # StudioState, launcher screens and eframe panels
 │   │       ├── demo.rs         # blank two-layer and DRC-clean demo boards
 │   │       ├── document.rs     # board/schematic document I/O
-│   │       ├── editor.rs       # click-to-route track editor and undo/redo
+│   │       ├── editor.rs       # click-to-route track editor, named nets and undo/redo
+│   │       ├── icons.rs        # self-contained vector toolbar/tool-palette icons
 │   │       ├── launcher.rs     # bounded session-only recent-document state
-│   │       ├── schematic.rs    # schematic selection, field editing, wire capture and history
+│   │       ├── schematic.rs    # schematic selection, placement, field editing and history
+│   │       ├── theme.rs        # KiCad 10 dark chrome and exact canvas palettes
+│   │       ├── workspace.rs    # grid, units and layer-visibility presentation state
 │   │       ├── lib.rs
 │   │       └── main.rs         # kai-cad-gui binary
 │   ├── ai/                     # kAI subsystem
@@ -215,7 +218,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**427 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**454 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -225,33 +228,37 @@ filters, plus `kai-cad plugins list|show|enable|disable|discover`. Manifests
 never load or execute plugin code.
 
 The post-Phase-2 `gui` crate adds **KaiCad Studio**, a native eframe/egui
-shell. No-argument startup presents a launcher for new/open/demo board and
-schematic documents plus session-only recents; a command-line document path
-opens its editor directly. Studio opens `.kicad_pcb` boards, renders them in a 2D or 3D
-viewport through the deterministic CPU rasterizer, shows the layer stack and
-placed footprints, runs DRC, and saves back to `.kicad_pcb`; `.json` remains an
-explicit interchange format. The 2D view supports wheel zoom anchored at the
-pointer, drag panning and a Fit reset. It also has an undoable track-routing
-tool: click a pad or free point, click a destination, and DRC-checked copper is
-added. Board objects can be selected by clicking; footprints, tracks and vias
-nudge by 0.5 mm, footprints rotate and flip between board sides, and any
-selected object can be deleted, all through the shared undo/redo history.
-A separate schematic workspace opens and saves `.kicad_sch`, draws
-wires, junctions, labels, no-connects, sheet symbols and labeled component
-bodies on a pan/zoom canvas, and provides Select/Wire tools: select components
-and root-sheet wires by stable UUID, edit existing Value/Footprint fields in
-the inspector, delete wires and capture two-point wires, all through a shared
-bounded undo/redo history. Symbol graphics, component deletion and Reference
-editing are deferred.
+shell. No-argument startup presents a KiCad Project Manager-style launcher for
+new/open/demo board and schematic documents plus filtered, session-only
+recents; a command-line document path opens its editor directly. Both editors
+use compact menus, code-drawn vector icon toolbars, a left tool palette, a
+right Appearance/Properties dock and a coordinate/grid/zoom/units status bar.
+Studio opens `.kicad_pcb` boards, renders them with KiCad's default near-black
+PCB palette in 2D or 3D, shows the layer stack and placed footprints, runs DRC,
+and saves back to `.kicad_pcb`; `.json` remains an explicit interchange format.
+The 2D view supports wheel zoom anchored at the pointer, drag panning, a Fit
+reset, configurable grid display/pitch and copper-layer visibility. The
+Appearance/Properties dock also supports named board-local net creation and
+centring the canvas on DRC locations. Track routing, selection, nudging,
+footprint rotation/flipping and deletion use shared undo/redo history.
+A separate schematic workspace opens and saves `.kicad_sch` on a light KiCad
+worksheet. It draws wires, junctions, labels, no-connects, sheet symbols and
+labeled component placeholders, with Select/Wire/Junction/No-Connect/Local
+Label/Global Label tools. Root-sheet wires, junctions, no-connects and labels
+can be placed, selected and deleted; existing component Value/Footprint fields
+remain editable through the same bounded history. Real symbol graphics,
+component deletion and Reference editing are deferred.
 The CLI can also convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` files with explicit warnings for constructs retained opaquely.
 Zones, keepouts, copper arcs, graphics, standard pad shapes and project DRC
 rules now have semantic board models; `project bundle` recursively rewrites the
 hierarchy, library tables and `${KIPRJMOD}` libraries. Custom pad primitives,
 dimensions and some setup fields remain source-preserved.
-Schematic symbol graphics, symbol/label placement, cross-probing,
-footprint placement from a library, pad editing and native file pickers remain
-unimplemented.
+Schematic symbol graphics, real symbol/pin placement, connectivity,
+cross-probing, footprint placement from a library, pad editing and native file
+pickers remain unimplemented. The interface reproduces KiCad's layout and
+canvas colours, but its simplified vector icons and placeholder symbol/body
+rendering are not a pixel-identical KiCad frontend.
 
 The Vulkan GPU backend remains deferred. Board rendering is deterministic CPU
 rasterization; eframe presents the framebuffer in a native window. Week 16
@@ -350,7 +357,7 @@ What each crate provides today:
 |-------|-------|-------|--------|
 | 1 | 1–4 | Foundation: workspace, CI, engineering database, symbols, basic schematic engine | ✅ Complete |
 | 2 | 5–8 | PCB core: stackups, footprints, routing, DRC, basic renderer | ✅ Complete (basic software renderer; Vulkan GPU backend deferred) |
-| GUI | — | KaiCad Studio desktop editor: open/save, 2D/3D, DRC, track routing, schematic selection/field editing/wire capture | 🚧 Board viewer/routing + early schematic editing; footprint and symbol placement next |
+| GUI | — | KaiCad Studio desktop editor: KiCad-style launcher/toolbars/docks, open/save, 2D/3D, layer/grid controls, DRC, named nets, track routing, schematic placement/selection/field editing | 🚧 Early visual/workflow parity; footprint and real symbol placement next |
 | 3 | 9–12 | kAI, collaboration, plugin architecture, performance tests | 🚧 Week 12 complete; kAI generation, real-time sync and plugin execution deferred |
 | 4 | 13–16 | Plugin persistence and management, polish, beta and foundation-level KiCad compatibility work | 🚧 Weeks 13–15 and P2 interoperability complete; Week 16 release readiness next |
 | Parity | post-beta | Full KiCad workflow and project-file compatibility | 🚧 P2 file interoperability complete; P0/P1/P3–P5 remain |

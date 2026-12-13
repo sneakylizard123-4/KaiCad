@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (427 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (454 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md);
 > full KiCad parity is tracked separately in
 > [`KICAD_PARITY.md`](KICAD_PARITY.md).
@@ -149,18 +149,18 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **427 tests**, all passing:
+`cargo test --workspace` currently runs **454 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 65 |
-| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `demo.rs`, `document.rs`) | 53 |
+| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 76 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
-| `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 20 |
+| `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 24 |
 | `schematic` (`src/lib.rs` and modules) | 33 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
@@ -226,41 +226,48 @@ cargo run -p gui -- path/to/schematic.kicad_sch
 ```
 
 Without a document path, the `kai-cad-gui` binary opens **KaiCad Studio** on a
-launcher. Choose a blank two-layer PCB, open a board or schematic, or explore a
-built-in demo. Successfully opened or saved documents appear in a bounded,
-most-recent-first list for the current session only; no recent-file history is
-written to disk. Returning to the launcher from the **Launcher** button retains
-editor state and enables **Continue current document**. Dropping a document on
-the launcher also opens it. This is a document launcher, not yet a unified
-`.kicad_pro` project manager or persistent project database.
+KiCad Project Manager-style launcher with compact menus, vector icon toolbars,
+a workspace/recent-document tree and filtered recent files. Choose a blank
+two-layer PCB, open a board or schematic, or explore a built-in demo.
+Successfully opened or saved documents appear in a bounded, most-recent-first
+list for the current session only; no recent-file history is written to disk.
+Returning to the launcher from the Home toolbar action retains editor state and
+enables **Continue current document**. Dropping a document on the launcher also
+opens it. This is a document launcher, not yet a unified `.kicad_pro` project
+manager or persistent project database.
 
-The editor left panel owns the document path, view selector, 2D zoom controls, routing and
-selection controls, board summary, design rules and DRC. The right panel lists
-the copper layer stack and placed footprints. The centre panel is a live
-texture rendered by the deterministic software rasterizer. The 2D view starts
-fitted; the wheel zooms at the pointer, middle-drag pans, primary-drag pans in
-Select, and Fit (or `0`) restores the fitted view. Boards open from the Document path field,
-the File menu, a dropped file, or a command-line path. `.kicad_pcb` is the
-native format: Save writes it through `kicad-parser`, preserving constructs the
-editor does not model. `.json` is accepted when interoperability or debugging
-needs an explicit KaiCad board document.
+Both editors use a KiCad 10-style dark shell: menu and icon toolbars above the
+canvas, a narrow left tool palette, a tabbed **Appearance/Properties** dock on
+the right and a coordinate/grid/zoom/units status bar. The PCB canvas uses
+KiCad's default near-black palette; the schematic retains its light worksheet.
+The board Appearance dock controls the visible grid, grid pitch and copper-layer
+visibility. Properties contains the document path, routing, selection, summary,
+rules and DRC controls. Board nets can be created by name as undoable edits;
+DRC locations can be clicked to centre the canvas on the violation. The centre
+panel is a live texture rendered by the deterministic software rasterizer. The
+2D view starts fitted; the wheel zooms at the pointer, middle-drag pans,
+primary-drag pans in Select, and Fit (or `0`) restores the fitted view. Boards
+open from the Document path field, the File menu, a dropped file, or a
+command-line path. `.kicad_pcb` is the native format: Save writes it through
+`kicad-parser`, preserving constructs the editor does not model. `.json` is
+accepted when interoperability or debugging needs an explicit KaiCad board
+document.
 
 **Schematic workspace.** File → New/Open schematic switches Studio to the
-schematic document. The canvas draws the supported `.kicad_sch` model — wires,
-junctions, local/global labels, no-connects, child-sheet symbols and labeled
-component bodies — with the same wheel zoom, drag panning and `+`/`-`/`0`
-controls as the board. Two tools separate inspection from editing: `V` selects
-and `W` draws wires. In Select, click a component placeholder or a root-sheet
-wire to select it by stable UUID; the inspector shows component identity and
-lets you edit existing Value/Footprint fields with one-step Apply. Missing
-fields are not created and Reference is read-only. `Delete` removes a selected
-wire. Wire entry still uses two clicks with endpoints snapped to a 1.27 mm
-grid; the preview and committed segment use the same snapped point. Wire
-additions, wire deletions and field edits share the bounded
-`Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
-`kicad-parser`, retaining unmodelled nodes. Symbol graphics are placeholder
-bodies; component deletion, Reference editing, symbol/label placement and
-cross-probing are not implemented.
+schematic document. The light canvas draws wires, junctions, local/global
+labels, no-connects, child-sheet symbols and labeled component placeholders,
+with wheel zoom, drag panning and `+`/`-`/`0` controls. `V` selects, `W` draws
+wires, `J` places junctions, `Q` places no-connects, and `L`/`G` place
+local/global labels using the editable label-name field. Select mode hit-tests
+component placeholders, root-sheet wires, junctions, no-connects and labels by
+stable UUID. The Properties dock edits existing component Value/Footprint
+fields with one-step Apply; missing fields are not created and Reference is
+read-only. `Delete` removes a selected root-sheet wire, junction, no-connect or
+label. Placement uses the same 1.27 mm snap as wires, and all supported edits
+share bounded `Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
+`kicad-parser`, retaining unmodelled nodes. Symbol graphics are still
+placeholders; component deletion, Reference editing, real symbol/pin placement
+and cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -287,14 +294,17 @@ inside schematics or project-wide file navigation yet.
 | `0` | fit the board or schematic |
 | `V` | switch the schematic workspace to Select |
 | `W` | switch the schematic workspace to Wire |
+| `J` / `Q` | place a schematic junction / no-connect |
+| `L` / `G` | place a local / global schematic label |
 | Click in the schematic Wire tool | set a wire start / finish a wire |
+| Click in a schematic placement tool | place the selected junction, no-connect or label |
 | Drag in the schematic | pan the schematic canvas |
-| Click in schematic Select | select a component placeholder or root-sheet wire |
+| Click in schematic Select | select a component placeholder, root-sheet wire, junction, no-connect or label |
 | Click in board Select | select a footprint, track or via |
 | Arrow keys | nudge the board selection by 0.5 mm |
 | `Ctrl+R` | rotate the selected board footprint by 90 degrees |
 | `F` | flip the selected board footprint between board sides |
-| `Del` | delete the selected wire (schematic) or board object |
+| `Del` | delete the selected schematic wire/junction/no-connect/label or board object |
 | `Ctrl+Z` | undo the last board or schematic edit |
 | `Ctrl+Y` | redo the last board or schematic edit |
 | `F5` | run DRC |
@@ -304,10 +314,11 @@ inside schematics or project-wide file navigation yet.
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
-symbol graphics and symbol/label placement are not modeled; cross-probing is
-not implemented; open/save paths are typed rather than chosen from a native
-file picker; `.kicad_pcb` and `.kicad_sch` are the native Studio formats, while
-board `.json` is optional. The board viewport is capped at 2048 pixels on its
+symbol graphics and real symbol/pin placement are not modeled; connectivity,
+hierarchical labels and cross-probing are not implemented; open/save paths are
+typed rather than chosen from a native file picker; the KiCad-style icons are
+drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and
+`.kicad_sch` are the native Studio formats, while board `.json` is optional. The board viewport is capped at 2048 pixels on its
 longest side. The window uses OpenGL through eframe; board pixels still come
 from the CPU renderer, and no Vulkan loader is required.
 

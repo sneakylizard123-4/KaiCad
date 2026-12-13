@@ -221,6 +221,14 @@ under `crates/`; commands continue to use their unchanged Cargo package names.
 - Imported edit/save/reopen tests retain `lib_symbols`, unknown nodes and child-sheet references; non-default-view and failure-atomicity tests included
 - 12 new tests across core, parser and GUI; total tests: 427
 
+### KiCad 10 visual shell and object workflows — UI-1 complete
+- Project Manager-style launcher, compact dark menus/toolbars, vector icons, left tool palettes and Appearance/Properties docks
+- Exact installed KiCad 10 default schematic/PCB canvas palettes, schematic worksheet, configurable grids and PCB copper-layer visibility
+- Undoable schematic junction/no-connect/local/global-label placement, selection and deletion on the 1.27 mm root-sheet grid
+- Named board-local net creation, declared-plus-used route net selection and clickable DRC location focus
+- This is KiCad-style visual alignment, not pixel-identical cloning or feature parity; real symbol graphics and footprint placement remain deferred
+- 27 new tests across PCB, renderer and GUI; total tests: 454
+
 ## 🚧 Editor KiCad-parity implementation
 
 The proposed vertical-slice sequence is in
@@ -230,6 +238,7 @@ Week 16 foundation release-readiness brief; neither implies feature parity.
 - [x] Audit schematic and PCB editor gaps against KiCad 10
 - [x] Record the editor-parity sequence, dependencies and acceptance gates
 - [x] M1: schematic component/wire selection, Value/Footprint editing and wire deletion with undo/redo and round-trip tests
+- [x] UI-1: KiCad 10 visual shell, schematic junction/no-connect/label placement, PCB grid/layers/named nets and DRC focus
 - [ ] M2: real library-symbol graphics and pin geometry
 - [ ] M3: component placement, drawing and annotation basics
 - [ ] M4: geometry-derived connectivity and integrated ERC
@@ -247,7 +256,7 @@ See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 - [ ] Add a user guide for build, plugin management and limitations
 - [ ] Add performance baselines without timing assertions
 - [ ] Complete the release checklist and compatibility audit
-- [ ] Target: ≥427 tests, clippy/fmt/doc/link/release clean
+- [ ] Target: ≥454 tests, clippy/fmt/doc/link/release clean
 
 ## 🚧 Full KiCad parity — post-beta program
 
@@ -255,7 +264,7 @@ See [`KICAD_PARITY.md`](KICAD_PARITY.md) for the gap matrix, exit
 criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
 
 - [ ] Integrated project document owning schematic and PCB
-- [ ] Full schematic capture: symbol/label placement, annotation, hierarchy and geometry-based connectivity
+- [ ] Full schematic capture: real symbol placement, annotation, hierarchy and geometry-based connectivity
 - [x] `.kicad_pcb` supported-subset read/write, CLI conversion and unknown-construct preservation
 - [x] `.kicad_pro` / `.kicad_sch` / `.kicad_mod` file-level read/write and unknown-node preservation
 - [x] Semantic zones/arcs/graphics/DRC rules, library tables and a broad KiCad 9/10 corpus

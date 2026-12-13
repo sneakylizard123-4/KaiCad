@@ -49,7 +49,7 @@ pub struct RendererConfig {
 
 impl Default for RendererConfig {
     fn default() -> Self {
-        Self { window: WindowConfig::default(), vsync: true, background: Color::rgb(10, 13, 19) }
+        Self { window: WindowConfig::default(), vsync: true, background: Color::rgb(0, 16, 35) }
     }
 }
 
@@ -128,17 +128,25 @@ impl Camera {
 /// `zoom` multiplies the scale produced by [`BoardTransform::for_board`], and
 /// `center` is the board point shown at the centre of the image. The default
 /// (`center: None`, `zoom: 1.0`) reproduces the automatically fitted view.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// `visible_layers` restricts which copper layers are drawn. It is empty by
+/// default, meaning every layer is visible. The filter applies to tracks in
+/// both [`ViewMode::TwoD`] and [`ViewMode::ThreeD`]. A via is drawn when any
+/// copper layer in its start/end span is visible. Pads have no layer in
+/// `pcb::footprint::PadPosition`, so they are always visible.
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoardView {
     /// Board point at the image centre, or `None` for the outline centre.
     pub center: Option<[f64; 2]>,
     /// Multiplier applied to the fitted scale. Must be finite and positive.
     pub zoom: f64,
+    /// Copper layer ids to draw. Empty means all layers are visible.
+    pub visible_layers: Vec<u16>,
 }
 
 impl Default for BoardView {
     fn default() -> Self {
-        Self { center: None, zoom: 1.0 }
+        Self { center: None, zoom: 1.0, visible_layers: Vec::new() }
     }
 }
 
@@ -471,7 +479,7 @@ mod tests {
             &design,
             160,
             120,
-            BoardView { center: Some([10.0, 8.0]), zoom: 2.0 },
+            BoardView { center: Some([10.0, 8.0]), zoom: 2.0, ..BoardView::default() },
         )
         .expect("zoomed view");
 
@@ -548,7 +556,7 @@ mod tests {
         assert_eq!(config.window.width, 1920);
         assert_eq!(config.window.height, 1080);
         assert!(config.vsync);
-        assert_eq!(config.background, Color::rgb(10, 13, 19));
+        assert_eq!(config.background, Color::rgb(0, 16, 35));
     }
 
     #[test]
@@ -558,7 +566,9 @@ mod tests {
 
         renderer.render_pcb(&design, ViewMode::TwoD).expect("2D render");
         let first = renderer.framebuffer().pixels().to_vec();
-        assert!(non_background_pixels(&renderer) > 2_000);
+        // The board fill is the near-black KiCad background, so only the
+        // outline, tracks, pads and vias count as non-background pixels.
+        assert!(non_background_pixels(&renderer) > 500);
 
         renderer.render_pcb(&design, ViewMode::TwoD).expect("repeat 2D render");
         assert_eq!(first, renderer.framebuffer().pixels());

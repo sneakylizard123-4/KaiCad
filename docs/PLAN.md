@@ -83,18 +83,21 @@ history, bounded multi-step undo/redo history, and a validated plugin manifest
 registry with SQLite persistence, activation state and CLI management are in
 place. A deterministic headless software renderer produces framed 2D top views
 and depth-tested 3D board views; the Vulkan GPU backend remains deferred. A
-post-Phase-2 eframe-based KaiCad Studio shell opens on a document launcher with
-new/open/demo board and schematic actions and session-only recent documents;
-command-line document paths still go straight to an editor. It opens and saves
-`.kicad_pcb` boards natively (JSON is optional), presents the software-rendered 2D/3D
-viewport with 2D zoom and pan, runs DRC, inspects the stackup
-and footprints, and adds undoable click-to-route track editing with DRC
-preflight. Board objects can be selected and nudged, footprints rotated and
-flipped, and footprints, tracks and vias deleted through the same undo history.
-A second Studio workspace opens and saves `.kicad_sch` schematics,
-draws the supported sheet model on a pan/zoom canvas, selects components and
-root-sheet wires by UUID, edits existing Value/Footprint fields, deletes wires
-and captures two-point wires, all through a shared bounded undo/redo history. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
+post-Phase-2 eframe-based KaiCad Studio shell opens on a KiCad Project
+Manager-style document launcher with new/open/demo actions and filtered,
+session-only recent documents; command-line document paths still go straight to
+an editor. Both editors use KiCad 10-style menus, vector toolbars, a left tool
+palette, Appearance/Properties docks and a status bar. The board opens and saves
+`.kicad_pcb` natively (JSON is optional), presents the software-rendered 2D/3D
+viewport with KiCad colours, 2D zoom/pan, grid and copper-layer visibility
+controls, runs navigable DRC, inspects the stackup and footprints, creates
+named nets and adds undoable click-to-route track editing with DRC preflight.
+Board objects can be selected and nudged, footprints rotated and flipped, and
+footprints, tracks and vias deleted through the same undo history. The light
+schematic worksheet opens and saves `.kicad_sch`, selects components and
+root-sheet objects by UUID, edits existing Value/Footprint fields, places and
+deletes wires, junctions, no-connects and local/global labels, all through a
+shared bounded undo/redo history. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` file interchange through `kai-cad pcb|sch|footprint|project`,
 retaining unmodelled constructs instead of silently dropping them. The P2 KiCad
 interoperability milestone is complete: zones, keepouts, arcs, graphics,
@@ -103,7 +106,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **427 passing tests**, clean `cargo clippy --workspace
+The workspace has **454 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [`WEEK1_TASKS.md`](WEEK1_TASKS.md) for Week 1 evidence,
@@ -197,10 +200,10 @@ acceptance gates are in [`EDITOR_PARITY_PLAN.md`](EDITOR_PARITY_PLAN.md).
 - [ ] Full schematic design (nets, symbols, rules) works
 - [x] Multi-layer PCB design with routing is functional
 - [x] Software renderer produces deterministic 2D/3D board visualizations
-- [x] Native GUI shell has a document launcher, opens/saves boards, renders navigable 2D/3D views and reports DRC
+- [x] Native GUI shell has a KiCad-style launcher/toolbars/docks, opens/saves boards, renders navigable 2D/3D views, controls grid/layers and reports navigable DRC
 - [x] GUI supports basic interactive track routing with undo/redo and DRC preflight
 - [x] GUI supports board-object selection, nudging, footprint rotation/flipping and deletion
-- [x] Studio schematic workspace opens/saves `.kicad_sch`, selects components/wires, edits existing Value/Footprint fields, deletes wires and captures wires with shared undo/redo
+- [x] Studio schematic workspace opens/saves `.kicad_sch`, selects root-sheet objects, edits existing Value/Footprint fields, places/deletes wires, junctions, no-connects and local/global labels with shared undo/redo
 - [ ] GUI supports footprint placement from a library and complete PCB editing
 - [ ] GUI supports symbol placement, component deletion, Reference editing, full schematic editing and schematic/PCB cross-probing
 - [ ] Vulkan GPU renderer produces accelerated 2D/3D visualizations
