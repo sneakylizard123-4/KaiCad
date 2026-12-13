@@ -181,7 +181,9 @@ and supports undoable named-net/click-to-route editing with DRC preflight. The
 schematic workspace opens and saves `.kicad_sch`, draws a light worksheet,
 selects/deletes supported root-sheet objects, edits existing Value/Footprint
 fields and places wires, junctions, no-connects and local/global labels through
-shared undo/redo. Footprint placement, real schematic symbol graphics/placement,
+shared undo/redo. Continuous wire chains commit as one edit, Backspace removes
+preview vertices, Shift bypasses the grid and the No-Connect tool toggles markers.
+Footprint placement, real schematic symbol graphics/placement,
 cross-probing, manufacturing outputs and full KiCad project-file compatibility
 have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper

@@ -37,7 +37,7 @@ pub use editor::{
 };
 pub use launcher::{LauncherDocumentKind, MAX_RECENT_DOCUMENTS, RecentDocument, RecentDocuments};
 pub use schematic::{
-    MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, SCHEMATIC_ZOOM_STEP,
-    SchematicDocument, SchematicEditError, SchematicSelection, SchematicTool, SchematicTransform,
-    WIRE_GRID, WireClick,
+    MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, NoConnectClick,
+    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSelection, SchematicTool,
+    SchematicTransform, WIRE_GRID, WireClick,
 };

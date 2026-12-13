@@ -97,7 +97,9 @@ footprints, tracks and vias deleted through the same undo history. The light
 schematic worksheet opens and saves `.kicad_sch`, selects components and
 root-sheet objects by UUID, edits existing Value/Footprint fields, places and
 deletes wires, junctions, no-connects and local/global labels, all through a
-shared bounded undo/redo history. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
+shared bounded undo/redo history. Wire chains follow KiCad's continuous preview
+interaction: clicks add vertices, double-click/Enter commits one edit, Backspace
+removes a vertex and Shift bypasses the grid; the No-Connect tool toggles markers. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` file interchange through `kai-cad pcb|sch|footprint|project`,
 retaining unmodelled constructs instead of silently dropping them. The P2 KiCad
 interoperability milestone is complete: zones, keepouts, arcs, graphics,
@@ -106,7 +108,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **454 passing tests**, clean `cargo clippy --workspace
+The workspace has **458 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [`WEEK1_TASKS.md`](WEEK1_TASKS.md) for Week 1 evidence,

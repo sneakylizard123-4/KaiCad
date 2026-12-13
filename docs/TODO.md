@@ -229,6 +229,13 @@ under `crates/`; commands continue to use their unchanged Cargo package names.
 - This is KiCad-style visual alignment, not pixel-identical cloning or feature parity; real symbol graphics and footprint placement remain deferred
 - 27 new tests across PCB, renderer and GUI; total tests: 454
 
+### KiCad-source-derived schematic interactions — UI-2 complete
+- Ported continuous wire-chain behavior from the local KiCad source: clicks add fixed preview vertices, double-click/Enter commits all segments as one edit, and Backspace removes the last vertex
+- Preview-only state does not dirty the document or consume history; Shift bypasses the grid consistently for preview and commit
+- Ported no-connect toggle behavior with undoable removal and placement; retained the legacy two-point API for existing consumers
+- Added headless command and real egui input tests, including continuous-chain save/reopen coverage
+- 6 new GUI tests; total tests: 458
+
 ## 🚧 Editor KiCad-parity implementation
 
 The proposed vertical-slice sequence is in
@@ -239,6 +246,7 @@ Week 16 foundation release-readiness brief; neither implies feature parity.
 - [x] Record the editor-parity sequence, dependencies and acceptance gates
 - [x] M1: schematic component/wire selection, Value/Footprint editing and wire deletion with undo/redo and round-trip tests
 - [x] UI-1: KiCad 10 visual shell, schematic junction/no-connect/label placement, PCB grid/layers/named nets and DRC focus
+- [x] UI-2: KiCad-source-derived continuous wire chains, preview controls, Shift grid override and no-connect toggling
 - [ ] M2: real library-symbol graphics and pin geometry
 - [ ] M3: component placement, drawing and annotation basics
 - [ ] M4: geometry-derived connectivity and integrated ERC
@@ -256,7 +264,7 @@ See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 - [ ] Add a user guide for build, plugin management and limitations
 - [ ] Add performance baselines without timing assertions
 - [ ] Complete the release checklist and compatibility audit
-- [ ] Target: ≥454 tests, clippy/fmt/doc/link/release clean
+- [ ] Target: ≥458 tests, clippy/fmt/doc/link/release clean
 
 ## 🚧 Full KiCad parity — post-beta program
 

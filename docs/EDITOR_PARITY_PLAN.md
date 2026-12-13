@@ -2,8 +2,8 @@
 
 ## Status and scope
 
-**Status:** M0, M1 and the bounded UI-1 visual/workflow increment are
-implemented and verified (454 workspace tests). M2 is the next schematic
+**Status:** M0, M1 and the bounded UI-1/UI-2 visual and interaction increments
+are implemented and verified (458 workspace tests). M2 is the next schematic
 increment; a bounded standalone PCB slice can proceed in parallel. This plan
 does not claim KiCad feature parity.
 
@@ -23,7 +23,8 @@ KaiCad already has reusable schematic, PCB, routing, DRC, library and KiCad
 interchange engines. Studio can open supported board and schematic files, edit
 some objects and retain many unmodelled KiCad constructs. A KiCad-style dark
 shell surrounds a light schematic sheet and dark PCB canvas. The schematic has
-Select/Wire/Junction/No-Connect/Local Label/Global Label tools, root-sheet
+Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous
+wire-chain preview/one-step commit, no-connect toggling, root-sheet
 selection/deletion, existing Value/Footprint editing and shared undo/redo, but
 still renders placeholder symbol bodies. The PCB exposes grid/layer visibility,
 named board-local nets and DRC location focus. Board and schematic documents
@@ -65,7 +66,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 454.
+the current verified workspace total is 458.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -157,6 +158,29 @@ PCB-1 acceptance gates and is not a pixel-identical KiCad clone.
 
 **Verified evidence:** 454 workspace tests pass, including headless shell renders,
 placement/undo, atomic net validation, layer/grid behavior and DRC focus.
+
+### UI-2 — KiCad-source-derived schematic interactions
+
+**Status: complete for the documented bounded interaction subset.** The behavior
+was studied in the local KiCad checkout at `d38a98fc41` and reimplemented in
+Rust; no C++ implementation was copied verbatim.
+
+- Port continuous Wire behavior from `doDrawSegments`: clicks fix preview
+  vertices, double-click or Enter finishes the chain, Backspace removes the last
+  fixed point and Escape cancels before leaving the tool.
+- Keep fixed/rubber-band preview points outside `SchematicData` and history;
+  commit every segment through one candidate and one undo step.
+- Apply Shift grid override to both preview and clicks. Configurable 45°/90°
+  modes, object/pin snapping, automatic junctions and terminal-point auto-finish
+  remain deferred until their geometry/connectivity prerequisites exist.
+- Port the No-Connect `SingleClickPlace` toggle behavior: clicking an existing
+  snapped marker removes it, while an empty point places one, each as one edit.
+- Retain the legacy immediate two-point API as a compatibility wrapper.
+
+**Verified evidence:** 458 workspace tests pass. Six GUI tests cover preview-only
+state, one-step chain undo/redo, point removal, Shift override, start-only finish,
+no-connect toggling, real egui input dispatch and continuous-chain save/reopen.
+This does not complete M2 geometry or M4 connectivity.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 

@@ -18,7 +18,7 @@ EDA tool**.
 - Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
-- Light-worksheet schematic workspace for `.kicad_sch` with Select/Wire/Junction/No-Connect/Local Label/Global Label tools, UUID-based selection, existing Value/Footprint editing, 1.27 mm placement and 64-step undo/redo (real symbol graphics, component deletion, Reference editing, symbol placement and cross-probing planned)
+- Light-worksheet schematic workspace for `.kicad_sch` with Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire chains with double-click/Enter finish and one-step undo, Shift grid override, no-connect toggling, UUID-based selection, existing Value/Footprint editing and 64-step history (real symbol graphics, component deletion, Reference editing, symbol placement and cross-probing planned)
 - Full schematic and PCB design capabilities target (not complete)
 - Integrated design-rule and electrical-rule checking
 - Advanced PCB routing and engineering analysis
@@ -52,7 +52,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (454 tests across the workspace)
+# Run tests (458 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -218,7 +218,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**454 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**458 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -244,8 +244,11 @@ footprint rotation/flipping and deletion use shared undo/redo history.
 A separate schematic workspace opens and saves `.kicad_sch` on a light KiCad
 worksheet. It draws wires, junctions, labels, no-connects, sheet symbols and
 labeled component placeholders, with Select/Wire/Junction/No-Connect/Local
-Label/Global Label tools. Root-sheet wires, junctions, no-connects and labels
-can be placed, selected and deleted; existing component Value/Footprint fields
+Label/Global Label tools. Wire clicks build a continuous preview chain;
+double-click or Enter commits all segments in one history step, Backspace removes
+a fixed vertex and Shift bypasses the grid. Clicking an existing no-connect with
+the No-Connect tool removes it. Root-sheet wires, junctions, no-connects and
+labels can be selected and deleted; existing component Value/Footprint fields
 remain editable through the same bounded history. Real symbol graphics,
 component deletion and Reference editing are deferred.
 The CLI can also convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
@@ -310,8 +313,9 @@ What each crate provides today:
   keyboard shortcuts and drag-and-drop document opening. The 2D board viewport
   has an undoable click-to-route track editor with DRC preflight. A schematic
   workspace draws the supported `.kicad_sch` model, selects component
-  placeholders and root-sheet wires by UUID, edits existing Value/Footprint
-  fields, deletes wires and captures wires with pan/zoom and shared undo/redo.
+  placeholders and supported root-sheet objects by UUID, edits existing
+  Value/Footprint fields, places/deletes objects and draws continuous wire chains
+  with Shift grid override, no-connect toggling, pan/zoom and shared undo/redo.
   Footprint/pad editing, schematic symbol placement, component deletion,
   Reference editing and cross-probing remain deferred.
 - 🚧 **ai (kAI)** — configuration, deterministic suggestion validation

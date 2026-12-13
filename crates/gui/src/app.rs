@@ -19,8 +19,8 @@ use crate::editor::{
 };
 use crate::launcher::{LauncherDocumentKind, RecentDocuments};
 use crate::schematic::{
-    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSelection, SchematicTool, SchematicTransform,
-    WIRE_GRID, WireClick,
+    NoConnectClick, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSelection, SchematicTool,
+    SchematicTransform, WIRE_GRID, WireClick,
 };
 use crate::workspace::{GridSetting, LayerVisibility, Units};
 use crate::{icons, theme};
@@ -1049,7 +1049,7 @@ impl StudioApp {
         self.clear_schematic_property_editor();
         self.mode = StudioMode::Schematic;
         self.schematic_notice =
-            Notice::info("New schematic created. Choose Wire and click two points to add a wire.");
+            Notice::info("New schematic created. Choose Wire and click points to draw a chain.");
         self.launch_editor();
     }
 
@@ -1252,7 +1252,14 @@ impl StudioApp {
             })
         };
         if undo {
-            if self.mode == StudioMode::Schematic {
+            let undo_wire_vertex = self.mode == StudioMode::Schematic
+                && self
+                    .schematic
+                    .as_ref()
+                    .is_some_and(|document| document.pending_points().len() > 1);
+            if undo_wire_vertex {
+                self.undo_schematic_wire_point();
+            } else if self.mode == StudioMode::Schematic {
                 self.undo_schematic();
             } else {
                 self.state.undo_edit();
@@ -1317,6 +1324,23 @@ impl StudioApp {
                 && self.schematic.as_ref().is_some_and(|document| document.selection().is_some())
             {
                 self.delete_schematic_selection();
+            }
+        }
+
+        if self.mode == StudioMode::Schematic && !typing && self.file_dialog.is_none() {
+            let (finish, backspace) = ctx.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
+                )
+            });
+            let pending_wire =
+                self.schematic.as_ref().is_some_and(|document| document.pending_start().is_some());
+            if finish && pending_wire {
+                self.finish_schematic_wire();
+            }
+            if backspace && pending_wire {
+                self.undo_schematic_wire_point();
             }
         }
 
@@ -1539,17 +1563,42 @@ impl StudioApp {
             SchematicTool::Select => {
                 Notice::info("Select tool: click a component or schematic object.")
             }
-            SchematicTool::Wire => {
-                Notice::info("Wire tool: click a start point, then a destination.")
-            }
+            SchematicTool::Wire => Notice::info(
+                "Wire tool: click connected points; double-click or press Enter to finish.",
+            ),
             SchematicTool::Junction => Notice::info("Junction tool: click to place a junction."),
-            SchematicTool::NoConnect => {
-                Notice::info("No-connect tool: click to place a no-connect flag.")
-            }
+            SchematicTool::NoConnect => Notice::info(
+                "No-connect tool: click to place a flag; click an existing flag to remove it.",
+            ),
             SchematicTool::LocalLabel | SchematicTool::GlobalLabel => Notice::info(
                 "Label tool: edit the label name in Properties, then click to place it.",
             ),
         };
+    }
+
+    fn finish_schematic_wire(&mut self) {
+        let Some(document) = self.schematic.as_mut() else {
+            return;
+        };
+        match document.finish_wire() {
+            Ok(0) => {
+                self.schematic_notice = Notice::info("Wire start discarded; no wire was added.")
+            }
+            Ok(segments) => {
+                self.clear_schematic_property_editor();
+                self.schematic_notice = Notice::info(format!(
+                    "Added {segments} wire segment(s) in one edit. Click to start another wire."
+                ));
+            }
+            Err(error) => self.schematic_notice = Notice::error(error.to_string()),
+        }
+    }
+
+    fn undo_schematic_wire_point(&mut self) {
+        let removed = self.schematic.as_mut().is_some_and(SchematicDocument::undo_last_wire_point);
+        if removed {
+            self.schematic_notice = Notice::info("Removed the last pending wire point.");
+        }
     }
 
     fn place_schematic_at(&mut self, point: Point) {
@@ -1558,24 +1607,29 @@ impl StudioApp {
         };
         let tool = document.tool();
         let label_name = self.schematic_label_input.clone();
-        let result = match tool {
-            SchematicTool::Junction => document.place_junction(point),
-            SchematicTool::NoConnect => document.place_no_connect(point),
-            SchematicTool::LocalLabel => document.place_label(point, LabelType::Local, &label_name),
+        self.schematic_notice = match tool {
+            SchematicTool::Junction => match document.place_junction(point) {
+                Ok(_) => Notice::info("Junction placed."),
+                Err(error) => Notice::error(error.to_string()),
+            },
+            SchematicTool::NoConnect => match document.toggle_no_connect(point) {
+                Ok(NoConnectClick::Placed(_)) => Notice::info("No-connect flag placed."),
+                Ok(NoConnectClick::Removed(_)) => Notice::info("No-connect flag removed."),
+                Err(error) => Notice::error(error.to_string()),
+            },
+            SchematicTool::LocalLabel => {
+                match document.place_label(point, LabelType::Local, &label_name) {
+                    Ok(_) => Notice::info("Local label placed."),
+                    Err(error) => Notice::error(error.to_string()),
+                }
+            }
             SchematicTool::GlobalLabel => {
-                document.place_label(point, LabelType::Global, &label_name)
+                match document.place_label(point, LabelType::Global, &label_name) {
+                    Ok(_) => Notice::info("Global label placed."),
+                    Err(error) => Notice::error(error.to_string()),
+                }
             }
             SchematicTool::Select | SchematicTool::Wire => return,
-        };
-        self.schematic_notice = match result {
-            Ok(_) => Notice::info(match tool {
-                SchematicTool::Junction => "Junction placed.",
-                SchematicTool::NoConnect => "No-connect flag placed.",
-                SchematicTool::LocalLabel => "Local label placed.",
-                SchematicTool::GlobalLabel => "Global label placed.",
-                SchematicTool::Select | SchematicTool::Wire => "Schematic object placed.",
-            }),
-            Err(error) => Notice::error(error.to_string()),
         };
     }
 
@@ -1700,15 +1754,21 @@ impl StudioApp {
                         let pending = self
                             .schematic
                             .as_ref()
-                            .is_some_and(|document| document.pending_start().is_some());
+                            .map_or(0, |document| document.pending_points().len());
+                        let undo_label = if pending > 1 {
+                            "Undo wire point (Backspace)"
+                        } else {
+                            "Undo schematic edit (Ctrl+Z)"
+                        };
                         if ui
-                            .add_enabled(
-                                can_undo,
-                                egui::Button::new("Undo schematic edit (Ctrl+Z)"),
-                            )
+                            .add_enabled(can_undo || pending > 1, egui::Button::new(undo_label))
                             .clicked()
                         {
-                            self.undo_schematic();
+                            if pending > 1 {
+                                self.undo_schematic_wire_point();
+                            } else {
+                                self.undo_schematic();
+                            }
                         }
                         if ui
                             .add_enabled(
@@ -1719,7 +1779,15 @@ impl StudioApp {
                         {
                             self.redo_schematic();
                         }
-                        if ui.add_enabled(pending, egui::Button::new("Cancel wire (Esc)")).clicked()
+                        if ui
+                            .add_enabled(pending > 0, egui::Button::new("Finish wire (Enter)"))
+                            .clicked()
+                        {
+                            self.finish_schematic_wire();
+                        }
+                        if ui
+                            .add_enabled(pending > 0, egui::Button::new("Cancel wire (Esc)"))
+                            .clicked()
                         {
                             self.cancel_schematic_wire();
                         }
@@ -1952,22 +2020,28 @@ impl StudioApp {
                         }
                     }
                     ui.separator();
-                    let (can_undo, can_redo) = if self.mode == StudioMode::Schematic {
-                        (
-                            self.schematic.as_ref().is_some_and(SchematicDocument::can_undo),
-                            self.schematic.as_ref().is_some_and(SchematicDocument::can_redo),
-                        )
-                    } else {
-                        (self.state.editor().can_undo(), self.state.editor().can_redo())
-                    };
+                    let (can_undo, can_redo, pending_wire_vertices) =
+                        if self.mode == StudioMode::Schematic {
+                            (
+                                self.schematic.as_ref().is_some_and(SchematicDocument::can_undo),
+                                self.schematic.as_ref().is_some_and(SchematicDocument::can_redo),
+                                self.schematic
+                                    .as_ref()
+                                    .map_or(0, |document| document.pending_points().len()),
+                            )
+                        } else {
+                            (self.state.editor().can_undo(), self.state.editor().can_redo(), 0)
+                        };
                     if ui
                         .add_enabled(
-                            can_undo,
+                            can_undo || pending_wire_vertices > 1,
                             icons::IconButton::new(icons::Icon::Undo, "Undo (Ctrl+Z)"),
                         )
                         .clicked()
                     {
-                        if self.mode == StudioMode::Schematic {
+                        if pending_wire_vertices > 1 {
+                            self.undo_schematic_wire_point();
+                        } else if self.mode == StudioMode::Schematic {
                             self.undo_schematic();
                         } else {
                             self.state.undo_edit();
@@ -2663,36 +2737,59 @@ impl StudioApp {
         ui.separator();
         self.schematic_selection_editor(ui);
         ui.separator();
-        ui.heading("Wire capture");
+        ui.heading("Wire chain");
         let (wires, pending, can_undo, can_redo) = self
             .schematic
             .as_ref()
             .map(|document| {
                 let wires = document.root_sheet().map_or(0, |sheet| sheet.wires.len());
-                (wires, document.pending_start(), document.can_undo(), document.can_redo())
+                (
+                    wires,
+                    document.pending_points().to_vec(),
+                    document.can_undo(),
+                    document.can_redo(),
+                )
             })
-            .unwrap_or((0, None, false, false));
+            .unwrap_or((0, Vec::new(), false, false));
         ui.label(format!("{wires} wire(s) on the root sheet"));
         ui.label(
             RichText::new(format!(
-                "Click a wire start, then a destination. Endpoints snap to {WIRE_GRID:.2} mm."
+                "Click connected points; double-click or Enter finishes one edit. Grid: {WIRE_GRID:.2} mm; hold Shift to bypass."
             ))
             .weak()
             .small(),
         );
-        if let Some(start) = pending {
+        if let Some(start) = pending.last() {
             ui.label(
-                RichText::new(format!("Start: {:.2}, {:.2} mm", start.x, start.y)).color(ACCENT),
+                RichText::new(format!(
+                    "{} pending point(s); last: {:.2}, {:.2} mm",
+                    pending.len(),
+                    start.x,
+                    start.y
+                ))
+                .color(ACCENT),
             );
-            if ui.button("Cancel wire").clicked() {
+            ui.horizontal(|ui| {
+                if ui.button("Finish (Enter)").clicked() {
+                    self.finish_schematic_wire();
+                }
+                if ui.add_enabled(pending.len() > 1, egui::Button::new("Remove point")).clicked() {
+                    self.undo_schematic_wire_point();
+                }
+            });
+            if ui.button("Cancel wire (Esc)").clicked() {
                 self.cancel_schematic_wire();
             }
         } else {
-            ui.label(RichText::new("No wire start point set.").weak().small());
+            ui.label(RichText::new("No uncommitted wire points.").weak().small());
         }
         ui.horizontal(|ui| {
-            if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
-                self.undo_schematic();
+            if ui.add_enabled(can_undo || pending.len() > 1, egui::Button::new("Undo")).clicked() {
+                if pending.len() > 1 {
+                    self.undo_schematic_wire_point();
+                } else {
+                    self.undo_schematic();
+                }
             }
             if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
                 self.redo_schematic();
@@ -3624,9 +3721,18 @@ impl StudioApp {
 
             if let (Some(document), Some(transform)) = (self.schematic.as_ref(), transform) {
                 if let Some(start) = document.pending_start() {
-                    let [x, y] = transform.schematic_to_screen(start.x, start.y);
-                    let screen = rect.min + egui::vec2(x as f32, y as f32);
+                    let map = |point: Point| {
+                        let [x, y] = transform.schematic_to_screen(point.x, point.y);
+                        rect.min + egui::vec2(x as f32, y as f32)
+                    };
                     let stroke = egui::Stroke::new(1.5_f32, ACCENT);
+                    for segment in document.pending_points().windows(2) {
+                        ui.painter().line_segment([map(segment[0]), map(segment[1])], stroke);
+                    }
+                    for point in document.pending_points() {
+                        ui.painter().circle_filled(map(*point), 2.5, ACCENT);
+                    }
+                    let screen = map(start);
                     ui.painter().circle_stroke(screen, 6.0, stroke);
                     ui.painter().line_segment(
                         [screen - egui::vec2(9.0, 0.0), screen + egui::vec2(9.0, 0.0)],
@@ -3642,14 +3748,13 @@ impl StudioApp {
                             local.x as f64,
                             local.y as f64,
                         );
-                        if let Ok(end_point) =
-                            document.snap_wire_point(Point::new(hover_x, hover_y))
-                        {
-                            let [end_x, end_y] =
-                                transform.schematic_to_screen(end_point.x, end_point.y);
-                            let end = rect.min + egui::vec2(end_x as f32, end_y as f32);
+                        let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                        if let Ok(end_point) = document.resolve_wire_point(
+                            Point::new(hover_x, hover_y),
+                            snap_to_grid,
+                        ) {
                             ui.painter().line_segment(
-                                [screen, end],
+                                [screen, map(end_point)],
                                 egui::Stroke::new(1.0_f32, ACCENT),
                             );
                         }
@@ -3657,7 +3762,16 @@ impl StudioApp {
                 }
             }
 
-            if response.clicked() {
+            let double_click_tool = self.schematic.as_ref().map(SchematicDocument::tool);
+            if response.double_clicked()
+                && double_click_tool.is_some_and(|tool| tool != SchematicTool::Select)
+            {
+                if double_click_tool == Some(SchematicTool::Wire) {
+                    self.finish_schematic_wire();
+                } else {
+                    self.set_schematic_tool(SchematicTool::Select);
+                }
+            } else if response.clicked() {
                 if let (Some(transform), Some(pointer)) =
                     (transform, response.interact_pointer_pos())
                 {
@@ -3693,22 +3807,22 @@ impl StudioApp {
                                 ctx.request_repaint();
                             }
                             SchematicTool::Wire => {
-                                let started = document.pending_start().is_some();
-                                let result = if started {
-                                    document.add_wire(Point::new(x, y))
-                                } else {
-                                    document.begin_wire(Point::new(x, y))
-                                };
+                                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                                let result =
+                                    document.wire_click(Point::new(x, y), snap_to_grid);
                                 self.schematic_notice = match result {
                                     Ok(WireClick::Started) => document
                                         .pending_start()
                                         .map(|start| {
                                             Notice::info(format!(
-                                                "Wire start set at {:.2}, {:.2} mm. Click a destination.",
+                                                "Wire start set at {:.2}, {:.2} mm. Click the next point.",
                                                 start.x, start.y
                                             ))
                                         })
                                         .unwrap_or_else(|| Notice::error("Wire start was not set.")),
+                                    Ok(WireClick::Continued) => Notice::info(
+                                        "Wire point added. Continue, or double-click/Enter to finish.",
+                                    ),
                                     Ok(WireClick::Added) => {
                                         Notice::info("Wire added. Click another start point.")
                                     }
@@ -4598,6 +4712,69 @@ mod tests {
         assert!((labels[0].position.y - 20.32).abs() < 1e-9);
         app.undo_schematic();
         assert!(app.schematic.as_ref().expect("schematic").data().sheets[0].labels.is_empty());
+    }
+
+    #[test]
+    fn schematic_enter_finishes_and_backspace_removes_a_preview_vertex() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_schematic();
+        app.set_schematic_tool(SchematicTool::Wire);
+        let document = app.schematic.as_mut().expect("schematic");
+        document.wire_click(Point::new(0.0, 0.0), true).expect("start");
+        document.wire_click(Point::new(10.0, 0.0), true).expect("middle");
+        document.wire_click(Point::new(10.0, 10.0), true).expect("end");
+        let key_event = |key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+
+        let _ = context.run(key_event(egui::Key::Backspace), |context| app.handle_input(context));
+        assert_eq!(app.schematic.as_ref().expect("schematic").pending_points().len(), 2);
+        assert!(
+            app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires.is_empty()
+        );
+
+        let _ = context.run(key_event(egui::Key::Enter), |context| app.handle_input(context));
+        let document = app.schematic.as_ref().expect("schematic");
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 1);
+        assert!(document.pending_points().is_empty());
+        assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn no_connect_dispatch_toggles_the_same_grid_point() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_schematic();
+        app.set_schematic_tool(SchematicTool::NoConnect);
+        app.place_schematic_at(Point::new(10.0, 20.0));
+        assert_eq!(
+            app.schematic
+                .as_ref()
+                .expect("schematic")
+                .root_sheet()
+                .expect("root")
+                .no_connects
+                .len(),
+            1
+        );
+        app.place_schematic_at(Point::new(10.0, 20.0));
+        assert!(
+            app.schematic
+                .as_ref()
+                .expect("schematic")
+                .root_sheet()
+                .expect("root")
+                .no_connects
+                .is_empty()
+        );
     }
 
     #[test]

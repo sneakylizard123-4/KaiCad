@@ -26,7 +26,10 @@ The reference is the official
 [KiCad 10 Schematic Editor manual](https://docs.kicad.org/10.0/en/eeschema/eeschema.html),
 versioned for KiCad 10.0.8 at the time of this audit. The comparison covers
 user-facing editing and related workflows; it is not an inventory of every
-KiCad preference or toolbar icon.
+KiCad preference or toolbar icon. Continuous-wire and no-connect interactions
+were also checked against the local KiCad source checkout at `d38a98fc41`,
+especially `sch_line_wire_bus_tool.cpp` (`doDrawSegments`) and
+`sch_drawing_tools.cpp` (`SingleClickPlace`), then reimplemented in Rust.
 
 > **Important distinction:** parsing, retaining or exporting an object does
 > not make it editable in Studio. Likewise, an engine API is not an interactive
@@ -41,9 +44,9 @@ KiCad preference or toolbar icon.
 | Navigation | Pan, pointer-centered zoom and fit the simplified root-sheet canvas. |
 | Display | Show a light KiCad worksheet with grid/border/title block, wires, junctions, no-connects, labels, fixed-size component rectangles and child-sheet boxes; no library symbol bodies or pins are rendered. Selected objects are highlighted. |
 | Selection and inspection | Click a component placeholder, root-sheet wire, junction, no-connect or label to select it by stable UUID; the inspector shows component identity and existing Value/Footprint fields. Component rows are selectable. There is no multi-select or selection filter. |
-| Wire entry | In the explicit Wire tool, append one two-point segment, rounding each endpoint numerically to a fixed 1.27 mm grid. Select mode never adds wires. |
-| Wire feedback | Highlight the first point and preview a line to the same snapped grid point used for commit; `Esc` cancels the pending wire. |
-| Placement | Place root-sheet junctions, no-connects and local/global labels on the 1.27 mm grid. Label text is validated and entered in the Properties dock; placement tools remain active for repeated insertion. |
+| Wire entry | In the explicit Wire tool, clicks build a continuous multi-segment chain. Double-click or Enter finishes every segment in one undoable edit; Backspace removes the last fixed vertex. Select mode never adds wires. |
+| Wire feedback | Fixed preview vertices and the rubber-band segment use the same 1.27 mm snap as commit. Shift bypasses snapping, and Esc cancels the chain before leaving Wire mode. Fixed points do not mutate document data or history. |
+| Placement | Place root-sheet junctions, no-connects and local/global labels on the 1.27 mm grid. Label text is validated and entered in the Properties dock; placement tools remain active for repeated insertion. The No-Connect tool removes an existing marker at the snapped point or places one at an empty point. |
 | Property editing | Atomically edit existing Value and/or Footprint fields on a selected component, with one-step Apply and shared undo/redo. Missing fields are not invented; Reference remains read-only. |
 | Deletion and history | Delete a selected root-sheet wire, junction, no-connect or label and undo/redo placements, deletions and field edits through up to 64 whole-document snapshots. Component deletion is explicitly deferred. |
 | Interchange | Preserve the current schematic document's source and parser retention information on save. This is not full semantic coverage. |
@@ -66,7 +69,7 @@ capability.
 | Move, drag and transform | **Missing** | Symbols, wires, labels, pins and fields cannot be interactively moved, dragged with connectivity, rotated or mirrored. |
 | Property editing | **Partial** | Existing component Value/Footprint fields can be edited atomically in the inspector. There are no general symbol/wire/label/sheet property dialogs, custom-field creation or multi-object property editing. |
 | Deletion and clipboard operations | **Partial** | Selected root-sheet wires, junctions, no-connects and labels can be deleted through undoable history. Component deletion is deferred until instance-record ownership is implemented; cut, copy, paste and duplicate are missing. |
-| Complete undo/redo | **Partial** | Supported placements/deletions and Value/Footprint edits share a bounded document history; other object types and compound editor commands are not yet covered. |
+| Complete undo/redo | **Partial** | Supported placements/deletions and Value/Footprint edits share a bounded document history; a complete wire chain is one undoable compound edit. Other object types and compound commands are not yet covered. |
 | Symbols | **Partial** | Imported components are represented, but there is no library chooser, placement tool, multi-unit handling or alternate body-style workflow. |
 | Symbol fields | **Partial** | Existing Value and Footprint fields are editable with save/reopen preservation. Reference, datasheet, custom fields, visibility, position and text styling are not editable; missing fields are not created. |
 | Annotation | **Missing** | No automatic/manual annotation, annotation scope controls or resolution of duplicate/unassigned references in the editor. |
@@ -84,9 +87,9 @@ are the reference areas for this group.
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|-----------------------------|
-| Wire drawing | **Partial** | Two-click, single-segment entry exists, but continuous multi-segment drawing, configurable 90°/45°/any-angle routing, drag behavior and editing of existing wire geometry are missing. |
-| Connection-aware editing | **Missing** | Endpoints are only rounded to the grid. There is no lookup/snapping to existing wires, components or pins; no automatic junction maintenance; and no connectivity-preserving dragging. |
-| Junctions and no-connects | **Partial** | Root-sheet junctions and no-connects can be placed, selected and deleted on the 1.27 mm grid. There is no connectivity-aware junction maintenance, hierarchy support or property editing. |
+| Wire drawing | **Partial** | Continuous multi-segment preview, double-click/Enter finish, Backspace point removal, one-step chain commit and Shift grid override exist. Configurable 90°/45°/any-angle routing, drag behavior and editing of existing wire geometry are missing. |
+| Connection-aware editing | **Missing** | Endpoints are only rounded to the grid (with a Shift override). There is no lookup/snapping to existing wires, components or pins; no automatic junction maintenance; and no connectivity-preserving dragging. |
+| Junctions and no-connects | **Partial** | Root-sheet junctions and no-connects can be placed, selected and deleted on the 1.27 mm grid; the No-Connect tool also toggles an existing marker. There is no connectivity-aware junction maintenance, hierarchy support or property editing. |
 | Labels | **Partial** | Local and global labels can be named, placed, selected and deleted on the root sheet. Hierarchical/directive labels, rotation, general property editing and cross-sheet navigation are missing. |
 | Power symbols | **Missing** | No power-symbol chooser, placement workflow or full power-pin/net semantics in the editor. |
 | Buses | **Missing** | No buses, bus entries, bus members, vector/net-group handling or associated connectivity editing. |
@@ -171,8 +174,9 @@ KiCad's [schematic importers](https://docs.kicad.org/10.0/en/eeschema/eeschema.h
 KaiCad has shared open/save/undo commands, view shortcuts, `V` for Select, `W`
 for Wire, `J` for Junction, `Q` for No-Connect, `L`/`G` for Local/Global Label,
 `Delete` for supported selected objects and `Esc` to cancel a pending wire or
-leave the current tool. These shortcuts are disabled while text input owns the
-keyboard. It still lacks schematic editing shortcuts such as KiCad's symbol,
+leave the current tool. During Wire entry, double-click/Enter finishes,
+Backspace removes a fixed vertex and Shift bypasses the grid. These shortcuts
+are disabled while text input owns the keyboard. It still lacks schematic editing shortcuts such as KiCad's symbol,
 power, bus, hierarchical label, general properties, move, drag, rotate, find,
 hierarchy and Update PCB commands; arrows/rotation/flip remain board-only, and
 there is no hotkey customization. See KiCad's

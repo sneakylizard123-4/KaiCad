@@ -24,7 +24,7 @@
 > shape-aware DRC, and a KiCad-style schematic workspace with selection, limited
 > field editing, wire/junction/no-connect/local/global-label placement and shared
 > undo/redo. The P2 KiCad
-> interoperability milestone is complete. The workspace has 454 passing tests.
+> interoperability milestone is complete. The workspace has 458 passing tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -535,10 +535,14 @@ and the external `eframe`/`egui` window stack. The crate has a library
   the sheet content and round-trips schematic millimetres and logical points.
   Select mode hit-tests component placeholders, root-sheet wires, junctions,
   no-connects and labels by stable UUID; the inspector edits existing
-  Value/Footprint fields atomically. Wire, junction, no-connect and local/global
-  label placement snaps to a 1.27 mm grid and assigns deterministic UUIDv5 ids.
-  `undo`/`redo` keep bounded snapshots for every supported placement, deletion
-  and field edit.
+  Value/Footprint fields atomically. Wire clicks build a non-document preview
+  chain; `finish_wire` commits every segment through one candidate/history edit,
+  while `undo_last_wire_point` edits only the preview. Grid resolution is shared
+  by preview and commit and can be bypassed with Shift. Junction, no-connect and
+  local/global label placement snaps to 1.27 mm and assigns deterministic UUIDv5
+  ids; `toggle_no_connect` removes an existing snapped marker or places a new one
+  as a single edit. `undo`/`redo` keep bounded snapshots for every supported
+  placement, deletion and field edit.
 - `theme` — compact KiCad 10-style dark egui chrome and the exact default
   schematic/PCB canvas colour constants.
 - `icons` — self-contained vector toolbar and tool-palette icons; no external
@@ -554,8 +558,11 @@ and a dropped file opens by extension. In 2D, the wheel zooms at the pointer,
 middle-drag pans (primary-drag also pans in Select), `+`/`-` zoom and `0` fits
 the board; the 3D view auto-fits. The schematic uses the same wheel, `+`/`-`
 and `0` controls, `V` for Select, `W` for Wire, `J` for Junction, `Q` for
-No-Connect and `L`/`G` for Local/Global Label. `Delete` removes a selected
-root-sheet wire, junction, no-connect or label. Shortcuts are ignored while a
+No-Connect and `L`/`G` for Local/Global Label. Wire clicks append vertices,
+double-click/Enter finishes the chain, Backspace removes a fixed vertex and Shift
+bypasses snapping. Double-click in another placement tool returns to Select.
+`Delete` removes a selected root-sheet wire, junction, no-connect or label.
+Shortcuts are ignored while a
 text field owns the keyboard. The shell offers a typed path rather than a
 native file picker and has no footprint/pad/via editing, schematic component
 deletion or Reference editing, real symbol/pin placement, connectivity or
@@ -790,7 +797,7 @@ and shared undo/redo, plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 file interchange with semantic zones/arcs/graphics, library tables and opaque
 preservation, a five-file corpus and a 19-project template validation pass, CI
 (including a Markdown link check and coverage job), and documentation. The
-workspace has **454 passing tests**.
+workspace has **458 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

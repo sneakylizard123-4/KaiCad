@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (454 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (458 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md);
 > full KiCad parity is tracked separately in
 > [`KICAD_PARITY.md`](KICAD_PARITY.md).
@@ -149,14 +149,14 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **454 tests**, all passing:
+`cargo test --workspace` currently runs **458 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 65 |
-| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 76 |
+| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 82 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
@@ -257,14 +257,18 @@ document.
 schematic document. The light canvas draws wires, junctions, local/global
 labels, no-connects, child-sheet symbols and labeled component placeholders,
 with wheel zoom, drag panning and `+`/`-`/`0` controls. `V` selects, `W` draws
-wires, `J` places junctions, `Q` places no-connects, and `L`/`G` place
-local/global labels using the editable label-name field. Select mode hit-tests
-component placeholders, root-sheet wires, junctions, no-connects and labels by
-stable UUID. The Properties dock edits existing component Value/Footprint
-fields with one-step Apply; missing fields are not created and Reference is
-read-only. `Delete` removes a selected root-sheet wire, junction, no-connect or
-label. Placement uses the same 1.27 mm snap as wires, and all supported edits
-share bounded `Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
+continuous wire chains, `J` places junctions, `Q` places or removes no-connects,
+and `L`/`G` place local/global labels using the editable label-name field. In
+Wire mode each click fixes a vertex, double-click or `Enter` commits the whole
+chain as one undo step, and `Backspace` removes the last fixed vertex. Holding
+`Shift` bypasses the grid for both the rubber-band preview and committed points;
+only the finished chain enters document history. Select mode hit-tests component
+placeholders, root-sheet wires, junctions, no-connects and labels by stable UUID.
+The Properties dock edits existing component Value/Footprint fields with
+one-step Apply; missing fields are not created and Reference is read-only.
+`Delete` removes a selected root-sheet wire, junction, no-connect or label.
+Placement uses the same 1.27 mm snap as wires, and all supported edits share
+bounded `Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
 `kicad-parser`, retaining unmodelled nodes. Symbol graphics are still
 placeholders; component deletion, Reference editing, real symbol/pin placement
 and cross-probing are not implemented.
@@ -294,9 +298,13 @@ inside schematics or project-wide file navigation yet.
 | `0` | fit the board or schematic |
 | `V` | switch the schematic workspace to Select |
 | `W` | switch the schematic workspace to Wire |
-| `J` / `Q` | place a schematic junction / no-connect |
+| `J` / `Q` | place a schematic junction / toggle a no-connect |
 | `L` / `G` | place a local / global schematic label |
-| Click in the schematic Wire tool | set a wire start / finish a wire |
+| Click in the schematic Wire tool | start a chain or append a fixed vertex |
+| Double-click / `Enter` in Wire | finish the whole wire chain as one undoable edit |
+| `Backspace` in Wire | remove the last fixed preview vertex |
+| `Shift` while wiring | bypass the 1.27 mm grid for preview and clicks |
+| Double-click in another placement tool | finish placement and return to Select |
 | Click in a schematic placement tool | place the selected junction, no-connect or label |
 | Drag in the schematic | pan the schematic canvas |
 | Click in schematic Select | select a component placeholder, root-sheet wire, junction, no-connect or label |
@@ -305,7 +313,7 @@ inside schematics or project-wide file navigation yet.
 | `Ctrl+R` | rotate the selected board footprint by 90 degrees |
 | `F` | flip the selected board footprint between board sides |
 | `Del` | delete the selected schematic wire/junction/no-connect/label or board object |
-| `Ctrl+Z` | undo the last board or schematic edit |
+| `Ctrl+Z` | undo the last committed edit, or remove the last wire-preview vertex |
 | `Ctrl+Y` | redo the last board or schematic edit |
 | `F5` | run DRC |
 | `R` | toggle board Select / Route |

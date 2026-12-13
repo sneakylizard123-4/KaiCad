@@ -3,9 +3,10 @@
 //! The document owns [`core::project::SchematicData`] and a bounded snapshot
 //! history. It does not depend on egui: viewport coordinates are converted by
 //! [`SchematicTransform`], and the Studio adapter draws the result. Editing
-//! supports component/wire selection, component Value/Footprint fields, wire
-//! deletion and wire capture. Symbol graphics, pin geometry, component
-//! annotation/deletion and connectivity-derived nets are later increments.
+//! supports component/wire selection, component Value/Footprint fields,
+//! continuous preview-based wire chains and undoable object placement/deletion.
+//! Symbol graphics, pin geometry, component annotation/deletion and
+//! connectivity-derived nets are later increments.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ pub(crate) const COMPONENT_HEIGHT: f64 = 5.08;
 pub enum SchematicTool {
     /// Select existing objects without inserting geometry.
     Select,
-    /// Capture two grid-snapped wire endpoints.
+    /// Preview a connected wire chain and finish it as one undoable edit.
     Wire,
     /// Place a junction on the grid.
     Junction,
@@ -73,8 +74,19 @@ pub enum SchematicSelection {
 pub enum WireClick {
     /// The first click set a wire start point.
     Started,
-    /// The second click added a wire segment.
+    /// A later click fixed another vertex without committing document history.
+    Continued,
+    /// The legacy two-click operation committed the pending wire immediately.
     Added,
+}
+
+/// Result of KiCad-style no-connect placement at a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoConnectClick {
+    /// A new marker was committed.
+    Placed(Uuid),
+    /// The marker already at that point was removed.
+    Removed(Uuid),
 }
 
 /// Why a wire-capture click could not change the schematic.
@@ -84,9 +96,9 @@ pub enum SchematicEditError {
     NoRootSheet,
     /// The point is not finite.
     InvalidPoint,
-    /// The second click arrived before a start point was set.
+    /// A finish/legacy-commit operation arrived before a start point was set.
     NotStarted,
-    /// The start and destination snap to the same grid point.
+    /// Consecutive resolved wire points are identical.
     SamePoint,
     /// A selection-based action had no selection.
     NoSelection,
@@ -117,7 +129,7 @@ impl fmt::Display for SchematicEditError {
             Self::NoRootSheet => write!(formatter, "the schematic has no root sheet"),
             Self::InvalidPoint => write!(formatter, "the schematic point is not finite"),
             Self::NotStarted => write!(formatter, "click a wire start point first"),
-            Self::SamePoint => write!(formatter, "the wire start and end are the same point"),
+            Self::SamePoint => write!(formatter, "consecutive wire points are the same"),
             Self::NoSelection => write!(formatter, "select a schematic object first"),
             Self::MissingComponent => write!(formatter, "the selected component no longer exists"),
             Self::MissingComponentField => write!(
@@ -235,7 +247,7 @@ pub struct SchematicDocument {
     view: BoardView,
     tool: SchematicTool,
     selection: Option<SchematicSelection>,
-    pending_start: Option<Point>,
+    pending_points: Vec<Point>,
     undo_stack: Vec<SchematicData>,
     redo_stack: Vec<SchematicData>,
     dirty: bool,
@@ -355,7 +367,7 @@ impl SchematicDocument {
             view: BoardView::default(),
             tool: SchematicTool::Select,
             selection: None,
-            pending_start: None,
+            pending_points: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             dirty: false,
@@ -412,9 +424,17 @@ impl SchematicDocument {
         &self.warnings
     }
 
-    /// Pending wire start point, if the first click has been made.
+    /// Last fixed point of the pending wire, if drawing has started.
     pub fn pending_start(&self) -> Option<Point> {
-        self.pending_start
+        self.pending_points.last().copied()
+    }
+
+    /// Fixed vertices of the uncommitted wire chain, in drawing order.
+    ///
+    /// These points are preview state only: they do not dirty the document,
+    /// create wires or add undo history until [`finish_wire`](Self::finish_wire).
+    pub fn pending_points(&self) -> &[Point] {
+        &self.pending_points
     }
 
     /// Whether an edit can be undone.
@@ -507,7 +527,7 @@ impl SchematicDocument {
             return;
         }
         self.tool = tool;
-        self.pending_start = None;
+        self.pending_points.clear();
         self.selection = None;
     }
 
@@ -521,7 +541,7 @@ impl SchematicDocument {
         if !self.data.components.iter().any(|component| component.id == id) {
             return false;
         }
-        self.pending_start = None;
+        self.pending_points.clear();
         self.tool = SchematicTool::Select;
         self.selection = Some(SchematicSelection::Component(id));
         true
@@ -552,7 +572,7 @@ impl SchematicDocument {
             return self.selection;
         }
         let selection = self.hit_test(point, tolerance);
-        self.pending_start = None;
+        self.pending_points.clear();
         self.selection = selection;
         selection
     }
@@ -667,61 +687,150 @@ impl SchematicDocument {
         Ok(true)
     }
 
-    /// Snap a wire endpoint to the one grid shared by preview and commit.
-    pub fn snap_wire_point(&self, point: Point) -> Result<Point, SchematicEditError> {
+    /// Resolve a wire point, optionally bypassing the grid for this event.
+    ///
+    /// KiCad's drawing tools use the Shift modifier for the same temporary
+    /// override. The resolved point is shared by preview and commit.
+    pub fn resolve_wire_point(
+        &self,
+        point: Point,
+        snap_to_grid: bool,
+    ) -> Result<Point, SchematicEditError> {
         if !point.x.is_finite() || !point.y.is_finite() {
             return Err(SchematicEditError::InvalidPoint);
         }
-        let snapped = snap_point(point, WIRE_GRID);
-        if !snapped.x.is_finite() || !snapped.y.is_finite() {
+        let resolved = if snap_to_grid { snap_point(point, WIRE_GRID) } else { point };
+        if !resolved.x.is_finite() || !resolved.y.is_finite() {
             return Err(SchematicEditError::InvalidPoint);
         }
-        Ok(snapped)
+        Ok(resolved)
     }
 
-    /// Set the first endpoint of a wire.
+    /// Snap a wire endpoint to the one grid shared by preview and commit.
+    pub fn snap_wire_point(&self, point: Point) -> Result<Point, SchematicEditError> {
+        self.resolve_wire_point(point, true)
+    }
+
+    /// Start a new grid-snapped wire chain, replacing any pending chain.
     pub fn begin_wire(&mut self, point: Point) -> Result<WireClick, SchematicEditError> {
+        self.begin_wire_with_snap(point, true)
+    }
+
+    /// Start a new wire chain with an event-specific grid override.
+    pub fn begin_wire_with_snap(
+        &mut self,
+        point: Point,
+        snap_to_grid: bool,
+    ) -> Result<WireClick, SchematicEditError> {
         if self.root_sheet_index().is_none() {
             return Err(SchematicEditError::NoRootSheet);
         }
-        let point = self.snap_wire_point(point)?;
-        self.pending_start = Some(point);
+        let point = self.resolve_wire_point(point, snap_to_grid)?;
+        self.pending_points.clear();
+        self.pending_points.push(point);
         self.selection = None;
         self.tool = SchematicTool::Wire;
         Ok(WireClick::Started)
     }
 
-    /// Finish the pending wire at `point` and commit it.
-    pub fn add_wire(&mut self, point: Point) -> Result<WireClick, SchematicEditError> {
-        let start = self.pending_start.ok_or(SchematicEditError::NotStarted)?;
-        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
-        let end = self.snap_wire_point(point)?;
-        if start.x == end.x && start.y == end.y {
+    /// Handle one click in the continuous wire tool.
+    ///
+    /// The first click starts a chain. Every later click fixes another vertex
+    /// without changing document data or history; call [`finish_wire`](Self::finish_wire)
+    /// or double-click to commit the complete chain as one undoable operation.
+    pub fn wire_click(
+        &mut self,
+        point: Point,
+        snap_to_grid: bool,
+    ) -> Result<WireClick, SchematicEditError> {
+        if self.pending_points.is_empty() {
+            return self.begin_wire_with_snap(point, snap_to_grid);
+        }
+        let point = self.resolve_wire_point(point, snap_to_grid)?;
+        let start = *self.pending_points.last().expect("pending wire has a point");
+        if start.x == point.x && start.y == point.y {
             return Err(SchematicEditError::SamePoint);
         }
+        self.pending_points.push(point);
+        self.selection = None;
+        self.tool = SchematicTool::Wire;
+        Ok(WireClick::Continued)
+    }
 
-        let mut candidate = self.data.clone();
-        let sheet = &mut candidate.sheets[index];
-        let id = Uuid::new_v5(
-            &sheet.id,
-            format!(
-                "kaicad-schematic-wire|{}|{}|{}|{}|{}",
-                start.x,
-                start.y,
-                end.x,
-                end.y,
-                sheet.wires.len()
-            )
-            .as_bytes(),
-        );
-        sheet.wires.push(Wire { id, points: vec![start, end], preserved: Vec::new() });
-        self.commit_candidate(candidate);
+    /// Remove the last fixed vertex without committing or cancelling the chain.
+    pub fn undo_last_wire_point(&mut self) -> bool {
+        if self.pending_points.len() <= 1 {
+            return false;
+        }
+        self.pending_points.pop();
+        true
+    }
+
+    /// Finish the pending chain and commit all of its segments in one history step.
+    ///
+    /// Finishing a start-only chain discards that preview and returns zero.
+    pub fn finish_wire(&mut self) -> Result<usize, SchematicEditError> {
+        if self.pending_points.is_empty() {
+            return Err(SchematicEditError::NotStarted);
+        }
+        if self.pending_points.len() == 1 {
+            self.pending_points.clear();
+            return Ok(0);
+        }
+        let points = self.pending_points.clone();
+        self.commit_wire_points(&points)
+    }
+
+    /// Compatibility helper: append `point` and immediately finish the chain.
+    pub fn add_wire(&mut self, point: Point) -> Result<WireClick, SchematicEditError> {
+        if self.pending_points.is_empty() {
+            return Err(SchematicEditError::NotStarted);
+        }
+        let point = self.snap_wire_point(point)?;
+        let start = *self.pending_points.last().expect("pending wire has a point");
+        if start.x == point.x && start.y == point.y {
+            return Err(SchematicEditError::SamePoint);
+        }
+        let mut points = self.pending_points.clone();
+        points.push(point);
+        self.commit_wire_points(&points)?;
         Ok(WireClick::Added)
     }
 
-    /// Discard a pending wire start.
+    /// Discard every uncommitted point in the pending wire chain.
     pub fn cancel_wire(&mut self) {
-        self.pending_start = None;
+        self.pending_points.clear();
+    }
+
+    fn commit_wire_points(&mut self, points: &[Point]) -> Result<usize, SchematicEditError> {
+        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        for segment in points.windows(2) {
+            let [start, end] = segment else { unreachable!("a wire segment has two endpoints") };
+            if [start.x, start.y, end.x, end.y].iter().any(|value| !value.is_finite()) {
+                return Err(SchematicEditError::InvalidPoint);
+            }
+            if start.x == end.x && start.y == end.y {
+                return Err(SchematicEditError::SamePoint);
+            }
+            let id = Uuid::new_v5(
+                &sheet.id,
+                format!(
+                    "kaicad-schematic-wire|{}|{}|{}|{}|{}",
+                    start.x,
+                    start.y,
+                    end.x,
+                    end.y,
+                    sheet.wires.len()
+                )
+                .as_bytes(),
+            );
+            sheet.wires.push(Wire { id, points: vec![*start, *end], preserved: Vec::new() });
+        }
+        let segments = points.len().saturating_sub(1);
+        self.commit_candidate(candidate);
+        Ok(segments)
     }
 
     /// Place a grid-snapped junction on the root sheet as one undoable edit.
@@ -776,6 +885,34 @@ impl SchematicDocument {
         self.selection = None;
         self.tool = SchematicTool::NoConnect;
         Ok(id)
+    }
+
+    /// Toggle a no-connect marker at a grid-snapped point.
+    ///
+    /// This follows KiCad's single-click placement tool: clicking an empty
+    /// point adds a marker, while clicking an existing marker removes it. Both
+    /// directions are independent undoable edits.
+    pub fn toggle_no_connect(
+        &mut self,
+        point: Point,
+    ) -> Result<NoConnectClick, SchematicEditError> {
+        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let position = self.snap_wire_point(point)?;
+        let existing = self.data.sheets[index]
+            .no_connects
+            .iter()
+            .find(|marker| marker.position.x == position.x && marker.position.y == position.y)
+            .map(|marker| marker.id);
+        if let Some(id) = existing {
+            let mut candidate = self.data.clone();
+            candidate.sheets[index].no_connects.retain(|marker| marker.id != id);
+            self.commit_candidate(candidate);
+            self.selection = None;
+            self.tool = SchematicTool::NoConnect;
+            Ok(NoConnectClick::Removed(id))
+        } else {
+            self.place_no_connect(point).map(NoConnectClick::Placed)
+        }
     }
 
     /// Place a grid-snapped local or global net label as one undoable edit.
@@ -840,7 +977,7 @@ impl SchematicDocument {
         let Some(previous) = self.undo_stack.pop() else {
             return false;
         };
-        self.pending_start = None;
+        self.pending_points.clear();
         let current = std::mem::replace(&mut self.data, previous);
         self.redo_stack.push(current);
         self.validate_selection();
@@ -853,7 +990,7 @@ impl SchematicDocument {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.pending_start = None;
+        self.pending_points.clear();
         let current = std::mem::replace(&mut self.data, next);
         push_bounded(&mut self.undo_stack, current);
         self.validate_selection();
@@ -923,7 +1060,7 @@ impl SchematicDocument {
         push_bounded(&mut self.undo_stack, self.data.clone());
         self.redo_stack.clear();
         self.data = candidate;
-        self.pending_start = None;
+        self.pending_points.clear();
         self.dirty = true;
     }
 
@@ -959,7 +1096,7 @@ impl SchematicDocument {
         self.view = BoardView::default();
         self.tool = SchematicTool::Select;
         self.selection = None;
-        self.pending_start = None;
+        self.pending_points.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.dirty = false;
@@ -1118,11 +1255,73 @@ mod tests {
     }
 
     #[test]
+    fn continuous_wire_preview_finishes_as_one_undoable_chain() {
+        let mut document = SchematicDocument::empty();
+        assert_eq!(document.wire_click(Point::new(10.0, 10.0), true), Ok(WireClick::Started));
+        assert_eq!(document.wire_click(Point::new(20.0, 10.0), true), Ok(WireClick::Continued));
+        assert_eq!(document.wire_click(Point::new(20.0, 20.0), true), Ok(WireClick::Continued));
+        assert_eq!(document.pending_points().len(), 3);
+        assert!(document.root_sheet().expect("root").wires.is_empty());
+        assert_eq!(document.undo_len(), 0);
+        assert!(!document.dirty());
+
+        assert_eq!(document.finish_wire(), Ok(2));
+        assert!(document.pending_points().is_empty());
+        let wires = &document.root_sheet().expect("root").wires;
+        assert_eq!(wires.len(), 2);
+        assert_eq!(wires[0].points[1], wires[1].points[0]);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.dirty());
+
+        assert!(document.undo());
+        assert!(document.root_sheet().expect("root").wires.is_empty());
+        assert!(document.redo());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 2);
+    }
+
+    #[test]
+    fn wire_backspace_and_shift_grid_override_only_affect_pending_geometry() {
+        let mut document = SchematicDocument::empty();
+        let start = Point::new(1.03, 2.09);
+        let middle = Point::new(4.56, 7.89);
+        let end = Point::new(8.12, 9.1);
+        document.wire_click(start, false).expect("unsnapped start");
+        document.wire_click(middle, false).expect("unsnapped middle");
+        document.wire_click(end, false).expect("unsnapped end");
+        assert_eq!(document.pending_points(), &[start, middle, end]);
+        assert!(document.undo_last_wire_point());
+        assert_eq!(document.pending_points(), &[start, middle]);
+        assert!(!document.dirty());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 0);
+
+        assert_eq!(document.finish_wire(), Ok(1));
+        assert_eq!(document.root_sheet().expect("root").wires[0].points, vec![start, middle]);
+        document.wire_click(Point::new(1.0, 1.0), true).expect("new start");
+        assert!(!document.undo_last_wire_point());
+        assert_eq!(document.pending_points().len(), 1);
+    }
+
+    #[test]
+    fn finishing_or_cancelling_a_start_only_wire_has_no_document_effect() {
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.0, 10.0), true).expect("start");
+        assert_eq!(document.finish_wire(), Ok(0));
+        assert_eq!(document.finish_wire(), Err(SchematicEditError::NotStarted));
+        document.begin_wire(Point::new(20.0, 20.0)).expect("another start");
+        document.cancel_wire();
+        assert!(document.pending_points().is_empty());
+        assert!(document.root_sheet().expect("root").wires.is_empty());
+        assert_eq!(document.undo_len(), 0);
+        assert!(!document.dirty());
+    }
+
+    #[test]
     fn captured_wire_saves_and_reloads() {
         let path = temp_path("nested/captured.kicad_sch");
         let mut document = SchematicDocument::empty();
-        document.begin_wire(Point::new(10.0, 10.0)).expect("start");
-        document.add_wire(Point::new(20.0, 10.0)).expect("add");
+        document.wire_click(Point::new(10.0, 10.0), true).expect("start");
+        document.wire_click(Point::new(20.0, 10.0), true).expect("end");
+        assert_eq!(document.finish_wire(), Ok(1));
         document.save_path(&path).expect("save");
         assert!(!document.dirty());
 
@@ -1452,6 +1651,28 @@ mod tests {
         assert_eq!(replacement, id);
         assert!(!document.can_redo());
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn no_connect_tool_toggles_an_existing_marker_with_undo_and_redo() {
+        let mut document = SchematicDocument::empty();
+        let point = Point::new(20.1, 19.9);
+        let id = match document.toggle_no_connect(point) {
+            Ok(NoConnectClick::Placed(id)) => id,
+            other => panic!("expected placement, got {other:?}"),
+        };
+        assert_eq!(document.root_sheet().expect("root").no_connects.len(), 1);
+        assert_eq!(document.undo_len(), 1);
+
+        assert_eq!(document.toggle_no_connect(point), Ok(NoConnectClick::Removed(id)));
+        assert!(document.root_sheet().expect("root").no_connects.is_empty());
+        assert_eq!(document.undo_len(), 2);
+        assert!(document.undo());
+        let markers = &document.root_sheet().expect("root").no_connects;
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].id, id);
+        assert!(document.redo());
+        assert!(document.root_sheet().expect("root").no_connects.is_empty());
     }
 
     #[test]

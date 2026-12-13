@@ -24,7 +24,7 @@ document fully before writing code.
 ## 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 454 passing, 0 failing
+- **Tests:** 458 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later
@@ -72,10 +72,12 @@ find requirements, plans and historical records under `docs/`.
   `Del` deletes it, all through the shared undo history. A second workspace
   opens/saves `.kicad_sch`, draws the supported schematic model on a pan/zoom
   canvas, selects/deletes component placeholders and supported root-sheet objects
-  by UUID, edits existing Value/Footprint fields and places two-point wires,
-  junctions, no-connects and local/global labels with shared undo/redo. Footprint placement from a library, schematic symbol
-  graphics/placement, component deletion, Reference editing and cross-probing
-  are not implemented.
+  by UUID, edits existing Value/Footprint fields and places continuous wire chains,
+  junctions, no-connects and local/global labels with shared undo/redo. Wire clicks
+  add preview vertices, double-click/Enter commits one edit, Backspace removes a
+  vertex and Shift bypasses the grid; the No-Connect tool toggles existing markers.
+  Footprint placement from a library, schematic symbol graphics/placement,
+  component deletion, Reference editing and cross-probing are not implemented.
 - `kicad-parser` imports/exports the documented `.kicad_pcb` subset with
   semantic zones/fills/keepouts, copper arcs, board graphics and standard pad
   shapes, plus `.kicad_sch`, `.kicad_mod` and `.kicad_pro` interchange.
@@ -198,7 +200,7 @@ Add `docs/RELEASE.md` with a beta checklist that records, at minimum:
 The checklist must distinguish verified items from deferred ones; do not mark
 future work complete.
 
-### 3.5 Tests (target: 12–16 new tests, at least 454 total)
+### 3.5 Tests (target: 12–16 new tests, at least 458 total)
 
 Cover at least:
 
@@ -224,7 +226,7 @@ Cover at least:
 - [ ] `docs/USER_GUIDE.md` and `docs/RELEASE.md` exist and are linked.
 - [ ] Benchmarks compile and are documented.
 - [ ] Existing 415 tests still pass.
-- [ ] Test count rises to at least 454, all passing.
+- [ ] Test count rises to at least 458, all passing.
 - [ ] No plugin code is loaded or executed.
 - [ ] Clippy, fmt, strict rustdoc, links, examples and release build pass.
 - [ ] Documentation updated (§5).
