@@ -6,6 +6,12 @@
 > Week 16 release hardening is next. See [`WEEK1_TASKS.md`](WEEK1_TASKS.md) for
 > Week 1 evidence and [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the
 > Week 16 brief.
+>
+> **Repository layout note:** this is primarily a historical milestone record.
+> Original flat paths such as `core/` and `store/` are retained where they
+> describe the initial delivery. Current workspace packages live under
+> `crates/`; requirements and task documents live under `docs/`. See the
+> [documentation index](README.md) for current navigation.
 
 ## Project Setup & Infrastructure
 

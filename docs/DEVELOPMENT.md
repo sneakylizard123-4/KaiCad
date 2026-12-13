@@ -1,6 +1,11 @@
 # Development Guide
 
-Practical instructions for building, testing and hacking on KaiCad.
+Practical instructions for building, testing and hacking on KaiCad. See the
+[documentation index](README.md) for the complete documentation map.
+
+All Cargo packages are grouped under `crates/`. Package names are unchanged, so
+commands such as `cargo test -p core` still work from the repository root. Source
+paths in this guide use the new `crates/<package>/...` layout.
 
 > KaiCad is **pre-alpha**. The data model, schematic and PCB engines, routing,
 > software renderer, persistence, collaboration primitives and a desktop GUI
@@ -157,11 +162,11 @@ benchmarks; a bare `cargo check` misses them.
 | `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 20 |
 | `schematic` (`src/lib.rs` and modules) | 33 |
 | `store` (`src/tests.rs`) | 38 |
-| `kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
+| `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
 
 Unit tests live next to the code (inline `#[cfg(test)] mod tests`, or
 `src/tests.rs` for `core`). Cross-crate integration tests live in
-`kai-cad/tests/smoke.rs`: the workspace root is a virtual manifest, so a root
+`crates/kai-cad/tests/smoke.rs`: the workspace root is a virtual manifest, so a root
 `tests/` directory would not be built.
 
 ## Running the binary
@@ -288,7 +293,7 @@ from the CPU renderer, and no Vulkan loader is required.
 
 ## Examples
 
-Examples live in each package under `<crate>/examples/`. The workspace root is
+Examples live in each package under `crates/<crate>/examples/`. The workspace root is
 a virtual manifest (no `[package]`), so a root-level `examples/` directory
 would **not** be built by Cargo.
 
@@ -319,9 +324,9 @@ cargo run -p core --example
 
 ## Benchmarks
 
-Benchmarks live in `<crate>/benches/` and use
+Benchmarks live in `crates/<crate>/benches/` and use
 [Criterion](https://bheisler.github.io/criterion.rs/book/) with
-`harness = false` (declared in `core/Cargo.toml`).
+`harness = false` (declared in `crates/core/Cargo.toml`).
 
 ```bash
 # Compile the benchmark without running it

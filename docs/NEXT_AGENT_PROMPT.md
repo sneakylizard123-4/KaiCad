@@ -29,8 +29,12 @@ document fully before writing code.
 
 ### Workspace crates
 
-`core`, `schematic`, `pcb`, `renderer`, `gui`, `ai`, `collab`, `plugin`, `store`,
-`kicad-parser`, the `kai-cad` CLI binary and the `kai-cad-gui` desktop binary.
+All packages live under `crates/`: `core`, `schematic`, `pcb`, `renderer`, `gui`,
+`ai`, `collab`, `plugin`, `store`, `kicad-parser` and `kai-cad`. The `kai-cad`
+package builds the CLI, while `gui` builds the `kai-cad-gui` desktop binary. The
+virtual root manifest uses `members = ["crates/*"]`; package names and
+`cargo -p` commands are unchanged. Use the [documentation index](README.md) to
+find requirements, plans and historical records under `docs/`.
 
 ### Weeks 13–15 foundation
 
@@ -111,7 +115,7 @@ document fully before writing code.
 
 ### 3.1 CLI hardening
 
-Extend `kai-cad/src/main.rs` without changing existing successful output
+Extend `crates/kai-cad/src/main.rs` without changing existing successful output
 formats:
 
 - Add an explicit `--self-check` flag as an alias for running with no arguments.
@@ -258,8 +262,8 @@ cargo build --workspace --release
 - `docs/CONTRIBUTING.md` — release checklist and benchmark expectations.
 - `docs/NEXT_AGENT_PROMPT.md` — replace with a post-1.0 roadmap brief or state
   that the 16-week plan is complete.
-- `TODO.md` — mark Week 16 done and list post-beta work.
-- `PRD.md` — update the implementation-status paragraph.
+- `docs/TODO.md` — mark Week 16 done and list post-beta work.
+- `docs/PRD.md` — update the implementation-status paragraph.
 
 ---
 

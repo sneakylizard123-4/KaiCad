@@ -33,8 +33,11 @@
 | **Plugin/Scripting** | Extensible architecture | Rust + Cargo workspace |
 
 ### 2.2 Modular Design
-- Each subsystem is a separate crate in a Cargo workspace
-- Shared types and interfaces via `src/lib.rs`
+- Each subsystem is a separate Cargo package under `crates/`; the virtual root
+  manifest discovers packages with `members = ["crates/*"]`
+- Package names, public APIs and `cargo -p <package>` commands are independent
+  of these repository directory paths
+- Shared types and interfaces via `crates/<package>/src/lib.rs`
 - Plugin system using `cargo` entry points and dynamic loading
 - Transactional editing for data integrity
 

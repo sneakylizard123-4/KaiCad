@@ -1,9 +1,11 @@
 # KaiCad TODO
 
-A living list of completed work and upcoming tasks. For the foundation roadmap
-see [`docs/PLAN.md`](docs/PLAN.md); for the full-KiCad parity program see
-[`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md); for the immediate release pass
-see [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md).
+A living list of completed work and upcoming tasks. Start with the
+[documentation index](README.md). For the foundation roadmap see
+[`PLAN.md`](PLAN.md); for the full-KiCad parity program see
+[`KICAD_PARITY.md`](KICAD_PARITY.md); for the immediate release pass see
+[`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md). All workspace packages live
+under `crates/`; commands continue to use their unchanged Cargo package names.
 
 ## ✅ Done
 
@@ -21,7 +23,7 @@ see [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md).
 - Idempotent migration runner
 - Synchronous SQLite project CRUD (`create`, `load`, `list`, `update`, `delete`)
 - Projection tables rebuilt from the authoritative `projects.document` JSON
-- `store/examples/project_crud.rs`
+- `crates/store/examples/project_crud.rs`
 - Wired store into `kai-cad` self-check and smoke tests
 - Documentation updated; total tests: 85
 - Pushed to GitHub as `af3d0a7`
@@ -33,7 +35,7 @@ see [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md).
 - KiCad pins mapped to name, number, electrical type, position and direction; unknown types become `PinType::Unspecified`
 - Schema v3 migration `0003_symbol_libraries.sql` with `(name)` index
 - Store symbol-library CRUD (`create`, `load`, `list`, `update`, `delete`)
-- `kicad-parser/examples/parse_library.rs`
+- `crates/kicad-parser/examples/parse_library.rs`
 - Parser wired into the `kai-cad` self-check and cross-crate smoke tests
 - Documentation and the next-agent brief updated; total tests: 110
 
@@ -206,7 +208,7 @@ see [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md).
 
 ## 🚧 Next — Week 16: Foundation release readiness
 
-See [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md) for the full brief.
+See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 
 - [ ] Harden CLI argument handling and cover edge cases end to end
 - [ ] Add a user guide for build, plugin management and limitations
@@ -216,7 +218,7 @@ See [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md) for the full brief.
 
 ## 🚧 Full KiCad parity — post-beta program
 
-See [`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md) for the gap matrix, exit
+See [`KICAD_PARITY.md`](KICAD_PARITY.md) for the gap matrix, exit
 criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
 
 - [ ] Integrated project document owning schematic and PCB
@@ -280,6 +282,9 @@ criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
 
 - [x] Add a Markdown link checker to CI (`scripts/check_markdown_links.py`)
 - [x] Add coverage reporting to CI (`cargo-llvm-cov`, `lcov.info` artifact)
+- [x] Group all workspace packages under `crates/`, move `PRD.md` and `TODO.md`
+  into `docs/`, add a documentation index and update repository paths without
+  changing Cargo package names or commands
 - [ ] Add SPDX license headers to new files as they are substantially rewritten
 - [ ] Keep `Cargo.lock` committed
 - [ ] Maintain `docs/NEXT_AGENT_PROMPT.md` as the active brief

@@ -10,11 +10,13 @@ the Vulkan GPU backend and some advanced engines remain incomplete. Contribution
 the architecture forward — or that honestly document what is missing — are
 welcome.
 
-Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for the crate layout and design
-rules, and [`DEVELOPMENT.md`](DEVELOPMENT.md) for build, test and tooling
-instructions. The current release brief — Week 16, beta readiness — is in
-[`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md). The full-KiCad gap analysis and
-delivery sequence are in [`KICAD_PARITY.md`](KICAD_PARITY.md).
+Start with the [documentation index](README.md). Read
+[`ARCHITECTURE.md`](ARCHITECTURE.md) for the crate layout and design rules, and
+[`DEVELOPMENT.md`](DEVELOPMENT.md) for build, test and tooling instructions. All
+workspace packages live under `crates/<package>/`; Cargo package names and `-p`
+commands are unchanged. The current release brief — Week 16, beta readiness — is
+in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md). The full-KiCad gap analysis
+and delivery sequence are in [`KICAD_PARITY.md`](KICAD_PARITY.md).
 
 ## Ground rules
 
@@ -73,7 +75,7 @@ track and via ids with UUIDv5, never `Uuid::new_v4`; do not reintroduce heap  or
   separate `enabled` column.
 - **No silent data loss.** Report or preserve data you cannot represent.
 - **Never edit an applied migration.** Migrations live in
-  `store/migrations/<version>_<name>.sql` and are embedded with `include_str!`.
+  `crates/store/migrations/<version>_<name>.sql` and are embedded with `include_str!`.
   Once a migration has been applied, add a new numbered file rather than
   changing an existing one.
 
@@ -145,10 +147,10 @@ Rules:
 
 | Kind | Location | Notes |
 |------|----------|-------|
-| Unit tests | `<crate>/src/tests.rs` or inline `#[cfg(test)] mod tests` | `core` keeps its tests in `src/tests.rs`; the other crates use inline test modules. |
-| Integration tests | `kai-cad/tests/smoke.rs` | Cross-crate smoke tests that exercise the public API of every library together. The root manifest is virtual, so there is no workspace-level `tests/` target; per-crate integration tests may be added under `<crate>/tests/`. |
-| Benchmarks | `core/benches/*.rs` | Criterion, `harness = false`, registered with `[[bench]]` in `core/Cargo.toml`. |
-| Examples | `core/examples/*.rs`, `pcb/examples/*.rs`, `store/examples/*.rs`, `kicad-parser/examples/*.rs` | Each example needs a `//!` header with the command used to run it. |
+| Unit tests | `crates/<crate>/src/tests.rs` or inline `#[cfg(test)] mod tests` | `core` keeps its tests in `src/tests.rs`; the other crates use inline test modules. |
+| Integration tests | `crates/kai-cad/tests/smoke.rs` | Cross-crate smoke tests that exercise the public API of every library together. The root manifest is virtual, so there is no workspace-level `tests/` target; per-crate integration tests may be added under `crates/<crate>/tests/`. |
+| Benchmarks | `crates/core/benches/*.rs` | Criterion, `harness = false`, registered with `[[bench]]` in `crates/core/Cargo.toml`. |
+| Examples | `crates/core/examples/*.rs`, `crates/pcb/examples/*.rs`, `crates/store/examples/*.rs`, `crates/kicad-parser/examples/*.rs` | Each example needs a `//!` header with the command used to run it. |
 
 Examples must run and benchmarks must at least compile in CI:
 

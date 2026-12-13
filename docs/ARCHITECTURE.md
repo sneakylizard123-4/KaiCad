@@ -26,9 +26,13 @@
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
-layer, a native desktop editor/inspection shell and a thin CLI binary. The long-term
-goal is a complete EDA application
-that is **not** a wrapper around KiCad (see `PRD.md`).
+layer, a native desktop editor/inspection shell and a thin CLI binary. All
+eleven packages live under `crates/`; the root `Cargo.toml` is a virtual manifest
+with `members = ["crates/*"]`. This directory grouping does not change Cargo
+package names, module boundaries or dependency directions. Product requirements,
+plans and contributor guides live under `docs/`; see the
+[documentation index](README.md). The long-term goal is a complete EDA
+application that is **not** a wrapper around KiCad (see [`PRD.md`](PRD.md)).
 
 ## Crate graph
 
@@ -117,10 +121,10 @@ flowchart BT
     studio --> render
 ```
 
-The UI layer has two front ends. `kai-cad` is the CLI (`kai-cad/src/main.rs`):
+The UI layer has two front ends. `kai-cad` is the CLI (`crates/kai-cad/src/main.rs`):
 it prints a banner, supports `--help`/`--version`, manages plugins, and runs a
 deterministic self-check that calls every subsystem. `kai-cad-gui` is KaiCad
-Studio (`gui/`): a native eframe window for board viewing, inspection, DRC,
+Studio (`crates/gui/`): a native eframe window for board viewing, inspection, DRC,
 2D track routing and a schematic workspace with pan/zoom and wire capture.
 Footprint/pad editing, schematic symbol placement and cross-probing remain
 unimplemented.
@@ -188,7 +192,7 @@ boundaries:
 - **One set of PCB primitives.** `core::pcb::{PcbOutline, PcbLayer, Stackup}`
   and `core::Point` are used by `pcb::PcbDesign`, so the project document and
   the PCB engine speak the same types.
-- **Versioning lives in `collab`.** The orphaned `pcb/src/versioning.rs` was
+- **Versioning lives in `collab`.** The orphaned `crates/pcb/src/versioning.rs` was
   deleted; `collab::VersioningManager` owns version history.
 - **No copied modules.** `renderer` no longer contains a copy of the `collab`
   module; it depends only on `pcb` (and dev-only `core`) for board rendering.
@@ -553,7 +557,7 @@ PCB-design round trip, parses a hermetic `.kicad_sym` fixture, and imports,
 exports and re-imports PCB, schematic and footprint fixtures with
 `kicad-parser`.
 Integration tests live
-in `kai-cad/tests/smoke.rs`; the workspace root is a virtual manifest, so a
+in `crates/kai-cad/tests/smoke.rs`; the workspace root is a virtual manifest, so a
 root `tests/` directory would not be built.
 
 ## Data flow: schematic netlist to PCB
@@ -704,7 +708,7 @@ These come from `PRD.md` and `PLAN.md` and constrain every future change.
    (`PRD.md` §1.2, §1.3.11).
 3. **AI output must pass deterministic validation.** kAI may propose changes,
    but nothing is applied until `SuggestionValidator::validate` (and later
-   ERC/DRC) accepts it (`PRD.md` §1.3.12, `ai/src/validator.rs`).
+   ERC/DRC) accepts it (`PRD.md` §1.3.12, `crates/ai/src/validator.rs`).
 4. **Deterministic engineering operations.** No unseeded randomness in geometry,
    routing, netlisting or rule checks (`PLAN.md` §5.1).
 5. **No silent data loss.** Unknown or unsupported data encountered on import

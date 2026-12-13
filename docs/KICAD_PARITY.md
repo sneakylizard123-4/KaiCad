@@ -122,7 +122,8 @@ The exporter and importer are deliberately honest about their boundary:
   internal board id has no KiCad file token, so it is not written to
   `.kicad_pcb`; item UUIDs are preserved instead.
 
-Studio opens and saves `.kicad_pcb` directly. The CLI remains available for conversion and schematic/footprint/project workflows:
+Studio opens and saves `.kicad_pcb` directly. The CLI remains available for
+conversion and schematic/footprint/project workflows:
 
 ```bash
 cargo run -p kai-cad -- pcb import board.kicad_pcb board.kaicad.json
@@ -166,9 +167,10 @@ bundle.
 
 ### Compatibility corpus and validation
 
-`kicad-parser/tests/fixtures/` contains representative `.kicad_sch`,
+`crates/kicad-parser/tests/fixtures/` contains representative `.kicad_sch`,
 `.kicad_pcb`, `.kicad_mod` and `.kicad_pro` files plus a KiCad 10
-`compat-v10.kicad_pcb` board with name-only nets. `kicad-parser/tests/compatibility.rs`
+`compat-v10.kicad_pcb` board with name-only nets.
+`crates/kicad-parser/tests/compatibility.rs`
 round-trips each file and checks that components, pads, zones, arcs, graphics,
 models and unknown nodes survive. It also creates a two-file hierarchy with
 project local libraries and library tables, edits a child sheet, loads it

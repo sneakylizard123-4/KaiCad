@@ -106,15 +106,17 @@ cargo bench -p core --no-run
 - Follow the conventional Rust workflow with `cargo check`, `cargo test`, and `cargo fmt`
 - All code must pass `cargo clippy --workspace --all-targets -- -D warnings`
 - Unit tests live in `src/tests.rs` or inline `#[cfg(test)] mod tests` blocks
-- Cross-crate integration tests live in `kai-cad/tests/smoke.rs`; the workspace
-  root is a virtual manifest and has no test target of its own
-- Benchmarks live in `<crate>/benches/`, examples in `<crate>/examples/`
+- Cross-crate integration tests live in `crates/kai-cad/tests/smoke.rs`; the
+  workspace root is a virtual manifest and has no test target of its own
+- Benchmarks live in `crates/<crate>/benches/`, examples in
+  `crates/<crate>/examples/`; `-p <package>` commands are unchanged by the
+  `crates/` directory grouping
 
 ## Project Layout
 
 ```text
 KaiCad/
-├── Cargo.toml                  # virtual workspace manifest (no [package])
+├── Cargo.toml                  # virtual workspace manifest; members = ["crates/*"]
 ├── Cargo.lock                  # committed lockfile (workspace binaries are shipped)
 ├── rust-toolchain.toml         # stable channel + rustfmt/clippy
 ├── clippy.toml                 # Clippy behaviour (msrv = 1.85)
@@ -122,85 +124,81 @@ KaiCad/
 ├── .github/workflows/ci.yml    # "Check" and "Coverage" CI jobs
 ├── scripts/
 │   └── check_markdown_links.py # relative-link checker used by CI
-├── docs/
-│   ├── ARCHITECTURE.md         # crate graph, layering, data flow, design rules
-│   ├── DEVELOPMENT.md          # setup, commands, examples, benchmarks, CI
-│   ├── CONTRIBUTING.md         # branches, commits, review checklist, license
-│   ├── KICAD_PARITY.md         # full-KiCad gap analysis and parity sequence
-│   └── NEXT_AGENT_PROMPT.md    # self-contained brief for the next implementation pass
-├── core/                       # shared data model (Project, Symbol, Net, Sheet)
-│   ├── src/
-│   ├── examples/
-│   │   └── project_roundtrip.rs
-│   └── benches/
-│       └── serialization.rs
-├── schematic/                  # netlist, connectivity graph, ERC
-├── pcb/                        # PcbDesign, footprints, layers, DRC, routing
-│   ├── src/
-│   │   ├── board.rs            # zones, fills, keepouts, arcs, graphics
-│   │   ├── drc.rs              # deterministic design-rule checking
-│   │   ├── footprint.rs        # pads, shapes and footprint libraries
-│   │   ├── layer.rs            # layer-stack validation
-│   │   ├── routing.rs          # A*, push-and-shove, interactive routing
-│   │   └── lib.rs              # PcbDesign, tracks and vias
-│   └── examples/
-│       └── board_outline.rs
-├── renderer/                   # software 2D/3D renderer + Vulkan config skeleton
-├── gui/                        # KaiCad Studio desktop shell (eframe)
-│   └── src/
-│       ├── app.rs              # StudioState, viewport and eframe panels
-│       ├── demo.rs             # built-in DRC-clean demo board
-│       ├── document.rs         # board/schematic document I/O
-│       ├── editor.rs           # click-to-route track editor and undo/redo
-│       ├── schematic.rs        # schematic canvas transform and wire capture
-│       ├── lib.rs
-│       └── main.rs             # kai-cad-gui binary
-├── ai/                         # kAI subsystem
-├── collab/                     # collaboration layer
-├── plugin/                     # plugin manifests, registry and discovery
-├── store/                      # SQLite engineering database + project CRUD
-│   ├── src/
-│   │   └── lib.rs
-│   ├── migrations/
-│   │   ├── 0001_initial.sql
-│   │   ├── 0002_projection_primary_keys.sql
-│   │   ├── 0003_symbol_libraries.sql
-│   │   ├── 0004_pcb_designs.sql
-│   │   ├── 0005_plugins.sql
-│   │   └── 0006_plugin_enabled.sql
-│   └── examples/
-│       └── project_crud.rs
-├── kicad-parser/               # KiCad symbol, PCB, schematic, footprint and project I/O
-│   ├── src/
-│   │   ├── lib.rs              # `.kicad_sym` parser and shared exports
-│   │   ├── pcb.rs              # `.kicad_pcb` and `.kicad_mod` I/O with preservation
-│   │   ├── schematic.rs        # `.kicad_sch` and `.kicad_pro` preservation
-│   │   ├── project.rs          # recursive bundles and project DRC rules
-│   │   └── library_table.rs    # `sym-lib-table` and `fp-lib-table`
-│   ├── tests/
-│   │   ├── compatibility.rs    # corpus and hierarchy round trips
-│   │   └── fixtures/           # KiCad 8/10 board, schematic, footprint, project
-│   └── examples/
-│       └── parse_library.rs
-├── kai-cad/                    # application binary (kai-cad)
-│   ├── src/
-│   │   └── main.rs
-│   └── tests/
-│       └── smoke.rs            # cross-crate integration smoke tests
-├── PRD.md                      # product requirements
-├── docs/PLAN.md                # implementation plan
-├── docs/PHASE1_TASKS.md        # Phase 1 task breakdown
-└── docs/WEEK1_TASKS.md         # Week 1 deliverables and status
+├── crates/                     # all workspace packages; package names are unchanged
+│   ├── core/                   # shared data model (Project, Symbol, Net, Sheet)
+│   │   ├── src/
+│   │   ├── examples/project_roundtrip.rs
+│   │   └── benches/serialization.rs
+│   ├── schematic/              # netlist, connectivity graph, ERC
+│   ├── pcb/                    # PcbDesign, footprints, layers, DRC, routing
+│   │   ├── src/
+│   │   │   ├── board.rs        # zones, fills, keepouts, arcs, graphics
+│   │   │   ├── drc.rs          # deterministic design-rule checking
+│   │   │   ├── footprint.rs    # pads, shapes and footprint libraries
+│   │   │   ├── layer.rs        # layer-stack validation
+│   │   │   ├── routing.rs      # A*, push-and-shove, interactive routing
+│   │   │   └── lib.rs          # PcbDesign, tracks and vias
+│   │   └── examples/board_outline.rs
+│   ├── renderer/               # software 2D/3D renderer + Vulkan config skeleton
+│   ├── gui/                    # KaiCad Studio desktop shell (eframe)
+│   │   └── src/
+│   │       ├── app.rs          # StudioState, viewport and eframe panels
+│   │       ├── demo.rs         # built-in DRC-clean demo board
+│   │       ├── document.rs     # board/schematic document I/O
+│   │       ├── editor.rs       # click-to-route track editor and undo/redo
+│   │       ├── schematic.rs    # schematic canvas transform and wire capture
+│   │       ├── lib.rs
+│   │       └── main.rs         # kai-cad-gui binary
+│   ├── ai/                     # kAI subsystem
+│   ├── collab/                 # collaboration layer
+│   ├── plugin/                 # plugin manifests, registry and discovery
+│   ├── store/                  # SQLite engineering database + project CRUD
+│   │   ├── src/lib.rs
+│   │   ├── migrations/         # immutable, numbered SQL migrations 0001–0006
+│   │   └── examples/project_crud.rs
+│   ├── kicad-parser/           # KiCad symbol, PCB, schematic, footprint, project I/O
+│   │   ├── src/
+│   │   │   ├── lib.rs          # `.kicad_sym` parser and shared exports
+│   │   │   ├── pcb.rs          # `.kicad_pcb` and `.kicad_mod` I/O with preservation
+│   │   │   ├── schematic.rs    # `.kicad_sch` and `.kicad_pro` preservation
+│   │   │   ├── project.rs      # recursive bundles and project DRC rules
+│   │   │   └── library_table.rs # `sym-lib-table` and `fp-lib-table`
+│   │   ├── tests/
+│   │   │   ├── compatibility.rs # corpus and hierarchy round trips
+│   │   │   └── fixtures/       # KiCad 8/10 board, schematic, footprint, project
+│   │   └── examples/parse_library.rs
+│   └── kai-cad/                # application binary (kai-cad)
+│       ├── src/main.rs
+│       └── tests/smoke.rs      # cross-crate integration smoke tests
+└── docs/
+    ├── README.md               # documentation index and repository map
+    ├── ARCHITECTURE.md         # crate graph, layering, data flow, design rules
+    ├── DEVELOPMENT.md          # setup, commands, examples, benchmarks, CI
+    ├── CONTRIBUTING.md         # branches, commits, review checklist, license
+    ├── PRD.md                  # product requirements
+    ├── PLAN.md                 # implementation plan
+    ├── TODO.md                 # living task list
+    ├── KICAD_PARITY.md         # full-KiCad gap analysis and parity sequence
+    ├── NEXT_AGENT_PROMPT.md    # brief for the next implementation pass
+    ├── PHASE1_TASKS.md         # Phase 1 task breakdown
+    └── WEEK1_TASKS.md          # Week 1 deliverables and historical evidence
 ```
 
+The `crates/` grouping changes paths only. Cargo package names and all `-p`
+commands remain the same, and relative dependencies between sibling crates still
+resolve normally.
+
 ## Documentation
+
+Start with the [documentation index](docs/README.md).
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crate graph, layering, core data model, validation surfaces and design rules
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — prerequisites, toolchain, commands, examples, benchmarks, CI and troubleshooting
 - [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) — branch/commit conventions, no-warnings policy, tests, review checklist, license headers
 - [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md) — self-contained brief for the next implementation pass (Week 16)
-- [`PRD.md`](PRD.md) — master product requirements document
+- [`docs/PRD.md`](docs/PRD.md) — master product requirements document
 - [`docs/PLAN.md`](docs/PLAN.md) — implementation roadmap and technical approach
+- [`docs/TODO.md`](docs/TODO.md) — completed work, upcoming tasks and housekeeping
 - [`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md) — full-KiCad gap analysis, parity milestones, current editor scope and the KiCad file-interchange boundary
 - [`docs/PHASE1_TASKS.md`](docs/PHASE1_TASKS.md) — Phase 1 (weeks 1–4) task breakdown
 - [`docs/WEEK1_TASKS.md`](docs/WEEK1_TASKS.md) — Week 1 deliverables and verification status

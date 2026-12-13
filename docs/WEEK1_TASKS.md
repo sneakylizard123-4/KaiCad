@@ -1,5 +1,10 @@
 # KaiCad Week 1 — Project Scaffolding
 
+> **Historical record.** The flat package paths below describe the original
+> Week 1 structure and are intentionally preserved as evidence. Current
+> packages live under `crates/`; use the [documentation index](README.md) and
+> [development guide](DEVELOPMENT.md) for the current layout and commands.
+
 ## Goal
 Set up the foundational project structure, tooling, and initial development environment.
 
