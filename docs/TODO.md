@@ -206,6 +206,14 @@ under `crates/`; commands continue to use their unchanged Cargo package names.
 - KiCad 10 board fixture, hierarchy edit/save/reopen test and a 19-board / 19-project template corpus validated with KiCad 10.0.6
 - 17 new tests; total tests: 384
 
+### KaiCad Studio document launcher
+- No-argument `kai-cad-gui` now opens a launcher instead of going straight to the demo board
+- New/open/demo board and schematic actions, blank two-layer PCB creation, and a **Launcher** return action in the editor
+- Most-recent-first session history with duplicate removal, a bounded eight-entry list, and direct document reopening
+- Command-line document paths still open their editor directly; failed launcher opens keep the current document and show an error
+- Session recents never write a preferences or history file; unified `.kicad_pro` project management remains deferred
+- 5 new tests (navigation/rendering/recents and blank-board behavior); total tests: 415
+
 ## 🚧 Next — Week 16: Foundation release readiness
 
 See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
@@ -214,7 +222,7 @@ See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 - [ ] Add a user guide for build, plugin management and limitations
 - [ ] Add performance baselines without timing assertions
 - [ ] Complete the release checklist and compatibility audit
-- [ ] Target: ≥410 tests, clippy/fmt/doc/link/release clean
+- [ ] Target: ≥415 tests, clippy/fmt/doc/link/release clean
 
 ## 🚧 Full KiCad parity — post-beta program
 
@@ -250,6 +258,7 @@ criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
 
 ### Custom GUI (post-Phase-2 increment)
 - ✅ Native `gui` crate and `kai-cad-gui` binary using eframe/egui
+- ✅ Document launcher with new/open/demo actions and session-only recent documents
 - ✅ Native `.kicad_pcb` open/save (JSON optional), demo board, 2D/3D software viewport, DRC and stackup/footprint inspection
 - ✅ Keyboard shortcuts, drag-and-drop opening and headless state tests
 - ✅ Click-to-route track editing with DRC preflight and undo/redo

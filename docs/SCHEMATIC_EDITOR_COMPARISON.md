@@ -1,0 +1,197 @@
+# KaiCad Schematic Editor vs KiCad 10
+
+This is a **current-code comparison**, not a statement of KaiCad's long-term
+scope. KaiCad is pre-alpha. Its schematic workspace is currently a useful
+viewer and early wire editor; it is not yet a general-purpose schematic capture
+editor comparable to KiCad 10.
+
+For project-wide goals and file-format boundaries, see the
+[KiCad parity program](KICAD_PARITY.md). The PCB-specific comparison is in
+[PCB Editor vs KiCad 10](PCB_EDITOR_COMPARISON.md).
+
+## How this comparison was made
+
+The KaiCad side is based on the current `gui`, `core`, `schematic` and
+`kicad-parser` implementations and tests, especially:
+
+- `crates/gui/src/schematic.rs`: schematic document, wire commands and canvas.
+- `crates/gui/src/app.rs`: menus, file actions, status and editor integration.
+- `crates/gui/src/document.rs`: schematic loading, saving and source retention.
+- `crates/kicad-parser/src/schematic.rs`: supported interchange semantics.
+- `crates/schematic/src/`: netlist, graph and library-independent ERC engines.
+
+The reference is the official
+[KiCad 10 Schematic Editor manual](https://docs.kicad.org/10.0/en/eeschema/eeschema.html),
+versioned for KiCad 10.0.8 at the time of this audit. The comparison covers
+user-facing editing and related workflows; it is not an inventory of every
+KiCad preference or toolbar icon.
+
+> **Important distinction:** parsing, retaining or exporting an object does
+> not make it editable in Studio. Likewise, an engine API is not an interactive
+> editor feature until the GUI exposes it and connects the result to the right
+> document. Statuses below reflect the integrated user workflow.
+
+## What KaiCad already provides
+
+| Area | Current KaiCad schematic editor |
+|------|---------------------------------|
+| Documents | Create an empty schematic and open/save the requested `.kicad_sch` file directly. |
+| Navigation | Pan, pointer-centered zoom and fit the simplified root-sheet canvas. |
+| Display | Show wires, junctions, no-connects, labels, fixed-size component rectangles and child-sheet boxes; no library symbol bodies or pins are rendered. |
+| Static inspection | List component and sheet summaries plus import-preservation warnings; these lists are not selection or property editors. |
+| Wire entry | Append one two-point segment, rounding each endpoint numerically to a fixed 1.27 mm grid. |
+| Wire feedback | Highlight the first point and preview a line to the pointer; `Esc` cancels it. The preview endpoint uses the unrounded pointer position. |
+| Wire history | Up to 64 whole-document snapshots support undo/redo of wire additions. |
+| Interchange | Preserve the current schematic document's source and parser retention information on save. This is not full semantic coverage. |
+| Supporting engines | Lower-level APIs can generate a netlist and run five ERC rules over caller-supplied symbols/nets; they are not connected to Studio's canvas workflow. |
+
+These features are a starting point. They do not yet form a complete
+place–connect–annotate–check–transfer-to-PCB workflow.
+
+## Missing or partial editor features
+
+Legend: **Partial** means that only a limited workflow or a lower-level engine
+exists. **Missing** means the Studio schematic editor does not expose the
+capability.
+
+### 1. Fundamental schematic editing
+
+| Capability | Status | Gap compared with KiCad 10 |
+|----------|--------|-----------------------------|
+| Object selection | **Missing** | No click, rectangle/lasso, multi-select or selection-filter workflow for schematic objects. |
+| Move, drag and transform | **Missing** | Symbols, wires, labels, pins and fields cannot be interactively moved, dragged with connectivity, rotated or mirrored. |
+| Property editing | **Missing** | No symbol/wire/label/sheet property dialogs, live properties panel or multi-object property editing. |
+| Deletion and clipboard operations | **Missing** | No general delete, cut, copy, paste or duplicate commands. |
+| Complete undo/redo | **Partial** | Wire additions have a limited command history; edits to other object types are not yet general undoable editor commands. |
+| Symbols | **Partial** | Imported components are represented, but there is no library chooser, placement tool, multi-unit handling or alternate body-style workflow. |
+| Symbol fields | **Missing** | No interactive editing of reference, value, footprint, datasheet, custom fields, visibility, position or text styling. |
+| Annotation | **Missing** | No automatic/manual annotation, annotation scope controls or resolution of duplicate/unassigned references in the editor. |
+| Symbol Fields Table | **Missing** | No spreadsheet-like bulk editing of symbol fields across the schematic or hierarchy. |
+| Groups and alignment | **Missing** | No groups, align/distribute commands or object-array convenience workflows. |
+
+KiCad's
+[schematic editing tools](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#schematic-editing-operations),
+[object properties](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#editing-object-properties),
+[symbol workflows](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#working-with-symbols)
+and [annotation](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#reference-designators-and-symbol-annotation)
+are the reference areas for this group.
+
+### 2. Drawing, connectivity and electrical meaning
+
+| Capability | Status | Gap compared with KiCad 10 |
+|----------|--------|-----------------------------|
+| Wire drawing | **Partial** | Two-click, single-segment entry exists, but continuous multi-segment drawing, configurable 90°/45°/any-angle routing, drag behavior and editing of existing wire geometry are missing. |
+| Connection-aware editing | **Missing** | Endpoints are only rounded to the grid. There is no lookup/snapping to existing wires, components or pins; no automatic junction maintenance; and no connectivity-preserving dragging. |
+| Junctions and no-connects | **Missing** | Junctions and no-connect flags can be represented by interchange data, but cannot be placed, selected or edited in the canvas. |
+| Labels | **Missing** | Local, global, hierarchical and directive labels are not placeable or editable, despite display/import support for labels. |
+| Power symbols | **Missing** | No power-symbol chooser, placement workflow or full power-pin/net semantics in the editor. |
+| Buses | **Missing** | No buses, bus entries, bus members, vector/net-group handling or associated connectivity editing. |
+| Net and component classes | **Missing** | No editor for class assignments, directive labels, component classes or schematic rule areas. |
+| Accurate symbol graphics and pins | **Missing** | Components are fixed-size rectangles. Library symbol bodies, pins, pin names/numbers/types, unconnected markers, field layout/formatting and graphical objects are not rendered; stored component rotation/unit is not reflected. |
+| Drawing objects | **Missing** | No creation/editing of graphic lines, rectangles, circles, arcs, curves, text, text boxes, tables or bitmap images. |
+| Net derived from canvas geometry | **Missing** | Adding a wire only appends geometry to the root sheet. The netlist engine consumes caller-supplied symbols/nets, is not a dependency of the GUI, and is not driven by canvas geometry; imported schematics initialize its corresponding semantic symbol/net slices empty. |
+| Net design rules | **Missing** | Net-class definitions are not connected to board constraints or a schematic-to-PCB rule transfer workflow. |
+
+See KiCad's sections on
+[wires and electrical connections](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#electrical-connections),
+[buses](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#buses),
+[power symbols](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#power-symbols),
+[net classes](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#schematic-netclasses)
+and [graphics](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#graphics_and_text).
+
+### 3. Hierarchy and reusable design
+
+| Capability | Status | Gap compared with KiCad 10 |
+|----------|--------|----------------------------|
+| Multi-sheet editing | **Missing** | Wire edits and most drawing target the root sheet. There is no create/open/navigate workflow for multiple top-level sheets or hierarchical subsheets; Studio loads only the requested file, not recursive child-sheet contents. |
+| Hierarchy navigator | **Missing** | No tree showing sheet instances, used-once/reused sheets, root sheets or the current sheet. |
+| Sheet connections | **Missing** | No hierarchical labels, editable sheet pins, pin/label synchronization or global-label navigation across sheets. |
+| Sheet settings | **Missing** | No sheet/page settings, title-block editing or per-sheet presentation controls in Studio. |
+| Reusable design blocks | **Missing** | No design-block browser, creation, update or placement workflow. |
+| Assembly/design variants | **Missing** | No variant definitions, per-symbol field/population overrides, DNP view or variant-aware outputs. |
+
+KiCad 10 supports flat, simple and complex hierarchy in its
+[multiple-sheet editor workflow](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#hierarchical-schematics),
+plus [design blocks](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#schematic-design-blocks)
+and [design variants](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#schematic-design-variants).
+Source retention for hierarchical constructs is not equivalent to these editor
+workflows.
+
+### 4. Checking, inspection and PCB integration
+
+| Capability | Status | Gap compared with KiCad 10 |
+|----------|--------|----------------------------|
+| Interactive ERC | **Missing** | Studio has no schematic ERC action, markers, navigation, severity configuration, exclusions or geometry-aware run. A separate library engine implements five checks over caller-supplied netlists, but that is only a partial backend foundation. |
+| Pin-conflict rules | **Missing** | No configurable pin-type/electrical-type conflict map or equivalent comprehensive ERC coverage in the editor. |
+| Find and search | **Missing** | No schematic find tool, search panel, reference/text search or navigation to results. |
+| Net inspection | **Missing** | No interactive net highlighting, net navigator or connected-pin inspection. |
+| Footprint assignment | **Missing** | No footprint chooser, footprint field picker or footprint assignment tool connected to library metadata. |
+| Update PCB from schematic | **Missing** | No forward annotation of components, nets, footprints, UUID links or design constraints into the current board. |
+| Back annotation | **Missing** | No controlled update of schematic references/fields from PCB edits. |
+| Cross-probing | **Missing** | No symbol/footprint, pin/pad or net synchronization and highlighting between schematic, PCB and 3D views. |
+| Unified project | **Missing** | Schematic and board are independent in-memory documents; loading a schematic does not load its corresponding project and PCB. |
+
+KiCad's [inspection](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#inspecting-a-schematic),
+[ERC](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#erc),
+[footprint assignment](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#assigning-footprints)
+and [forward/back annotation](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#schematic-to-pcb)
+describe the missing end-to-end workflow. KaiCad's launcher changes documents;
+it is not a substitute for project-level annotation or cross-probing.
+
+### 5. Libraries, outputs and configuration
+
+| Capability | Status | Gap compared with KiCad 10 |
+|----------|--------|----------------------------|
+| Symbol library browser/manager | **Missing** | No installed-library chooser, library table management, project/global library discovery or symbol search in Studio. |
+| Symbol editor | **Missing** | No graphical symbol/pin/field creation, body-style/unit editing, derived symbols or symbol validation UI. |
+| Library synchronization | **Missing** | No compare/update/exchange-symbol workflow or project/library link management. |
+| Simulation | **Missing** | No ngspice integration, simulation model assignment, SPICE directives, analyses, probes or result views. |
+| Printing and plotting | **Missing** | No schematic PDF/SVG/PostScript/HPGL plotting or print workflow from the editor. |
+| Bill of materials | **Missing** | No configurable, variant-aware BOM generation from the schematic editor. |
+| Netlist output | **Partial** | KiCad netlist export exists below the GUI; the editor has no export workflow, third-party formats or geometry-complete connectivity. |
+| Studio import formats | **Partial** | Studio accepts only `.kicad_sch`. Legacy KiCad, Altium, EAGLE, LTspice, PADS Logic, CADSTAR, gEDA/Lepton and EasyEDA schematic import workflows are absent. |
+| Grid, snapping and units | **Partial** | Pan/zoom and fixed arithmetic endpoint rounding exist, but connected-object snapping, a visible/configurable grid, grid overrides, units and zoom-to-selection/page are missing. |
+| Preferences and shortcuts | **Missing** | No configurable themes, toolbars, mouse behavior, display options or hotkey editor. |
+| File browser and project settings | **Partial** | Direct paths can be entered, but no native file picker, project-level settings UI, persistent project workspace or autosave/recovery workflow exists. |
+
+Reference areas in KiCad's manual include
+[symbol libraries and editing](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#symbols-and-symbol-libraries),
+[output generation](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#generating-outputs),
+[simulation](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#simulator)
+and [advanced topics](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#advanced).
+The available Studio import-format workflow should also be contrasted with
+KiCad's [schematic importers](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#importing-schematics).
+
+### Keyboard workflow
+
+KaiCad has shared open/save/undo commands, view shortcuts and `Esc` to cancel a
+pending wire. It lacks schematic editing shortcuts such as KiCad's symbol,
+power, wire, bus, label, junction, no-connect, properties, move, drag, rotate,
+find, hierarchy and Update PCB commands. Delete/arrows/rotation/flip are
+currently board-only, and there is no hotkey customization. See KiCad's
+[hotkey reference](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#hotkeys).
+Shortcuts should follow real editor tools; adding bindings before selection,
+properties and placement exist would not close the feature gap.
+
+## Highest-priority gaps for a usable editor
+
+The order below favors a usable engineering loop over isolated toolbar parity.
+It is a recommendation, not a committed schedule.
+
+1. **General selection, properties and transactional editing.** Select symbols,
+   wires and labels; move/drag/delete them; edit fields; make all operations
+   undoable.
+2. **Real symbol placement and graphics.** Add a library browser, symbol/pin
+   rendering, placement, rotation/mirroring, field editing and annotation.
+3. **Complete connectivity tools.** Continuous wires, junctions, no-connects,
+   labels, power symbols and buses, followed by geometry-derived connectivity.
+4. **Hierarchy and ERC navigation.** Build the sheet hierarchy, sheet pins,
+   annotation across instances and an interactive ERC/results workflow.
+5. **Schematic-to-PCB linkage.** Assign footprints, update the PCB, cross-probe,
+   maintain stable identity and expose unconnected nets in both editors.
+6. **Libraries, BOM/plots and simulation.** Complete production workflows once
+   the underlying editable schematic is trustworthy.
+
+A meaningful first editor milestone is not “opens `.kicad_sch` files.” It is:
+**capture a small multi-component circuit from an empty document, annotate it,
+run meaningful ERC, save/reopen it, and update a PCB from its connectivity.**

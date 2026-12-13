@@ -11,11 +11,12 @@ use renderer::{
 };
 use uuid::Uuid;
 
-use crate::demo::demo_design;
+use crate::demo::{blank_design, demo_design};
 use crate::document::{DocumentError, save_design};
 use crate::editor::{
     BoardSelection, MOVE_GRID, RouteClick, RouteEditError, TrackEditor, footprint_board_bounds,
 };
+use crate::launcher::{LauncherDocumentKind, RecentDocuments};
 use crate::schematic::{
     SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicTransform, WIRE_GRID, WireClick,
 };
@@ -80,6 +81,7 @@ pub enum StudioMode {
 pub struct StudioState {
     design: PcbDesign,
     path: Option<PathBuf>,
+    is_demo: bool,
     view: ViewMode,
     board_view: BoardView,
     report: DrcReport,
@@ -99,10 +101,31 @@ impl StudioState {
         Self {
             design,
             path: None,
+            is_demo: true,
             view: ViewMode::TwoD,
             board_view: BoardView::default(),
             report,
             notice: Notice::info("Demo board loaded. Select Route to edit copper."),
+            revision: 0,
+            editor,
+            tool: StudioTool::Inspect,
+            dirty: false,
+        }
+    }
+
+    /// Start with an empty two-layer board.
+    pub fn new_blank() -> Self {
+        let design = blank_design();
+        let report = run_drc(&design, &design.rules);
+        let editor = TrackEditor::new(&design);
+        Self {
+            design,
+            path: None,
+            is_demo: false,
+            view: ViewMode::TwoD,
+            board_view: BoardView::default(),
+            report,
+            notice: Notice::info("New board created. Use Save board as to choose a file."),
             revision: 0,
             editor,
             tool: StudioTool::Inspect,
@@ -118,6 +141,7 @@ impl StudioState {
         Self {
             design,
             path: None,
+            is_demo: false,
             view: ViewMode::TwoD,
             board_view: BoardView::default(),
             report,
@@ -133,6 +157,7 @@ impl StudioState {
     pub fn reset_demo(&mut self) {
         self.design = demo_design();
         self.path = None;
+        self.is_demo = true;
         self.board_view = BoardView::default();
         self.revision = self.revision.wrapping_add(1);
         self.report = run_drc(&self.design, &self.design.rules);
@@ -140,6 +165,20 @@ impl StudioState {
         self.tool = StudioTool::Inspect;
         self.dirty = false;
         self.notice = Notice::info("Demo board loaded.");
+    }
+
+    /// Replace the current board with an empty two-layer board and clear its path.
+    pub fn reset_blank(&mut self) {
+        self.design = blank_design();
+        self.path = None;
+        self.is_demo = false;
+        self.board_view = BoardView::default();
+        self.revision = self.revision.wrapping_add(1);
+        self.report = run_drc(&self.design, &self.design.rules);
+        self.editor.reset(&self.design);
+        self.tool = StudioTool::Inspect;
+        self.dirty = false;
+        self.notice = Notice::info("New board created. Use Save board as to choose a file.");
     }
 
     /// Open a board file. On failure the current board is left unchanged.
@@ -150,6 +189,7 @@ impl StudioState {
                 let preserved = loaded.warnings.len();
                 self.design = loaded.design;
                 self.path = Some(path.to_path_buf());
+                self.is_demo = false;
                 self.board_view = BoardView::default();
                 self.revision = self.revision.wrapping_add(1);
                 self.report = run_drc(&self.design, &self.design.rules);
@@ -557,13 +597,15 @@ impl StudioState {
         self.revision
     }
 
-    /// File name when opened, otherwise a friendly demo label.
+    /// File name when opened, otherwise a friendly document label.
     pub fn display_name(&self) -> String {
         self.path
             .as_deref()
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Demo board".to_string())
+            .unwrap_or_else(|| {
+                if self.is_demo { "Demo board" } else { "Untitled board" }.to_string()
+            })
     }
 }
 
@@ -848,12 +890,20 @@ pub struct StudioApp {
     viewport: Viewport,
     file_dialog: Option<FileDialog>,
     show_about: bool,
+    launcher_visible: bool,
+    editor_started: bool,
+    recent_documents: RecentDocuments,
 }
 
 impl StudioApp {
     /// Create the app, optionally opening a board or schematic supplied on the command line.
+    /// Without a path, the launcher is shown before any editor.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        configure_style(&cc.egui_ctx);
+        Self::from_context(&cc.egui_ctx, initial_path)
+    }
+
+    fn from_context(ctx: &egui::Context, initial_path: Option<PathBuf>) -> Self {
+        configure_style(ctx);
         let mut app = Self {
             state: StudioState::new_demo(),
             mode: StudioMode::Board,
@@ -866,6 +916,9 @@ impl StudioApp {
             viewport: Viewport::new(),
             file_dialog: None,
             show_about: false,
+            launcher_visible: initial_path.is_none(),
+            editor_started: false,
+            recent_documents: RecentDocuments::default(),
         };
         if let Some(path) = initial_path {
             if is_schematic_path(&path) {
@@ -877,10 +930,40 @@ impl StudioApp {
         app
     }
 
+    fn launch_editor(&mut self) {
+        self.launcher_visible = false;
+        self.editor_started = true;
+    }
+
+    fn show_launcher(&mut self) {
+        self.launcher_visible = true;
+        self.file_dialog = None;
+    }
+
+    fn new_board(&mut self) {
+        self.state.reset_blank();
+        self.path_input.clear();
+        self.mode = StudioMode::Board;
+        self.launch_editor();
+    }
+
+    fn new_demo_board(&mut self) {
+        self.state.reset_demo();
+        self.path_input.clear();
+        self.mode = StudioMode::Board;
+        self.launch_editor();
+    }
+
     fn open_board(&mut self, path: PathBuf) {
         self.path_input = path.display().to_string();
-        let _ = self.state.open_path(&path);
+        let opened = self.state.open_path(&path).is_ok();
         self.mode = StudioMode::Board;
+        if opened {
+            self.recent_documents.remember(LauncherDocumentKind::Board, &path);
+            self.launch_editor();
+        } else if !self.launcher_visible {
+            self.editor_started = true;
+        }
     }
 
     fn new_schematic(&mut self) {
@@ -889,10 +972,12 @@ impl StudioApp {
         self.mode = StudioMode::Schematic;
         self.schematic_notice =
             Notice::info("New schematic created. Click two points to add a wire.");
+        self.launch_editor();
     }
 
     fn open_schematic(&mut self, path: PathBuf) {
         self.schematic_path_input = path.display().to_string();
+        self.mode = StudioMode::Schematic;
         let mut document = self.schematic.take().unwrap_or_else(SchematicDocument::empty);
         match document.open_path(&path) {
             Ok(()) => {
@@ -904,11 +989,16 @@ impl StudioApp {
                     text.push_str(&format!("; {preserved} schematic construct(s) preserved"));
                 }
                 self.schematic_notice = Notice::info(text);
+                self.recent_documents.remember(LauncherDocumentKind::Schematic, &path);
+                self.launch_editor();
             }
             Err(error) => {
                 self.schematic = Some(document);
                 self.mode = StudioMode::Schematic;
                 self.schematic_notice = Notice::error(error.to_string());
+                if !self.launcher_visible {
+                    self.editor_started = true;
+                }
             }
         }
     }
@@ -921,6 +1011,7 @@ impl StudioApp {
             Ok(()) => {
                 self.schematic_path_input = path.display().to_string();
                 self.schematic_notice = Notice::info(format!("Saved {}", path.display()));
+                self.recent_documents.remember(LauncherDocumentKind::Schematic, &path);
             }
             Err(error) => {
                 self.schematic_notice = Notice::error(error.to_string());
@@ -940,6 +1031,7 @@ impl StudioApp {
     fn save_board(&mut self, path: PathBuf) {
         if self.state.save_path(&path).is_ok() {
             self.path_input = path.display().to_string();
+            self.recent_documents.remember(LauncherDocumentKind::Board, &path);
         }
     }
 
@@ -1266,11 +1358,15 @@ impl StudioApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.label(RichText::new("KaiCad").strong().size(17.0).color(ACCENT));
                 ui.add_space(4.0);
+                if ui.button("Launcher").on_hover_text("Return to the KaiCad launcher").clicked() {
+                    self.show_launcher();
+                }
                 ui.menu_button("File", |ui| {
+                    if ui.button("New board").clicked() {
+                        self.new_board();
+                    }
                     if ui.button("New demo board").clicked() {
-                        self.state.reset_demo();
-                        self.path_input.clear();
-                        self.mode = StudioMode::Board;
+                        self.new_demo_board();
                     }
                     if ui.button("Open board…").clicked() {
                         self.open_dialog();
@@ -1489,6 +1585,144 @@ impl StudioApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Studio · pre-alpha").weak().small());
                 });
+            });
+        });
+    }
+
+    fn launcher_panel(&mut self, ctx: &egui::Context) {
+        let recent_documents = self.recent_documents.entries().to_vec();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let width = ui.available_width().min(820.0);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(width);
+                ui.add_space((ui.available_height() / 10.0).clamp(18.0, 58.0));
+                ui.label(RichText::new("KaiCad").strong().size(40.0).color(ACCENT));
+                ui.label(RichText::new("STUDIO").strong().size(18.0));
+                ui.label(RichText::new("Electronics design workspace · pre-alpha").weak());
+                ui.add_space(12.0);
+                if self.editor_started {
+                    if ui
+                        .add(
+                            egui::Button::new("Continue current document")
+                                .min_size([220.0, 32.0].into()),
+                        )
+                        .clicked()
+                    {
+                        self.launch_editor();
+                    }
+                    ui.add_space(8.0);
+                }
+
+                ui.columns(2, |columns| {
+                    egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
+                        ui.set_min_height(176.0);
+                        ui.heading("Schematic Editor");
+                        ui.label("Capture components, wires and labels in a .kicad_sch document.");
+                        ui.add_space(10.0);
+                        if ui.button("New schematic").clicked() {
+                            self.new_schematic();
+                        }
+                        if ui.button("Open schematic…").clicked() {
+                            self.open_schematic_dialog();
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .small_button("Open demo schematic")
+                            .on_hover_text("Explore the built-in schematic without opening a file")
+                            .clicked()
+                        {
+                            self.schematic = Some(SchematicDocument::demo());
+                            self.schematic_path_input.clear();
+                            self.schematic_notice = Notice::info(
+                                "Demo schematic loaded. Click two points to add a wire.",
+                            );
+                            self.mode = StudioMode::Schematic;
+                            self.launch_editor();
+                        }
+                    });
+                    egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
+                        ui.set_min_height(176.0);
+                        ui.heading("PCB Editor");
+                        ui.label("Inspect, route and check a two-layer .kicad_pcb board.");
+                        ui.add_space(10.0);
+                        if ui.button("New PCB").clicked() {
+                            self.new_board();
+                        }
+                        if ui.button("Open PCB…").clicked() {
+                            self.open_dialog();
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .small_button("Open demo board")
+                            .on_hover_text(
+                                "Explore the built-in routed board without opening a file",
+                            )
+                            .clicked()
+                        {
+                            self.new_demo_board();
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("Recent documents");
+                if recent_documents.is_empty() {
+                    ui.label(
+                        RichText::new("Documents opened or saved during this session appear here.")
+                            .weak(),
+                    );
+                } else {
+                    for document in &recent_documents {
+                        let name = document
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| document.path.display().to_string());
+                        let kind = match document.kind {
+                            LauncherDocumentKind::Board => "PCB",
+                            LauncherDocumentKind::Schematic => "Schematic",
+                        };
+                        if ui
+                            .button(format!("{name}  ·  {kind}"))
+                            .on_hover_text(document.path.display().to_string())
+                            .clicked()
+                        {
+                            match document.kind {
+                                LauncherDocumentKind::Board => {
+                                    self.open_board(document.path.clone())
+                                }
+                                LauncherDocumentKind::Schematic => {
+                                    self.open_schematic(document.path.clone());
+                                }
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Session history only · not stored on disk").weak().small(),
+                    );
+                }
+                let notice = if self.mode == StudioMode::Schematic {
+                    &self.schematic_notice
+                } else {
+                    self.state.notice()
+                };
+                if notice.kind == NoticeKind::Error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&notice.text).color(ERROR_COLOR));
+                }
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(
+                        "Native KiCad board and schematic documents · software rendering",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(6.0);
+                if ui.small_button("Quit KaiCad Studio").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             });
         });
     }
@@ -2617,10 +2851,10 @@ impl StudioApp {
                      A Vulkan GPU backend is not implemented.",
                 );
                 ui.label(
-                    "Current shell: board opening/saving, 2D/3D views with 2D zoom/pan, \
-                     stackup and footprint inspection, DRC, undoable track routing, \
-                     board-object selection with nudge/rotate/flip/delete, and a \
-                     schematic workspace with pan/zoom and wire capture.",
+                    "Current shell: a document launcher, board opening/saving, 2D/3D views \
+                     with 2D zoom/pan, stackup and footprint inspection, DRC, undoable \
+                     track routing, board-object selection with nudge/rotate/flip/delete, \
+                     and a schematic workspace with pan/zoom and wire capture.",
                 );
                 ui.label(
                     "Footprint placement from a library, pad editing, schematic symbol placement \
@@ -2633,6 +2867,29 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.launcher_visible {
+            if self.file_dialog.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                self.file_dialog = None;
+            } else if self.file_dialog.is_none() {
+                let dropped = ctx.input(|input| {
+                    input.raw.dropped_files.first().and_then(|file| file.path.clone())
+                });
+                if let Some(path) = dropped {
+                    if is_schematic_path(&path) {
+                        self.open_schematic(path);
+                    } else {
+                        self.open_board(path);
+                    }
+                }
+            }
+            if self.launcher_visible {
+                self.launcher_panel(ctx);
+                self.file_dialog_window(ctx);
+                self.about_window(ctx);
+                return;
+            }
+        }
         self.handle_input(ctx);
         self.menu_bar(ctx);
         self.left_panel(ctx);
@@ -2829,6 +3086,77 @@ mod tests {
         design.tracks[1].layer = design.tracks[0].layer;
         design.tracks[1].path = design.tracks[0].path.clone();
         design
+    }
+
+    #[test]
+    fn launcher_navigation_creates_blank_and_demo_documents() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        assert!(app.launcher_visible);
+        assert!(!app.editor_started);
+
+        app.new_board();
+        assert!(!app.launcher_visible);
+        assert!(app.editor_started);
+        assert_eq!(app.mode, StudioMode::Board);
+        assert_eq!(app.state.display_name(), "Untitled board");
+        assert_eq!(app.state.path(), None);
+        assert!(app.state.design().footprints.is_empty());
+        assert!(app.state.design().tracks.is_empty());
+        assert!(app.state.report().is_valid());
+
+        app.show_launcher();
+        assert!(app.launcher_visible);
+        app.new_schematic();
+        assert!(!app.launcher_visible);
+        assert_eq!(app.mode, StudioMode::Schematic);
+        assert!(app.schematic.as_ref().expect("schematic").data().components.is_empty());
+
+        app.show_launcher();
+        app.new_demo_board();
+        assert_eq!(app.state.display_name(), "Demo board");
+        assert_eq!(app.mode, StudioMode::Board);
+        app.show_launcher();
+        app.launch_editor();
+        assert!(!app.launcher_visible);
+    }
+
+    #[test]
+    fn direct_open_records_recents_and_a_failed_launcher_open_is_non_destructive() {
+        let directory = temp_dir();
+        let path = directory.join("board.kicad_pcb");
+        save_design(&demo_design(), &path).expect("fixture saves");
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, Some(path.clone()));
+        assert!(!app.launcher_visible);
+        assert!(app.editor_started);
+        assert_eq!(app.recent_documents.entries().len(), 1);
+        assert_eq!(app.recent_documents.entries()[0].path, path);
+
+        app.open_board(path.clone());
+        assert_eq!(app.recent_documents.entries().len(), 1);
+        app.show_launcher();
+        app.open_schematic(directory.join("missing.kicad_sch"));
+        assert!(app.launcher_visible);
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
+        assert_eq!(app.recent_documents.entries().len(), 1);
+
+        let saved_path = directory.join("renamed.kicad_pcb");
+        app.save_board(saved_path.clone());
+        assert_eq!(app.recent_documents.entries()[0].path, saved_path);
+        assert_eq!(app.recent_documents.entries().len(), 2);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn launcher_renders_without_a_native_window() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let output = context.run(egui::RawInput::default(), |context| {
+            app.launcher_panel(context);
+        });
+        assert!(!output.shapes.is_empty());
     }
 
     #[test]

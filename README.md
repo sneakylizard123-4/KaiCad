@@ -52,14 +52,15 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (410 tests across the workspace)
+# Run tests (415 tests across the workspace)
 cargo test --workspace
 
-# Run the desktop GUI with the built-in demo board
+# Run the desktop GUI launcher (choose a new/open/demo board or schematic)
 cargo run -p gui
 
-# Open a KiCad board directly in the GUI
+# Open a KiCad board or schematic directly, bypassing the launcher
 cargo run -p gui -- path/to/board.kicad_pcb
+cargo run -p gui -- path/to/schematic.kicad_sch
 
 # Import a supported KiCad PCB into KaiCad's JSON board format
 cargo run -p kai-cad -- pcb import path/to/board.kicad_pcb path/to/board.kaicad.json
@@ -142,10 +143,11 @@ KaiCad/
 │   ├── renderer/               # software 2D/3D renderer + Vulkan config skeleton
 │   ├── gui/                    # KaiCad Studio desktop shell (eframe)
 │   │   └── src/
-│   │       ├── app.rs          # StudioState, viewport and eframe panels
-│   │       ├── demo.rs         # built-in DRC-clean demo board
+│   │       ├── app.rs          # StudioState, launcher screens and eframe panels
+│   │       ├── demo.rs         # blank two-layer and DRC-clean demo boards
 │   │       ├── document.rs     # board/schematic document I/O
 │   │       ├── editor.rs       # click-to-route track editor and undo/redo
+│   │       ├── launcher.rs     # bounded session-only recent-document state
 │   │       ├── schematic.rs    # schematic canvas transform and wire capture
 │   │       ├── lib.rs
 │   │       └── main.rs         # kai-cad-gui binary
@@ -179,6 +181,8 @@ KaiCad/
     ├── PLAN.md                 # implementation plan
     ├── TODO.md                 # living task list
     ├── KICAD_PARITY.md         # full-KiCad gap analysis and parity sequence
+    ├── SCHEMATIC_EDITOR_COMPARISON.md # schematic editor gaps vs KiCad 10
+    ├── PCB_EDITOR_COMPARISON.md # PCB editor gaps vs KiCad 10
     ├── NEXT_AGENT_PROMPT.md    # brief for the next implementation pass
     ├── PHASE1_TASKS.md         # Phase 1 task breakdown
     └── WEEK1_TASKS.md          # Week 1 deliverables and historical evidence
@@ -200,6 +204,8 @@ Start with the [documentation index](docs/README.md).
 - [`docs/PLAN.md`](docs/PLAN.md) — implementation roadmap and technical approach
 - [`docs/TODO.md`](docs/TODO.md) — completed work, upcoming tasks and housekeeping
 - [`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md) — full-KiCad gap analysis, parity milestones, current editor scope and the KiCad file-interchange boundary
+- [`docs/SCHEMATIC_EDITOR_COMPARISON.md`](docs/SCHEMATIC_EDITOR_COMPARISON.md) — schematic editor capabilities and missing features versus KiCad 10
+- [`docs/PCB_EDITOR_COMPARISON.md`](docs/PCB_EDITOR_COMPARISON.md) — PCB editor capabilities and missing features versus KiCad 10
 - [`docs/PHASE1_TASKS.md`](docs/PHASE1_TASKS.md) — Phase 1 (weeks 1–4) task breakdown
 - [`docs/WEEK1_TASKS.md`](docs/WEEK1_TASKS.md) — Week 1 deliverables and verification status
 
@@ -207,7 +213,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**410 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**415 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -217,7 +223,9 @@ filters, plus `kai-cad plugins list|show|enable|disable|discover`. Manifests
 never load or execute plugin code.
 
 The post-Phase-2 `gui` crate adds **KaiCad Studio**, a native eframe/egui
-shell. It opens `.kicad_pcb` boards directly, renders them in a 2D or 3D
+shell. No-argument startup presents a launcher for new/open/demo board and
+schematic documents plus session-only recents; a command-line document path
+opens its editor directly. Studio opens `.kicad_pcb` boards, renders them in a 2D or 3D
 viewport through the deterministic CPU rasterizer, shows the layer stack and
 placed footprints, runs DRC, and saves back to `.kicad_pcb`; `.json` remains an
 explicit interchange format. The 2D view supports wheel zoom anchored at the

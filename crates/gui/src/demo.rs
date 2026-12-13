@@ -1,4 +1,4 @@
-//! A small deterministic board used when KaiCad Studio starts.
+//! Built-in blank and demonstration boards for KaiCad Studio.
 
 use core::{LayerKind, PcbLayer, PcbOutline, Point, Stackup};
 use pcb::footprint::{Footprint, Outline, OutlineShape, PadPosition, PadType};
@@ -67,7 +67,22 @@ fn via(id: u128, net_id: u128, x: f64, y: f64) -> Via {
     }
 }
 
-/// Build the demo board shown on startup.
+/// Create an empty, immediately routable two-layer board.
+pub fn blank_design() -> PcbDesign {
+    PcbDesign {
+        id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"kaicad-blank-board"),
+        outline: PcbOutline::rectangle(100.0, 80.0),
+        layers: vec![
+            PcbLayer::new(0, "F.Cu", LayerKind::Copper),
+            PcbLayer::new(1, "B.Cu", LayerKind::Copper),
+            PcbLayer::new(2, "F.SilkS", LayerKind::SilkScreen),
+        ],
+        stackup: Stackup { layers: vec![0, 1] },
+        ..PcbDesign::default()
+    }
+}
+
+/// Build the board available from the launcher's demo action.
 ///
 /// It is a deliberately simple two-layer circuit with through-hole power
 /// pads, 0603-style parts, front and back copper, and two through vias. The

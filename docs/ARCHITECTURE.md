@@ -22,7 +22,7 @@
 > plus `.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 > file interchange, semantic zones/arcs/graphics/keepouts, library tables and
 > shape-aware DRC, and a schematic workspace with wire capture. The P2 KiCad
-> interoperability milestone is complete. The workspace has 410 passing tests.
+> interoperability milestone is complete. The workspace has 415 passing tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -489,7 +489,11 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 and the external `eframe`/`egui` window stack. The crate has a library
 (`kaicad_gui`) and the `kai-cad-gui` binary. Modules:
 
-- `app` — `StudioState` is the headless application model. It owns the current
+- `app` — `StudioApp` starts on a launcher when no document path is supplied and
+  opens a supplied `.kicad_pcb`, `.json` or `.kicad_sch` path directly. The
+  launcher dispatches new/open/demo actions to the existing board and schematic
+  editors; its **Launcher** action returns without discarding editor state.
+  `StudioState` is the headless application model. It owns the current
   `PcbDesign`, optional path, `ViewMode`, 2D `BoardView`, `DrcReport`,
   `TrackEditor`, active tool, dirty flag, status notice and a viewport revision.
   Zoom is clamped, panning is stored in board space, and opening or resetting a
@@ -502,15 +506,19 @@ and the external `eframe`/`egui` window stack. The crate has a library
   a central image. The image is a texture populated from `renderer::Renderer`
   output at a size capped by `MAX_VIEWPORT_SIDE` (2048 px). Renders are cached
   by size, view and design revision, so idle frames do not rasterize again.
+- `launcher` — `RecentDocuments` is a headless, most-recent-first list of at most
+  eight successfully opened or saved documents. Reopening a path removes its
+  earlier entry. The list is scoped to `StudioApp` and is never persisted; it
+  is document history, not a unified KiCad project manager. `app` owns its UI.
 - `editor` — `TrackEditor` owns route layer, net, width and router settings, a
   pending start point, and bounded undo/redo snapshots of the board. A click
   near a pad snaps to its centre and adopts its net. `route_to` runs the grid
   router on a candidate clone, rejects any candidate with more DRC findings
   than the current board, and only then commits it. `renderer::BoardTransform`
   converts the viewport click back to board millimetres.
-- `demo` — deterministic two-layer demo board with five footprints, front and
-  back tracks, and two through vias. It is DRC-clean under the default rules
-  and renders in both views.
+- `demo` — deterministic blank two-layer board and a demo with five footprints,
+  front and back tracks, and two through vias. The demo is DRC-clean under the
+  default rules and renders in both views.
 - `document` — format detection by extension: `.kicad_pcb` and `.kicad_sch`
   are loaded and saved through `kicad-parser`, while board `.json` is an
   explicit interchange format. `LoadedBoard`/`LoadedSchematic` carry the data
@@ -764,7 +772,7 @@ pan/zoom and wire capture, and `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pr
 file interchange with semantic zones/arcs/graphics, library tables and opaque
 preservation, a five-file corpus and a 19-project template validation pass, CI
 (including a Markdown link check and coverage job), and documentation. The
-workspace has **410 passing tests**.
+workspace has **415 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

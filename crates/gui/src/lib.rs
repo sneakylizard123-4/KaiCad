@@ -6,21 +6,23 @@
 //! adapter that draws it. Rendering uses the deterministic CPU rasterizer in
 //! the `renderer` crate, so no Vulkan loader is required.
 //!
-//! The current shell includes board inspection, 2D zoom/pan, track routing,
-//! selection and editing of footprints, tracks and vias, and a schematic
-//! workspace with wire capture. Footprint placement from a library, pad
-//! editing, symbol placement and cross-probing are later increments.
+//! The current shell starts at a launcher for new and recent documents. Its
+//! editors provide board inspection, 2D zoom/pan, track routing, selection
+//! and editing of footprints, tracks and vias, and a schematic workspace with
+//! wire capture. Footprint placement from a library, pad editing, symbol
+//! placement and cross-probing are later increments.
 
 mod app;
 mod demo;
 mod document;
 mod editor;
+mod launcher;
 mod schematic;
 
 pub use app::{
     MAX_VIEWPORT_SIDE, Notice, NoticeKind, StudioApp, StudioState, StudioTool, viewport_size,
 };
-pub use demo::demo_design;
+pub use demo::{blank_design, demo_design};
 pub use document::{
     DocumentError, LoadedBoard, LoadedSchematic, design_from_json, design_to_json, load_design,
     load_schematic, save_design, save_schematic,
@@ -29,6 +31,7 @@ pub use editor::{
     BoardSelection, MAX_EDIT_HISTORY, MOVE_GRID, PAD_SNAP_RADIUS, RouteClick, RouteEditError,
     SelectionEditError, TrackEditor, footprint_board_bounds,
 };
+pub use launcher::{LauncherDocumentKind, MAX_RECENT_DOCUMENTS, RecentDocument, RecentDocuments};
 pub use schematic::{
     MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, SCHEMATIC_ZOOM_STEP,
     SchematicDocument, SchematicEditError, SchematicTransform, WIRE_GRID, WireClick,

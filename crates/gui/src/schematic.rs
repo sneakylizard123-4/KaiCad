@@ -167,7 +167,7 @@ impl SchematicDocument {
         Self::from_data(SchematicData { sheets: vec![root], ..SchematicData::default() })
     }
 
-    /// Build the built-in schematic shown when Studio starts.
+    /// Build the built-in schematic available from the launcher.
     ///
     /// It exercises every construct the first canvas renders: wires, a
     /// junction, local/global labels, a no-connect, a component placeholder and

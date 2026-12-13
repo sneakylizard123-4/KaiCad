@@ -14,7 +14,10 @@ that manufacturing tools accept.
 ## Where the implementation stands
 
 The current tree has real engines and a first interactive editor, but it does
-not yet have a complete EDA workflow.
+not yet have a complete EDA workflow. Detailed interactive gap audits are in the
+[schematic editor comparison](SCHEMATIC_EDITOR_COMPARISON.md) and
+[PCB editor comparison](PCB_EDITOR_COMPARISON.md); this document remains the
+canonical project-wide interoperability and delivery reference.
 
 | Area | Implemented now | Missing for parity |
 |------|-----------------|--------------------|
@@ -24,7 +27,7 @@ not yet have a complete EDA workflow.
 | **Manufacturing** | None | Gerber, Excellon drill, BOM, pick-and-place, 3D models and enclosure/manufacturing packages |
 | **Libraries** | KiCad `.kicad_sym` import; `.kicad_mod` import/export; KaiCad JSON footprint libraries; `sym-lib-table`/`fp-lib-table` parsing and rewriting | Symbol and footprint editors; global library discovery, versioned libraries and library management UI |
 | **Board compatibility** | `.kicad_pcb` subset import/export; semantic zones, keepouts, arcs, graphics, pad shapes and project DRC rules; unknown constructs retained and re-emitted; footprint rotation and side preserved; explicit warnings; `kai-cad pcb import|export` | Full-fidelity round trip for custom pad primitives, dimensions and every setup field; broader third-party project corpus |
-| **User interface** | Native Studio window; board 2D/3D software viewport with wheel zoom, drag pan and fit; native `.kicad_pcb` open/save; DRC inspector; 2D track routing; board-object selection, nudging, footprint rotation/flipping and deletion; schematic workspace with `.kicad_sch` open/save, pan/zoom and wire capture; undo/redo; typed file paths | Project workspace; schematic symbol editor and placement; footprint placement from a library; native file picker; copy/paste; preferences; complete editing commands and keyboard workflow |
+| **User interface** | Native Studio window with a document launcher, demo/new/open actions and session-only recent documents; board 2D/3D software viewport with wheel zoom, drag pan and fit; native `.kicad_pcb` open/save; DRC inspector; 2D track routing; board-object selection, nudging, footprint rotation/flipping and deletion; schematic workspace with `.kicad_sch` open/save, pan/zoom and wire capture; undo/redo; typed file paths | Project workspace; schematic symbol editor and placement; footprint placement from a library; native file picker; copy/paste; preferences; complete editing commands and keyboard workflow |
 | **Compatibility** | Export-only KiCad netlist; `.kicad_sym` import; `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` read/write; unknown-node preservation; five-fixture corpus; all 19 installed template boards and 19 project hierarchies with schematics validated through KiCad 10.0.6 | Full semantic `.kicad_sch` support, custom pad primitives, dimensions and a broader third-party project corpus |
 | **Ecosystem** | kAI suggestion validation; collaboration data structures; local plugin metadata registry | Model-backed kAI generation; network sync transport; plugin execution and sandboxing; Python/scripting compatibility; SPICE/simulation integration |
 | **Rendering** | Deterministic CPU 2D/3D rasterizer | Vulkan GPU backend and larger-scene performance work |

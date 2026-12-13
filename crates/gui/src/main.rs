@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use kaicad_gui::StudioApp;
 
-const USAGE: &str = "kai-cad-gui [board.kicad_pcb|board.json]";
+const USAGE: &str = "kai-cad-gui [board.kicad_pcb|board.json|schematic.kicad_sch]";
 
 fn main() -> ExitCode {
     match run() {
@@ -36,7 +36,7 @@ fn run() -> Result<(), String> {
             }
             _ => {
                 if initial_path.is_some() {
-                    return Err("only one board path may be supplied".to_string());
+                    return Err("only one document path may be supplied".to_string());
                 }
                 initial_path = Some(PathBuf::from(argument));
             }
@@ -62,7 +62,7 @@ fn run() -> Result<(), String> {
 }
 
 fn print_help() {
-    println!("KaiCad Studio — native PCB editor and inspection shell (pre-alpha).");
+    println!("KaiCad Studio — native PCB/schematic launcher and editors (pre-alpha).");
     println!();
     println!("usage:");
     println!("  {USAGE}");
@@ -70,8 +70,8 @@ fn print_help() {
     println!("  -h, --help     print this help and exit");
     println!("  -V, --version  print the version and exit");
     println!();
-    println!("With no board path, KaiCad Studio opens a built-in demo board.");
-    println!("Boards open and save as .kicad_pcb natively; .json remains supported.");
-    println!("Use the Route tool in the 2D view to add and undo tracks.");
+    println!("With no document path, KaiCad Studio opens its launcher.");
+    println!("A supplied board or schematic path opens that document directly.");
+    println!("Boards use .kicad_pcb or .json; schematics use .kicad_sch.");
     println!("The viewport uses the deterministic software renderer; no Vulkan runtime is needed.");
 }

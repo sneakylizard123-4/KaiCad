@@ -301,7 +301,7 @@ mod tests {
         let reopened = load_schematic(&path).expect("schematic reloads");
         assert_eq!(reopened.data.components.len(), 1);
         assert_eq!(reopened.data.sheets[0].wires.len(), 2);
-        let _ = std::fs::remove_dir_all(path.parent().and_then(Path::parent).expect("temp root"));
+        let _ = std::fs::remove_dir_all(path.parent().expect("temp root"));
     }
 
     #[test]

@@ -83,8 +83,10 @@ history, bounded multi-step undo/redo history, and a validated plugin manifest
 registry with SQLite persistence, activation state and CLI management are in
 place. A deterministic headless software renderer produces framed 2D top views
 and depth-tested 3D board views; the Vulkan GPU backend remains deferred. A
-post-Phase-2 eframe-based KaiCad Studio shell opens and saves `.kicad_pcb` board
-documents natively (JSON is optional), presents the software-rendered 2D/3D
+post-Phase-2 eframe-based KaiCad Studio shell opens on a document launcher with
+new/open/demo board and schematic actions and session-only recent documents;
+command-line document paths still go straight to an editor. It opens and saves
+`.kicad_pcb` boards natively (JSON is optional), presents the software-rendered 2D/3D
 viewport with 2D zoom and pan, runs DRC, inspects the stackup
 and footprints, and adds undoable click-to-route track editing with DRC
 preflight. Board objects can be selected and nudged, footprints rotated and
@@ -100,7 +102,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **410 passing tests**, clean `cargo clippy --workspace
+The workspace has **415 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [`WEEK1_TASKS.md`](WEEK1_TASKS.md) for Week 1 evidence,
@@ -193,7 +195,7 @@ capability gaps and delivery sequence are in
 - [ ] Full schematic design (nets, symbols, rules) works
 - [x] Multi-layer PCB design with routing is functional
 - [x] Software renderer produces deterministic 2D/3D board visualizations
-- [x] Native GUI shell opens/saves boards, renders navigable 2D/3D views and reports DRC
+- [x] Native GUI shell has a document launcher, opens/saves boards, renders navigable 2D/3D views and reports DRC
 - [x] GUI supports basic interactive track routing with undo/redo and DRC preflight
 - [x] GUI supports board-object selection, nudging, footprint rotation/flipping and deletion
 - [x] Studio schematic workspace opens/saves `.kicad_sch` and captures wires with undo/redo

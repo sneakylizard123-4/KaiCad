@@ -24,6 +24,10 @@ known limitations are documented explicitly in each guide.
 - [Task list](TODO.md) — completed increments, upcoming work and housekeeping.
 - [KiCad parity program](KICAD_PARITY.md) — long-range workflow/file
   compatibility milestones, supported interchange subsets and exit criteria.
+- [Schematic editor comparison](SCHEMATIC_EDITOR_COMPARISON.md) — current
+  schematic editor capabilities, gaps against KiCad 10 and recommended priorities.
+- [PCB editor comparison](PCB_EDITOR_COMPARISON.md) — current PCB editor
+  capabilities, gaps against KiCad 10 and recommended priorities.
 - [Next agent prompt](NEXT_AGENT_PROMPT.md) — the active Week 16 foundation
   release-readiness brief.
 

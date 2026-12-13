@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (410 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (415 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md);
 > full KiCad parity is tracked separately in
 > [`KICAD_PARITY.md`](KICAD_PARITY.md).
@@ -127,8 +127,9 @@ Run these from the workspace root (`/path/to/KaiCad`).
 | Verify formatting without writing | `cargo fmt --all -- --check` |
 | Build API documentation | `cargo doc --workspace --no-deps` |
 | Run the application (banner + self-check) | `cargo run -p kai-cad` |
-| Run the desktop GUI with the demo board | `cargo run -p gui` |
-| Open a board in the GUI | `cargo run -p gui -- path/to/board.kicad_pcb` |
+| Open the desktop GUI launcher | `cargo run -p gui` |
+| Open a board directly in the GUI | `cargo run -p gui -- path/to/board.kicad_pcb` |
+| Open a schematic directly in the GUI | `cargo run -p gui -- path/to/schematic.kicad_sch` |
 | Import a supported KiCad PCB | `cargo run -p kai-cad -- pcb import board.kicad_pcb board.json` |
 | Export a board as KiCad PCB | `cargo run -p kai-cad -- pcb export board.json board.kicad_pcb` |
 | Import/export a KiCad schematic | `cargo run -p kai-cad -- sch import main.kicad_sch main.json` |
@@ -148,14 +149,14 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **410 tests**, all passing:
+`cargo test --workspace` currently runs **415 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 63 |
-| `gui` (`src/app.rs`, `editor.rs`, `schematic.rs`, `demo.rs`, `document.rs`) | 42 |
+| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `demo.rs`, `document.rs`) | 47 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 43 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
@@ -216,15 +217,24 @@ cargo run -p kai-cad -- plugins enable com.example.alpha --db my-project.db
 ## Running the desktop GUI
 
 ```bash
-# Built-in demo board
+# Open the KaiCad Studio launcher
 cargo run -p gui
 
-# Open a KiCad board at startup
+# Open a KiCad board or schematic directly, bypassing the launcher
 cargo run -p gui -- path/to/board.kicad_pcb
+cargo run -p gui -- path/to/schematic.kicad_sch
 ```
 
-The `kai-cad-gui` binary opens **KaiCad Studio**, an eframe/egui window. The
-left panel owns the document path, view selector, 2D zoom controls, routing and
+Without a document path, the `kai-cad-gui` binary opens **KaiCad Studio** on a
+launcher. Choose a blank two-layer PCB, open a board or schematic, or explore a
+built-in demo. Successfully opened or saved documents appear in a bounded,
+most-recent-first list for the current session only; no recent-file history is
+written to disk. Returning to the launcher from the **Launcher** button retains
+editor state and enables **Continue current document**. Dropping a document on
+the launcher also opens it. This is a document launcher, not yet a unified
+`.kicad_pro` project manager or persistent project database.
+
+The editor left panel owns the document path, view selector, 2D zoom controls, routing and
 selection controls, board summary, design rules and DRC. The right panel lists
 the copper layer stack and placed footprints. The centre panel is a live
 texture rendered by the deterministic software rasterizer. The 2D view starts
