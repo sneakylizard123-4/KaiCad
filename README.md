@@ -6,7 +6,7 @@
 
 ## Status
 - **Architecture:** Decided
-- **Implementation:** Phase 2 (PCB core + software renderer), board inspection, the first track-routing editor, the P2 KiCad interoperability milestone, `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange and a first schematic wire-capture workspace complete (pre-alpha); full KiCad parity remains a multi-phase program
+- **Implementation:** Phase 2 (PCB core + software renderer), board inspection, the first track-routing editor, the P2 KiCad interoperability milestone, `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange and a first schematic selection/field-editing/wire-editing workspace complete (pre-alpha); full KiCad parity remains a multi-phase program
 - **Target:** Rust, Linux (primary), Windows, macOS
 
 This repository currently contains the workspace structure, the shared data
@@ -15,10 +15,10 @@ documentation, examples and a Criterion benchmark. It is **not yet a complete
 EDA tool**.
 
 ## Features
-- Native Studio GUI for board viewing, 2D zoom/pan, DRC, undoable track routing and a schematic wire-capture workspace (footprint and schematic symbol placement planned)
+- Native Studio GUI for board viewing, 2D zoom/pan, DRC, undoable track routing, and a schematic workspace with Select/Wire tools, component/wire selection, existing Value/Footprint editing, wire deletion and undo/redo (footprint and schematic symbol placement planned)
 - Deterministic software 2D/3D rendering (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
-- Schematic workspace for `.kicad_sch` with a pan/zoom canvas and two-point wire capture with undo/redo (symbol graphics, symbol placement and cross-probing planned)
+- Schematic workspace for `.kicad_sch` with a pan/zoom canvas, UUID-based component/wire selection, existing Value/Footprint editing, two-point wire capture and 64-step undo/redo (symbol graphics, component deletion, Reference editing, symbol placement and cross-probing planned)
 - Full schematic and PCB design capabilities target (not complete)
 - Integrated design-rule and electrical-rule checking
 - Advanced PCB routing and engineering analysis
@@ -52,7 +52,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (415 tests across the workspace)
+# Run tests (427 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -148,7 +148,7 @@ KaiCad/
 │   │       ├── document.rs     # board/schematic document I/O
 │   │       ├── editor.rs       # click-to-route track editor and undo/redo
 │   │       ├── launcher.rs     # bounded session-only recent-document state
-│   │       ├── schematic.rs    # schematic canvas transform and wire capture
+│   │       ├── schematic.rs    # schematic selection, field editing, wire capture and history
 │   │       ├── lib.rs
 │   │       └── main.rs         # kai-cad-gui binary
 │   ├── ai/                     # kAI subsystem
@@ -183,6 +183,7 @@ KaiCad/
     ├── KICAD_PARITY.md         # full-KiCad gap analysis and parity sequence
     ├── SCHEMATIC_EDITOR_COMPARISON.md # schematic editor gaps vs KiCad 10
     ├── PCB_EDITOR_COMPARISON.md # PCB editor gaps vs KiCad 10
+    ├── EDITOR_PARITY_PLAN.md     # editor-parity vertical slices and gates
     ├── NEXT_AGENT_PROMPT.md    # brief for the next implementation pass
     ├── PHASE1_TASKS.md         # Phase 1 task breakdown
     └── WEEK1_TASKS.md          # Week 1 deliverables and historical evidence
@@ -206,6 +207,7 @@ Start with the [documentation index](docs/README.md).
 - [`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md) — full-KiCad gap analysis, parity milestones, current editor scope and the KiCad file-interchange boundary
 - [`docs/SCHEMATIC_EDITOR_COMPARISON.md`](docs/SCHEMATIC_EDITOR_COMPARISON.md) — schematic editor capabilities and missing features versus KiCad 10
 - [`docs/PCB_EDITOR_COMPARISON.md`](docs/PCB_EDITOR_COMPARISON.md) — PCB editor capabilities and missing features versus KiCad 10
+- [`docs/EDITOR_PARITY_PLAN.md`](docs/EDITOR_PARITY_PLAN.md) — dependency-ordered editor-parity increments and acceptance gates
 - [`docs/PHASE1_TASKS.md`](docs/PHASE1_TASKS.md) — Phase 1 (weeks 1–4) task breakdown
 - [`docs/WEEK1_TASKS.md`](docs/WEEK1_TASKS.md) — Week 1 deliverables and verification status
 
@@ -213,7 +215,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**415 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**427 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -236,7 +238,11 @@ nudge by 0.5 mm, footprints rotate and flip between board sides, and any
 selected object can be deleted, all through the shared undo/redo history.
 A separate schematic workspace opens and saves `.kicad_sch`, draws
 wires, junctions, labels, no-connects, sheet symbols and labeled component
-bodies on a pan/zoom canvas, and captures two-point wires with undo/redo.
+bodies on a pan/zoom canvas, and provides Select/Wire tools: select components
+and root-sheet wires by stable UUID, edit existing Value/Footprint fields in
+the inspector, delete wires and capture two-point wires, all through a shared
+bounded undo/redo history. Symbol graphics, component deletion and Reference
+editing are deferred.
 The CLI can also convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` files with explicit warnings for constructs retained opaquely.
 Zones, keepouts, copper arcs, graphics, standard pad shapes and project DRC
@@ -296,9 +302,11 @@ What each crate provides today:
   footprint inspection, DRC counts and violation details, status feedback,
   keyboard shortcuts and drag-and-drop document opening. The 2D board viewport
   has an undoable click-to-route track editor with DRC preflight. A schematic
-  workspace draws the supported `.kicad_sch` model and captures wires with
-  pan/zoom and undo/redo. Footprint/pad editing, schematic symbol placement and
-  cross-probing remain deferred.
+  workspace draws the supported `.kicad_sch` model, selects component
+  placeholders and root-sheet wires by UUID, edits existing Value/Footprint
+  fields, deletes wires and captures wires with pan/zoom and shared undo/redo.
+  Footprint/pad editing, schematic symbol placement, component deletion,
+  Reference editing and cross-probing remain deferred.
 - 🚧 **ai (kAI)** — configuration, deterministic suggestion validation
   (confidence range, empty changes, no-op changes, negative constraints) and
   atomic `apply_suggestion` with undoable `core::edit` transactions. Every
@@ -342,7 +350,7 @@ What each crate provides today:
 |-------|-------|-------|--------|
 | 1 | 1–4 | Foundation: workspace, CI, engineering database, symbols, basic schematic engine | ✅ Complete |
 | 2 | 5–8 | PCB core: stackups, footprints, routing, DRC, basic renderer | ✅ Complete (basic software renderer; Vulkan GPU backend deferred) |
-| GUI | — | KaiCad Studio desktop editor: open/save, 2D/3D, DRC, track routing, schematic wire capture | 🚧 Board viewer/routing + schematic workspace; footprint and symbol placement next |
+| GUI | — | KaiCad Studio desktop editor: open/save, 2D/3D, DRC, track routing, schematic selection/field editing/wire capture | 🚧 Board viewer/routing + early schematic editing; footprint and symbol placement next |
 | 3 | 9–12 | kAI, collaboration, plugin architecture, performance tests | 🚧 Week 12 complete; kAI generation, real-time sync and plugin execution deferred |
 | 4 | 13–16 | Plugin persistence and management, polish, beta and foundation-level KiCad compatibility work | 🚧 Weeks 13–15 and P2 interoperability complete; Week 16 release readiness next |
 | Parity | post-beta | Full KiCad workflow and project-file compatibility | 🚧 P2 file interoperability complete; P0/P1/P3–P5 remain |

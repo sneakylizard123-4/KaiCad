@@ -2,9 +2,10 @@
 //!
 //! The document owns [`core::project::SchematicData`] and a bounded snapshot
 //! history. It does not depend on egui: viewport coordinates are converted by
-//! [`SchematicTransform`], and the Studio adapter draws the result. The first
-//! editing tool is wire capture; symbol and label placement are later
-//! increments.
+//! [`SchematicTransform`], and the Studio adapter draws the result. Editing
+//! supports component/wire selection, component Value/Footprint fields, wire
+//! deletion and wire capture. Symbol graphics, pin geometry, component
+//! annotation/deletion and connectivity-derived nets are later increments.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,24 @@ pub(crate) const COMPONENT_WIDTH: f64 = 6.35;
 /// Placeholder component body height in schematic millimetres.
 pub(crate) const COMPONENT_HEIGHT: f64 = 5.08;
 
+/// Active pointer tool in the schematic canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchematicTool {
+    /// Select existing objects without inserting geometry.
+    Select,
+    /// Capture two grid-snapped wire endpoints.
+    Wire,
+}
+
+/// Selected root-sheet object, identified independently of list positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchematicSelection {
+    /// A placed component.
+    Component(Uuid),
+    /// A wire on the active root sheet.
+    Wire(Uuid),
+}
+
 /// What a schematic click did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireClick {
@@ -53,6 +72,16 @@ pub enum SchematicEditError {
     NotStarted,
     /// The start and destination snap to the same grid point.
     SamePoint,
+    /// A selection-based action had no selection.
+    NoSelection,
+    /// The selected component no longer exists.
+    MissingComponent,
+    /// A selected component does not have exactly one of each requested field.
+    MissingComponentField,
+    /// Component deletion is deferred until annotation instance ownership exists.
+    ComponentDeletionUnsupported,
+    /// The selected wire is not on the root sheet.
+    MissingWire,
 }
 
 impl fmt::Display for SchematicEditError {
@@ -62,6 +91,17 @@ impl fmt::Display for SchematicEditError {
             Self::InvalidPoint => write!(formatter, "the schematic point is not finite"),
             Self::NotStarted => write!(formatter, "click a wire start point first"),
             Self::SamePoint => write!(formatter, "the wire start and end are the same point"),
+            Self::NoSelection => write!(formatter, "select a schematic object first"),
+            Self::MissingComponent => write!(formatter, "the selected component no longer exists"),
+            Self::MissingComponentField => write!(
+                formatter,
+                "Value/Footprint editing requires exactly one existing field of that name"
+            ),
+            Self::ComponentDeletionUnsupported => write!(
+                formatter,
+                "component deletion is deferred until reference instance records are editable"
+            ),
+            Self::MissingWire => write!(formatter, "the selected wire is not on the root sheet"),
         }
     }
 }
@@ -146,12 +186,14 @@ impl SchematicTransform {
     }
 }
 
-/// A loaded schematic and its wire-capture history.
+/// A loaded schematic, selection, active tool and bounded edit history.
 #[derive(Debug)]
 pub struct SchematicDocument {
     data: SchematicData,
     path: Option<PathBuf>,
     view: BoardView,
+    tool: SchematicTool,
+    selection: Option<SchematicSelection>,
     pending_start: Option<Point>,
     undo_stack: Vec<SchematicData>,
     redo_stack: Vec<SchematicData>,
@@ -238,6 +280,8 @@ impl SchematicDocument {
                 ComponentProperty { name: "Value".to_string(), value: "10k".to_string() },
                 ComponentProperty { name: "Footprint".to_string(), value: String::new() },
             ],
+            // The demo has no imported property nodes to preserve.
+            property_placements: Vec::new(),
             placement: ComponentPlacement {
                 position: Point::new(57.0, 50.0),
                 ..Default::default()
@@ -268,6 +312,8 @@ impl SchematicDocument {
             data,
             path: None,
             view: BoardView::default(),
+            tool: SchematicTool::Select,
+            selection: None,
             pending_start: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -407,26 +453,181 @@ impl SchematicDocument {
         self.view = BoardView::default();
     }
 
+    /// Active pointer tool.
+    pub fn tool(&self) -> SchematicTool {
+        self.tool
+    }
+
+    /// Switch tools, cancelling an in-progress wire and clearing selection.
+    pub fn set_tool(&mut self, tool: SchematicTool) {
+        if self.tool == tool {
+            return;
+        }
+        self.tool = tool;
+        self.pending_start = None;
+        self.selection = None;
+    }
+
+    /// Selected component or wire, if any.
+    pub fn selection(&self) -> Option<SchematicSelection> {
+        self.selection
+    }
+
+    /// Select a placed component by stable ID without changing document data.
+    pub fn select_component(&mut self, id: Uuid) -> bool {
+        if !self.data.components.iter().any(|component| component.id == id) {
+            return false;
+        }
+        self.pending_start = None;
+        self.tool = SchematicTool::Select;
+        self.selection = Some(SchematicSelection::Component(id));
+        true
+    }
+
+    /// Clear selection without editing the schematic or switching tools.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Selected placed component, if the selection is still valid.
+    pub fn selected_component(&self) -> Option<&Component> {
+        let Some(SchematicSelection::Component(id)) = self.selection else {
+            return None;
+        };
+        self.data.components.iter().find(|component| component.id == id)
+    }
+
+    /// Select the visible component body or nearest root-sheet wire at a point.
+    ///
+    /// `tolerance` is in schematic millimetres. Component bodies use the same
+    /// placeholder bounds as the current canvas; they take priority over
+    /// wires. Invalid input leaves the existing selection untouched. This is
+    /// not pin snapping: KiCad graphics remain invisible in this increment.
+    pub fn select_at(&mut self, point: Point, tolerance: f64) -> Option<SchematicSelection> {
+        if !point.x.is_finite() || !point.y.is_finite() || !tolerance.is_finite() || tolerance < 0.0
+        {
+            return self.selection;
+        }
+        let selection = self.hit_test(point, tolerance);
+        self.pending_start = None;
+        self.selection = selection;
+        selection
+    }
+
+    /// Delete the selected root-sheet wire as one undoable operation.
+    ///
+    /// Component deletion deliberately remains unavailable because preserved
+    /// KiCad reference-instance records must change along with placed symbols.
+    pub fn delete_selected(&mut self) -> Result<SchematicSelection, SchematicEditError> {
+        let selection = self.selection.ok_or(SchematicEditError::NoSelection)?;
+        let SchematicSelection::Wire(id) = selection else {
+            return Err(SchematicEditError::ComponentDeletionUnsupported);
+        };
+        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        if !self.data.sheets[root].wires.iter().any(|wire| wire.id == id) {
+            return Err(SchematicEditError::MissingWire);
+        }
+        let mut candidate = self.data.clone();
+        candidate.sheets[root].wires.retain(|wire| wire.id != id);
+        self.commit_candidate(candidate);
+        self.selection = None;
+        Ok(selection)
+    }
+
+    /// Edit existing Value and/or Footprint fields on the selected component.
+    ///
+    /// `None` leaves a field unchanged. A single Apply updates both fields in
+    /// one undoable operation; a no-op adds no history and preserves redo.
+    /// Missing or ambiguous fields fail before changing data. Unlike a
+    /// reference edit, changing these text fields does not alter annotation
+    /// instance records. Library resolution is intentionally deferred.
+    pub fn set_selected_component_fields(
+        &mut self,
+        value: Option<&str>,
+        footprint: Option<&str>,
+    ) -> Result<bool, SchematicEditError> {
+        let Some(SchematicSelection::Component(id)) = self.selection else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self
+            .data
+            .components
+            .iter()
+            .position(|component| component.id == id)
+            .ok_or(SchematicEditError::MissingComponent)?;
+        let component = &self.data.components[index];
+        for (name, requested) in [("Value", value), ("Footprint", footprint)] {
+            if requested.is_some()
+                && component.properties.iter().filter(|property| property.name == name).count() != 1
+            {
+                return Err(SchematicEditError::MissingComponentField);
+            }
+        }
+        let changed =
+            [("Value", value), ("Footprint", footprint)].into_iter().any(|(name, requested)| {
+                requested.is_some_and(|new_value| {
+                    component
+                        .properties
+                        .iter()
+                        .find(|property| property.name == name)
+                        .is_some_and(|property| property.value != new_value)
+                })
+            });
+        if !changed {
+            return Ok(false);
+        }
+
+        let mut candidate = self.data.clone();
+        let component = &mut candidate.components[index];
+        if let Some(value) = value {
+            component
+                .properties
+                .iter_mut()
+                .find(|property| property.name == "Value")
+                .expect("validated Value field")
+                .value = value.to_string();
+        }
+        if let Some(footprint) = footprint {
+            component
+                .properties
+                .iter_mut()
+                .find(|property| property.name == "Footprint")
+                .expect("validated Footprint field")
+                .value = footprint.to_string();
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Snap a wire endpoint to the one grid shared by preview and commit.
+    pub fn snap_wire_point(&self, point: Point) -> Result<Point, SchematicEditError> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let snapped = snap_point(point, WIRE_GRID);
+        if !snapped.x.is_finite() || !snapped.y.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        Ok(snapped)
+    }
+
     /// Set the first endpoint of a wire.
     pub fn begin_wire(&mut self, point: Point) -> Result<WireClick, SchematicEditError> {
         if self.root_sheet_index().is_none() {
             return Err(SchematicEditError::NoRootSheet);
         }
-        if !point.x.is_finite() || !point.y.is_finite() {
-            return Err(SchematicEditError::InvalidPoint);
-        }
-        self.pending_start = Some(snap_point(point, WIRE_GRID));
+        let point = self.snap_wire_point(point)?;
+        self.pending_start = Some(point);
+        self.selection = None;
+        self.tool = SchematicTool::Wire;
         Ok(WireClick::Started)
     }
 
     /// Finish the pending wire at `point` and commit it.
     pub fn add_wire(&mut self, point: Point) -> Result<WireClick, SchematicEditError> {
         let start = self.pending_start.ok_or(SchematicEditError::NotStarted)?;
-        if !point.x.is_finite() || !point.y.is_finite() {
-            return Err(SchematicEditError::InvalidPoint);
-        }
         let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
-        let end = snap_point(point, WIRE_GRID);
+        let end = self.snap_wire_point(point)?;
         if start.x == end.x && start.y == end.y {
             return Err(SchematicEditError::SamePoint);
         }
@@ -446,11 +647,7 @@ impl SchematicDocument {
             .as_bytes(),
         );
         sheet.wires.push(Wire { id, points: vec![start, end], preserved: Vec::new() });
-        push_bounded(&mut self.undo_stack, self.data.clone());
-        self.redo_stack.clear();
-        self.data = candidate;
-        self.pending_start = None;
-        self.dirty = true;
+        self.commit_candidate(candidate);
         Ok(WireClick::Added)
     }
 
@@ -459,7 +656,7 @@ impl SchematicDocument {
         self.pending_start = None;
     }
 
-    /// Restore the schematic before the most recent wire edit.
+    /// Restore the schematic before the most recent edit.
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo_stack.pop() else {
             return false;
@@ -467,11 +664,12 @@ impl SchematicDocument {
         self.pending_start = None;
         let current = std::mem::replace(&mut self.data, previous);
         self.redo_stack.push(current);
+        self.validate_selection();
         self.dirty = true;
         true
     }
 
-    /// Reapply the most recently undone wire edit.
+    /// Reapply the most recently undone edit.
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;
@@ -479,8 +677,50 @@ impl SchematicDocument {
         self.pending_start = None;
         let current = std::mem::replace(&mut self.data, next);
         push_bounded(&mut self.undo_stack, current);
+        self.validate_selection();
         self.dirty = true;
         true
+    }
+
+    fn hit_test(&self, point: Point, tolerance: f64) -> Option<SchematicSelection> {
+        for component in self.data.components.iter().rev() {
+            let center = component.placement.position;
+            if center.x.is_finite()
+                && center.y.is_finite()
+                && (point.x - center.x).abs() <= COMPONENT_WIDTH / 2.0
+                && (point.y - center.y).abs() <= COMPONENT_HEIGHT / 2.0
+            {
+                return Some(SchematicSelection::Component(component.id));
+            }
+        }
+        let root = self.root_sheet()?;
+        root.wires
+            .iter()
+            .find(|wire| {
+                wire.points
+                    .windows(2)
+                    .any(|points| point.distance_to_segment(&points[0], &points[1]) <= tolerance)
+            })
+            .map(|wire| SchematicSelection::Wire(wire.id))
+    }
+
+    fn commit_candidate(&mut self, candidate: SchematicData) {
+        push_bounded(&mut self.undo_stack, self.data.clone());
+        self.redo_stack.clear();
+        self.data = candidate;
+        self.pending_start = None;
+        self.dirty = true;
+    }
+
+    fn validate_selection(&mut self) {
+        self.selection = self.selection.filter(|selection| match *selection {
+            SchematicSelection::Component(id) => {
+                self.data.components.iter().any(|component| component.id == id)
+            }
+            SchematicSelection::Wire(id) => {
+                self.root_sheet().is_some_and(|root| root.wires.iter().any(|wire| wire.id == id))
+            }
+        });
     }
 
     fn root_sheet_index(&self) -> Option<usize> {
@@ -493,6 +733,8 @@ impl SchematicDocument {
 
     fn reset_state(&mut self) {
         self.view = BoardView::default();
+        self.tool = SchematicTool::Select;
+        self.selection = None;
         self.pending_start = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -665,6 +907,211 @@ mod tests {
         assert!(document.open_path(path).is_err());
         assert_eq!(document.root_sheet().expect("root").wires.len(), wires);
         assert_eq!(document.path(), None);
+    }
+
+    #[test]
+    fn selection_uses_visible_component_geometry_after_zoom_and_pan() {
+        let mut document = SchematicDocument::from_data(fixture());
+        assert_eq!(document.tool(), SchematicTool::Select);
+        let component = document.data().components[0].clone();
+        document.zoom_at(2.0, [250.0, 150.0], [800.0, 500.0]);
+        document.pan(3.0, -2.0);
+        let transform =
+            SchematicTransform::for_view(document.data(), 800.0, 500.0, document.view())
+                .expect("transform");
+        let screen = transform
+            .schematic_to_screen(component.placement.position.x, component.placement.position.y);
+        let point = transform.screen_to_schematic(screen[0], screen[1]);
+        assert_eq!(
+            document.select_at(Point::new(point[0], point[1]), 6.0 / transform.scale()),
+            Some(SchematicSelection::Component(component.id))
+        );
+        assert!(document.select_component(component.id));
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(component.id)));
+        assert_eq!(document.selected_component().map(|item| item.id), Some(component.id));
+        assert!(!document.select_component(Uuid::new_v4()));
+        assert_eq!(
+            document.select_at(Point::new(f64::NAN, 0.0), 0.0),
+            Some(SchematicSelection::Component(component.id))
+        );
+        assert_eq!(
+            document.select_at(
+                Point::new(component.placement.position.x + 1000.0, component.placement.position.y),
+                0.01,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn selected_wire_deletion_and_fields_share_undo_redo_history() {
+        let mut document = SchematicDocument::demo();
+        let component_id = document.data().components[0].id;
+        let wire = document.root_sheet().expect("root").wires[0].clone();
+        let wire_id = wire.id;
+        let wire_middle = Point::new(
+            (wire.points[0].x + wire.points[1].x) / 2.0,
+            (wire.points[0].y + wire.points[1].y) / 2.0,
+        );
+        assert!(document.select_component(component_id));
+        assert!(
+            document
+                .set_selected_component_fields(Some("22k"), Some("Resistor_SMD:R_0805_2012Metric"))
+                .expect("valid fields")
+        );
+        assert!(
+            !document
+                .set_selected_component_fields(Some("22k"), Some("Resistor_SMD:R_0805_2012Metric"))
+                .expect("no-op")
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.dirty());
+
+        assert_eq!(document.select_at(wire_middle, 0.01), Some(SchematicSelection::Wire(wire_id)));
+        assert_eq!(document.delete_selected(), Ok(SchematicSelection::Wire(wire_id)));
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 3);
+        assert_eq!(document.selection(), None);
+        assert_eq!(document.undo_len(), 2);
+        assert_eq!(document.delete_selected(), Err(SchematicEditError::NoSelection));
+
+        document.clear_selection();
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 4);
+        assert!(document.undo());
+        assert_eq!(
+            document.data().components[0]
+                .properties
+                .iter()
+                .find(|p| p.name == "Value")
+                .map(|p| p.value.as_str()),
+            Some("10k")
+        );
+        assert!(document.redo());
+        assert_eq!(
+            document.data().components[0]
+                .properties
+                .iter()
+                .find(|p| p.name == "Value")
+                .map(|p| p.value.as_str()),
+            Some("22k")
+        );
+        assert!(document.redo());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 3);
+        for index in 0..MAX_SCHEMATIC_HISTORY + 4 {
+            assert!(document.select_component(component_id));
+            assert!(
+                document
+                    .set_selected_component_fields(Some(&index.to_string()), None)
+                    .expect("value")
+            );
+        }
+        assert_eq!(document.undo_len(), MAX_SCHEMATIC_HISTORY);
+    }
+
+    #[test]
+    fn invalid_component_edits_are_atomic_and_components_are_not_deletable() {
+        let mut data = SchematicDocument::demo().data().clone();
+        data.components[0]
+            .properties
+            .push(ComponentProperty { name: "Value".to_string(), value: "duplicate".to_string() });
+        data.components[0].properties.retain(|property| property.name != "Footprint");
+        let id = data.components[0].id;
+        let mut document = SchematicDocument::from_data(data);
+        assert!(document.select_component(id));
+        assert_eq!(
+            document.set_selected_component_fields(Some("22k"), Some("Missing:Footprint")),
+            Err(SchematicEditError::MissingComponentField)
+        );
+        assert!(
+            document.data().components[0]
+                .properties
+                .iter()
+                .any(|property| { property.name == "Value" && property.value == "10k" })
+        );
+        assert!(!document.can_undo());
+        assert!(!document.dirty());
+        assert_eq!(
+            document.delete_selected(),
+            Err(SchematicEditError::ComponentDeletionUnsupported)
+        );
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(id)));
+        assert!(!document.can_undo());
+    }
+
+    #[test]
+    fn wire_preview_uses_the_committed_grid_point() {
+        let mut document = SchematicDocument::empty();
+        document.begin_wire(Point::new(10.1, 9.9)).expect("start");
+        let preview = document.snap_wire_point(Point::new(20.1, 9.9)).expect("preview");
+        document.add_wire(Point::new(20.1, 9.9)).expect("add");
+        assert_eq!(document.root_sheet().expect("root").wires[0].points[1], preview);
+        document.set_tool(SchematicTool::Select);
+        assert_eq!(document.tool(), SchematicTool::Select);
+        assert_eq!(document.pending_start(), None);
+        assert_eq!(
+            document.snap_wire_point(Point::new(f64::INFINITY, 0.0)),
+            Err(SchematicEditError::InvalidPoint)
+        );
+    }
+
+    #[test]
+    fn imported_root_edits_undo_delete_and_preserve_unmodelled_nodes() {
+        let mut document = SchematicDocument::from_data(fixture());
+        let original = document.data().clone();
+        let original_wire = original.sheets[0].wires[0].clone();
+        let middle = Point::new(
+            (original_wire.points[0].x + original_wire.points[1].x) / 2.0,
+            (original_wire.points[0].y + original_wire.points[1].y) / 2.0,
+        );
+        document.begin_wire(Point::new(10.0, 10.0)).expect("start");
+        document.add_wire(Point::new(20.0, 10.0)).expect("add");
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 3);
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 2);
+        assert_eq!(
+            document.select_at(middle, 0.01),
+            Some(SchematicSelection::Wire(original_wire.id))
+        );
+        assert!(document.delete_selected().is_ok());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 1);
+        assert_eq!(document.data().symbols.len(), original.symbols.len());
+
+        let id = document.data().components[0].id;
+        assert!(document.select_component(id));
+        assert!(
+            document
+                .set_selected_component_fields(Some("22k"), Some("Library:NewFootprint"))
+                .expect("fields")
+        );
+        let path = temp_path("edited.kicad_sch");
+        document.save_path(&path).expect("save preserves source constructs");
+        let source = std::fs::read_to_string(&path).expect("source");
+        assert!(source.contains("(lib_symbols"));
+        assert!(source.contains("(text \"KaiCad compatibility fixture\""));
+        assert!(source.contains("(sheet_instances"));
+        assert!(!source.contains("10k"));
+        let reopened = SchematicDocument::from_data(
+            crate::document::load_schematic(&path).expect("edited fixture reloads").data,
+        );
+        assert_eq!(reopened.root_sheet().expect("root").wires.len(), 1);
+        let component = &reopened.data().components[0];
+        assert_eq!(
+            component.properties.iter().filter(|p| p.name == "Value" && p.value == "22k").count(),
+            1
+        );
+        assert!(
+            component
+                .properties
+                .iter()
+                .any(|p| p.name == "Footprint" && p.value == "Library:NewFootprint")
+        );
+        assert_eq!(reopened.data().sheets.len(), original.sheets.len());
+        for sheet in &original.sheets {
+            assert!(reopened.data().sheets.iter().any(|candidate| {
+                candidate.id == sheet.id && candidate.children == sheet.children
+            }));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().expect("temp root"));
     }
 
     #[test]

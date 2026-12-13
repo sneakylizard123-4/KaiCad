@@ -1,12 +1,14 @@
 # KaiCad Schematic Editor vs KiCad 10
 
 This is a **current-code comparison**, not a statement of KaiCad's long-term
-scope. KaiCad is pre-alpha. Its schematic workspace is currently a useful
-viewer and early wire editor; it is not yet a general-purpose schematic capture
-editor comparable to KiCad 10.
+scope. KaiCad is pre-alpha. Its schematic workspace is currently an early
+schematic editor with selection, limited field editing and wire commands; it is
+not yet a general-purpose schematic capture editor comparable to KiCad 10.
 
 For project-wide goals and file-format boundaries, see the
-[KiCad parity program](KICAD_PARITY.md). The PCB-specific comparison is in
+[KiCad parity program](KICAD_PARITY.md). The dependency-ordered implementation
+status is in the [editor parity plan](EDITOR_PARITY_PLAN.md); M1 is complete for
+its documented standalone/root-sheet subset. The PCB-specific comparison is in
 [PCB Editor vs KiCad 10](PCB_EDITOR_COMPARISON.md).
 
 ## How this comparison was made
@@ -37,11 +39,12 @@ KiCad preference or toolbar icon.
 |------|---------------------------------|
 | Documents | Create an empty schematic and open/save the requested `.kicad_sch` file directly. |
 | Navigation | Pan, pointer-centered zoom and fit the simplified root-sheet canvas. |
-| Display | Show wires, junctions, no-connects, labels, fixed-size component rectangles and child-sheet boxes; no library symbol bodies or pins are rendered. |
-| Static inspection | List component and sheet summaries plus import-preservation warnings; these lists are not selection or property editors. |
-| Wire entry | Append one two-point segment, rounding each endpoint numerically to a fixed 1.27 mm grid. |
-| Wire feedback | Highlight the first point and preview a line to the pointer; `Esc` cancels it. The preview endpoint uses the unrounded pointer position. |
-| Wire history | Up to 64 whole-document snapshots support undo/redo of wire additions. |
+| Display | Show wires, junctions, no-connects, labels, fixed-size component rectangles and child-sheet boxes; no library symbol bodies or pins are rendered. Selected components and wires are highlighted. |
+| Selection and inspection | Click a component placeholder or root-sheet wire to select it by stable UUID; the inspector shows component identity and existing Value/Footprint fields. Component rows are selectable. There is no multi-select or selection filter. |
+| Wire entry | In the explicit Wire tool, append one two-point segment, rounding each endpoint numerically to a fixed 1.27 mm grid. Select mode never adds wires. |
+| Wire feedback | Highlight the first point and preview a line to the same snapped grid point used for commit; `Esc` cancels the pending wire. |
+| Property editing | Atomically edit existing Value and/or Footprint fields on a selected component, with one-step Apply and shared undo/redo. Missing fields are not invented; Reference remains read-only. |
+| Deletion and history | Delete a selected wire and undo/redo wire additions, wire deletions and field edits through up to 64 whole-document snapshots. Component deletion is explicitly deferred. |
 | Interchange | Preserve the current schematic document's source and parser retention information on save. This is not full semantic coverage. |
 | Supporting engines | Lower-level APIs can generate a netlist and run five ERC rules over caller-supplied symbols/nets; they are not connected to Studio's canvas workflow. |
 
@@ -58,13 +61,13 @@ capability.
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|-----------------------------|
-| Object selection | **Missing** | No click, rectangle/lasso, multi-select or selection-filter workflow for schematic objects. |
+| Object selection | **Partial** | Click selection exists for component placeholders and root-sheet wires, with stable-UUID identity and highlighting. Rectangle/lasso, multi-select, pin/label selection and selection filters are missing. |
 | Move, drag and transform | **Missing** | Symbols, wires, labels, pins and fields cannot be interactively moved, dragged with connectivity, rotated or mirrored. |
-| Property editing | **Missing** | No symbol/wire/label/sheet property dialogs, live properties panel or multi-object property editing. |
-| Deletion and clipboard operations | **Missing** | No general delete, cut, copy, paste or duplicate commands. |
-| Complete undo/redo | **Partial** | Wire additions have a limited command history; edits to other object types are not yet general undoable editor commands. |
+| Property editing | **Partial** | Existing component Value/Footprint fields can be edited atomically in the inspector. There are no general symbol/wire/label/sheet property dialogs, custom-field creation or multi-object property editing. |
+| Deletion and clipboard operations | **Partial** | Selected wires can be deleted through undoable history. Component deletion is deferred until instance-record ownership is implemented; cut, copy, paste and duplicate are missing. |
+| Complete undo/redo | **Partial** | Wire additions/deletions and Value/Footprint edits share a bounded document history; other object types and compound editor commands are not yet covered. |
 | Symbols | **Partial** | Imported components are represented, but there is no library chooser, placement tool, multi-unit handling or alternate body-style workflow. |
-| Symbol fields | **Missing** | No interactive editing of reference, value, footprint, datasheet, custom fields, visibility, position or text styling. |
+| Symbol fields | **Partial** | Existing Value and Footprint fields are editable with save/reopen preservation. Reference, datasheet, custom fields, visibility, position and text styling are not editable; missing fields are not created. |
 | Annotation | **Missing** | No automatic/manual annotation, annotation scope controls or resolution of duplicate/unassigned references in the editor. |
 | Symbol Fields Table | **Missing** | No spreadsheet-like bulk editing of symbol fields across the schematic or hierarchy. |
 | Groups and alignment | **Missing** | No groups, align/distribute commands or object-array convenience workflows. |
@@ -150,7 +153,7 @@ it is not a substitute for project-level annotation or cross-probing.
 | Bill of materials | **Missing** | No configurable, variant-aware BOM generation from the schematic editor. |
 | Netlist output | **Partial** | KiCad netlist export exists below the GUI; the editor has no export workflow, third-party formats or geometry-complete connectivity. |
 | Studio import formats | **Partial** | Studio accepts only `.kicad_sch`. Legacy KiCad, Altium, EAGLE, LTspice, PADS Logic, CADSTAR, gEDA/Lepton and EasyEDA schematic import workflows are absent. |
-| Grid, snapping and units | **Partial** | Pan/zoom and fixed arithmetic endpoint rounding exist, but connected-object snapping, a visible/configurable grid, grid overrides, units and zoom-to-selection/page are missing. |
+| Grid, snapping and units | **Partial** | Pan/zoom and fixed arithmetic endpoint rounding exist, with the same snapped point used for wire preview and commit. Connected-object/pin snapping, a visible/configurable grid, grid overrides, units and zoom-to-selection/page are missing. |
 | Preferences and shortcuts | **Missing** | No configurable themes, toolbars, mouse behavior, display options or hotkey editor. |
 | File browser and project settings | **Partial** | Direct paths can be entered, but no native file picker, project-level settings UI, persistent project workspace or autosave/recovery workflow exists. |
 
@@ -164,23 +167,26 @@ KiCad's [schematic importers](https://docs.kicad.org/10.0/en/eeschema/eeschema.h
 
 ### Keyboard workflow
 
-KaiCad has shared open/save/undo commands, view shortcuts and `Esc` to cancel a
-pending wire. It lacks schematic editing shortcuts such as KiCad's symbol,
-power, wire, bus, label, junction, no-connect, properties, move, drag, rotate,
-find, hierarchy and Update PCB commands. Delete/arrows/rotation/flip are
-currently board-only, and there is no hotkey customization. See KiCad's
+KaiCad has shared open/save/undo commands, view shortcuts, `V` for Select, `W`
+for Wire, `Delete` for a selected wire and `Esc` to cancel a pending wire or
+leave the current tool. These shortcuts are disabled while text input owns the
+keyboard. It still lacks schematic editing shortcuts such as KiCad's symbol,
+power, bus, label, junction, no-connect, general properties, move, drag, rotate,
+find, hierarchy and Update PCB commands; arrows/rotation/flip remain board-only,
+and there is no hotkey customization. See KiCad's
 [hotkey reference](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#hotkeys).
-Shortcuts should follow real editor tools; adding bindings before selection,
-properties and placement exist would not close the feature gap.
+Shortcuts should follow real editor tools; adding bindings before placement and
+connectivity exist would not close the feature gap.
 
 ## Highest-priority gaps for a usable editor
 
 The order below favors a usable engineering loop over isolated toolbar parity.
 It is a recommendation, not a committed schedule.
 
-1. **General selection, properties and transactional editing.** Select symbols,
-   wires and labels; move/drag/delete them; edit fields; make all operations
-   undoable.
+1. **General selection, properties and transactional editing.** The first M1
+   slice now selects component placeholders/wires, edits existing Value/Footprint
+   fields and deletes wires with shared undo/redo. Next expand this to real
+   symbols, labels, movement, annotation and compound editing.
 2. **Real symbol placement and graphics.** Add a library browser, symbol/pin
    rendering, placement, rotation/mirroring, field editing and annotation.
 3. **Complete connectivity tools.** Continuous wires, junctions, no-connects,

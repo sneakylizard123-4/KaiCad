@@ -9,8 +9,9 @@
 //! The current shell starts at a launcher for new and recent documents. Its
 //! editors provide board inspection, 2D zoom/pan, track routing, selection
 //! and editing of footprints, tracks and vias, and a schematic workspace with
-//! wire capture. Footprint placement from a library, pad editing, symbol
-//! placement and cross-probing are later increments.
+//! component/wire selection, Value/Footprint editing, wire deletion and wire
+//! capture. Footprint placement from a library, pad editing, symbol placement
+//! and cross-probing are later increments.
 
 mod app;
 mod demo;
@@ -34,5 +35,6 @@ pub use editor::{
 pub use launcher::{LauncherDocumentKind, MAX_RECENT_DOCUMENTS, RecentDocument, RecentDocuments};
 pub use schematic::{
     MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, SCHEMATIC_ZOOM_STEP,
-    SchematicDocument, SchematicEditError, SchematicTransform, WIRE_GRID, WireClick,
+    SchematicDocument, SchematicEditError, SchematicSelection, SchematicTool, SchematicTransform,
+    WIRE_GRID, WireClick,
 };

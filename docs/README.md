@@ -28,6 +28,9 @@ known limitations are documented explicitly in each guide.
   schematic editor capabilities, gaps against KiCad 10 and recommended priorities.
 - [PCB editor comparison](PCB_EDITOR_COMPARISON.md) — current PCB editor
   capabilities, gaps against KiCad 10 and recommended priorities.
+- [Editor parity implementation plan](EDITOR_PARITY_PLAN.md) — proposed
+  vertical-slice sequence, dependencies and acceptance gates for closing the
+  schematic/PCB editing and project-workflow gaps.
 - [Next agent prompt](NEXT_AGENT_PROMPT.md) — the active Week 16 foundation
   release-readiness brief.
 

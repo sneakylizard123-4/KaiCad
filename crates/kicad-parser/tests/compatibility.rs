@@ -34,6 +34,57 @@ fn schematic_corpus_round_trip_keeps_components_library_and_unknown_text() {
 }
 
 #[test]
+fn schematic_component_property_edits_survive_corpus_round_trip() {
+    let imported = parse_schematic(include_str!("fixtures/compat.kicad_sch"))
+        .expect("schematic fixture imports");
+    let mut edited = imported.data;
+    let component = &mut edited.components[0];
+    component
+        .properties
+        .iter_mut()
+        .find(|property| property.name == "Value")
+        .expect("Value property")
+        .value = "22 kΩ".to_string();
+    component
+        .properties
+        .iter_mut()
+        .find(|property| property.name == "Footprint")
+        .expect("Footprint property")
+        .value = "Resistor_SMD:R_0805_2012Metric".to_string();
+
+    let document = write_schematic(&edited).expect("edited schematic exports");
+    assert!(document.contains("(lib_symbols"));
+    assert!(document.contains("(text \"KaiCad compatibility fixture\""));
+    assert!(document.contains("(at 52.07 48.26 0)"));
+    assert!(document.contains("(effects (font (size 1.27 1.27)) (justify left))"));
+
+    let restored = parse_schematic(&document).expect("edited schematic reimports");
+    let component = &restored.data.components[0];
+    for (name, expected) in
+        [("Value", "22 kΩ"), ("Footprint", "Resistor_SMD:R_0805_2012Metric"), ("Reference", "R1")]
+    {
+        let properties: Vec<_> =
+            component.properties.iter().filter(|property| property.name == name).collect();
+        assert_eq!(properties.len(), 1, "duplicate {name} property");
+        assert_eq!(properties[0].value, expected);
+    }
+    let second = write_schematic(&restored.data).expect("second export");
+    assert!(second.contains("(property \"Value\" \"22 kΩ\" (at 52.07 50.8 0)"));
+    assert!(
+        second.contains("(property \"Footprint\" \"Resistor_SMD:R_0805_2012Metric\" (at 50 50 0)")
+    );
+    let reopened = parse_schematic(&second).expect("second export reimports");
+    assert_eq!(
+        reopened.data.components[0]
+            .properties
+            .iter()
+            .filter(|property| property.name == "Value")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn board_corpus_round_trip_keeps_zones_arcs_graphics_and_models() {
     let imported =
         parse_pcb(include_str!("fixtures/compat.kicad_pcb")).expect("PCB fixture imports");

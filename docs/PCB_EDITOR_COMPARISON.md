@@ -7,8 +7,10 @@ The largest gaps are library-driven schematic integration, direct board-object
 editing, manufacturing output and advanced routing/manufacturing rules.
 
 For wider compatibility claims, see the
-[KiCad parity program](KICAD_PARITY.md). The schematic-specific comparison is
-in [Schematic Editor vs KiCad 10](SCHEMATIC_EDITOR_COMPARISON.md).
+[KiCad parity program](KICAD_PARITY.md). The bounded implementation sequence,
+including the planned standalone PCB-1 slice, is in the
+[editor parity plan](EDITOR_PARITY_PLAN.md). The schematic-specific comparison
+is in [Schematic Editor vs KiCad 10](SCHEMATIC_EDITOR_COMPARISON.md).
 
 ## How this comparison was made
 
@@ -37,12 +39,12 @@ or pixel.
 | Area | Current KaiCad PCB editor |
 |------|--------------------------|
 | Documents | Create a blank two-layer board, open/save KiCad `.kicad_pcb` and KaiCad JSON, and load the demo. |
-| Navigation and display | Pan, zoom and fit; choose the active copper layer; switch between 2D and a simple 3D software preview. |
-| Selection | Select board objects and inspect a compact summary in the side panel. |
-| Footprint transforms | Nudge/move selected objects, rotate footprints in 90° increments and flip them between board sides. |
-| Tracks | Configure a net, width and route mode; create routes by clicking endpoints. |
-| Deletion and history | Delete selected objects and undo/redo supported board-edit operations. |
-| DRC | Show an automatically refreshed DRC report and selected global rule values. |
+| Navigation and display | Pan, zoom and fit; choose the copper layer for a new route; switch between 2D and a simple 3D software preview. The 2D renderer does not display every retained zone, arc, graphic/text or component model. |
+| Selection | Select footprints, tracks and vias and inspect a compact summary in the side panel; primary drag pans rather than moving objects. |
+| Footprint transforms | Arrow-key nudge selected objects by 0.5 mm, rotate footprints in 90° increments and flip them between board sides. |
+| Tracks | Select a net, width and copper layer, then create a complete A* route with two endpoint clicks; default routing can insert through vias. No collision/corner/router algorithm mode is exposed. |
+| Deletion and history | Delete selected footprints, tracks and vias and undo/redo supported board-edit operations. |
+| DRC | Show an event-driven DRC report after open/committed edits or manual invocation, plus selected global rule values; this is not continuous interactive feedback. |
 | Engines and interchange | Use a richer board model, shape-aware DRC and A* routing below the GUI; retain supported and opaque KiCad source constructs on save. |
 
 These capabilities form an early proof of the editing loop, not full parity.
@@ -62,7 +64,7 @@ has no corresponding user-facing workflow.
 | Back annotation | **Missing** | No update of schematic references/fields from board changes or geographical re-annotation workflow. |
 | Netlist/ratsnest workflow | **Missing** | No schematic-derived connectivity, dynamic ratsnest, connection-line controls or live update as nets are routed. |
 | Cross-probing and net highlighting | **Missing** | No synchronized symbol/footprint, pin/pad or net selection/highlighting between schematic, PCB and 3D. |
-| Physical stackup editor | **Partial** | The model can describe a stackup, but Studio does not provide KiCad-style dielectric/material/thickness/finish setup. |
+| Physical stackup editor | **Missing** | The model stores ordered layer IDs and validates copper order, but has no dielectric/material/thickness/finish data or KiCad-style physical stackup editor. |
 | Layer management | **Partial** | Copper activity can be selected, but complete non-copper/user-layer enablement, naming, visibility, colors and custom presets are missing. |
 | Rich board setup | **Missing** | No integrated setup for mask/paste expansion, zone defaults, text/graphics defaults, custom fields or embedded project files. |
 
@@ -98,7 +100,7 @@ and [board outlines](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#board-out
 |----------|--------|----------------------------|
 | Live interactive routing | **Partial** | Click-to-route is available, but KiCad's cursor-attached routing, live obstacle feedback, corner completion and keyboard-driven direction/layer editing are missing. |
 | Router collision modes | **Partial** | Routing engines exist, but Studio does not expose KiCad's full walkaround, push-and-shove and highlight-collisions interaction. |
-| Track/via geometry editing | **Missing** | No interactive segment dragging, free corner editing, track splitting, net reassignment, via insertion/removal or detailed track properties. |
+| Track/via geometry editing | **Partial** | Existing vias can be selected, nudged and deleted, and routes can insert automatic through vias. Manual via placement/property editing, interactive via insertion during live routing, segment dragging, free corner editing, track splitting, net reassignment and detailed track properties are missing. |
 | Layer/via switching while routing | **Missing** | No KiCad-style interactive layer switch with automatic via selection and continuation during a live route. |
 | Differential pairs | **Missing** | No coupled pair discovery, gap/width constraints, paired routing or pair-aware rule workflow. |
 | Length and skew tuning | **Missing** | No length/delay measurement targets, single-track tuning, differential-pair tuning, skew tuning or editable tuning patterns. |
@@ -128,7 +130,7 @@ DRC are foundations to build on, not claims that these tools already exist.
 | Measurement | **Missing** | No interactive measurement tool, relative origin workflow or marker clearance/distance measurements. |
 | Display controls | **Partial** | Basic 2D/3D viewing exists; full layer/object opacity, dim/hide inactive layers, outline-only copper, net colors, presets and saved viewports are missing. |
 | Bottom-board view | **Missing** | No mirrored board-view workflow or equivalent display/selection behavior. |
-| Configurable grids/snapping | **Partial** | Current grid-based editing is limited; configurable grids, magnetic/pad snapping, grid overrides, units and polar/cursor options are missing. |
+| Configurable grids/snapping | **Partial** | Routing uses a fixed 0.1 mm grid and snaps endpoints to pad centers within 2 mm; rotated/back-side snapping is currently inconsistent. Configurable grids, general magnetic snapping, grid overrides, units and polar/cursor options are missing. |
 | Preferences and shortcuts | **Missing** | No theme/toolbar/hotkey editor, configurable router/mouse behavior or persistent per-project display settings. |
 
 See KiCad's [board inspection](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#inspecting_a_board),
@@ -139,7 +141,7 @@ and [appearance panel](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#appeara
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Footprint library browser | **Partial** | Footprint import/export engines exist, but no integrated library browser, chooser, placement or project/global table manager is available. |
+| Footprint library browser | **Missing** | `.kicad_mod` and KaiCad JSON library import/export engines exist below the GUI, but Studio has no integrated library browser, chooser, placement or project/global table manager. |
 | Footprint editor | **Missing** | No graphical editing of footprints, pads, graphics, fields, clearance overrides, 3D model associations or footprint wizards. |
 | Fabrication output | **Missing** | No Gerber plotting, Excellon drill, drill map/report, IPC-2581, ODB++, GenCAD, IPC-D-356 or fabrication-job workflow. |
 | Assembly output | **Missing** | No pick-and-place/position files, BOM, component association files or assembly plots. |

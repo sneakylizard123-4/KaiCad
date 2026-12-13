@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (415 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (427 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md);
 > full KiCad parity is tracked separately in
 > [`KICAD_PARITY.md`](KICAD_PARITY.md).
@@ -149,15 +149,15 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **415 tests**, all passing:
+`cargo test --workspace` currently runs **427 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
-| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 63 |
-| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `demo.rs`, `document.rs`) | 47 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 43 |
+| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 65 |
+| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `demo.rs`, `document.rs`) | 53 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 20 |
@@ -249,10 +249,17 @@ needs an explicit KaiCad board document.
 schematic document. The canvas draws the supported `.kicad_sch` model — wires,
 junctions, local/global labels, no-connects, child-sheet symbols and labeled
 component bodies — with the same wheel zoom, drag panning and `+`/`-`/`0`
-controls as the board. Click once to set a wire start and once to finish it;
-endpoints snap to a 1.27 mm grid, and `Ctrl+Z`/`Ctrl+Y` undo and redo wire
-edits. `.kicad_sch` is saved through `kicad-parser`, retaining unmodelled
-nodes. Symbol graphics are placeholder bodies; symbol/label placement and
+controls as the board. Two tools separate inspection from editing: `V` selects
+and `W` draws wires. In Select, click a component placeholder or a root-sheet
+wire to select it by stable UUID; the inspector shows component identity and
+lets you edit existing Value/Footprint fields with one-step Apply. Missing
+fields are not created and Reference is read-only. `Delete` removes a selected
+wire. Wire entry still uses two clicks with endpoints snapped to a 1.27 mm
+grid; the preview and committed segment use the same snapped point. Wire
+additions, wire deletions and field edits share the bounded
+`Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
+`kicad-parser`, retaining unmodelled nodes. Symbol graphics are placeholder
+bodies; component deletion, Reference editing, symbol/label placement and
 cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
@@ -278,18 +285,21 @@ inside schematics or project-wide file navigation yet.
 | Middle-drag, or primary-drag in Select | pan the 2D view |
 | `+` / `-` | zoom in / out |
 | `0` | fit the board or schematic |
-| Click in the schematic | set a wire start / finish a wire |
+| `V` | switch the schematic workspace to Select |
+| `W` | switch the schematic workspace to Wire |
+| Click in the schematic Wire tool | set a wire start / finish a wire |
 | Drag in the schematic | pan the schematic canvas |
-| Click in Select | select a footprint, track or via |
-| Arrow keys | nudge the selection by 0.5 mm |
-| `Ctrl+R` | rotate the selected footprint by 90 degrees |
-| `F` | flip the selected footprint between board sides |
-| `Del` | delete the selected object |
-| `Ctrl+Z` | undo the last board edit |
-| `Ctrl+Y` | redo the last board edit |
+| Click in schematic Select | select a component placeholder or root-sheet wire |
+| Click in board Select | select a footprint, track or via |
+| Arrow keys | nudge the board selection by 0.5 mm |
+| `Ctrl+R` | rotate the selected board footprint by 90 degrees |
+| `F` | flip the selected board footprint between board sides |
+| `Del` | delete the selected wire (schematic) or board object |
+| `Ctrl+Z` | undo the last board or schematic edit |
+| `Ctrl+Y` | redo the last board or schematic edit |
 | `F5` | run DRC |
-| `R` | toggle Select / Route |
-| `Esc` | cancel a pending route, clear the selection or close the file dialog |
+| `R` | toggle board Select / Route |
+| `Esc` | cancel a pending route/wire, leave a tool, clear the selection or close the file dialog |
 | Drop a file on the window | open that board |
 
 Current limits: footprint, pad and via editing are not implemented; the 3D

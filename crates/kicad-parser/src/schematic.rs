@@ -7,11 +7,13 @@
 //! That makes a compatibility round trip possible without pretending those
 //! constructs have engineering semantics inside KaiCad.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use core::component::{Component, ComponentPlacement, ComponentProperty};
+use core::component::{
+    Component, ComponentPlacement, ComponentProperty, ComponentPropertyPlacement,
+};
 use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire, WirePoint};
 use core::{Point, PreservedNode, SourceDocument};
 use uuid::Uuid;
@@ -292,6 +294,7 @@ fn parse_component(
     let items = node.items().unwrap_or_default();
     let lib_id = child_atom(node, "lib_id").unwrap_or_default();
     let (position, rotation) = parse_at(node)?;
+    let property_placements = parse_property_placements(node);
     let unit = node
         .child("unit")
         .and_then(|unit| unit.get(1))
@@ -345,8 +348,22 @@ fn parse_component(
         properties,
         placement: ComponentPlacement { position, rotation, unit },
         library_id: lib_id,
+        property_placements,
         preserved,
     })
+}
+
+fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
+    node.items()
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| item.head() == Some("property"))
+        .filter_map(|item| {
+            let name = item.items()?.get(1)?.atom()?.to_string();
+            let (position, rotation) = parse_at(item).ok()?;
+            Some(ComponentPropertyPlacement { name, position, rotation })
+        })
+        .collect()
 }
 
 fn parse_properties(node: &SExpr) -> Vec<ComponentProperty> {
@@ -503,33 +520,134 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
         number(component.placement.rotation),
         component.placement.unit.max(1)
     );
+
+    let has_preserved_properties = has_head(&component.preserved, "property");
+    let mut emitted_properties = vec![false; component.properties.len()];
+    let mut property_occurrences = BTreeMap::<String, usize>::new();
     for node in &component.preserved {
-        if !matches!(node.head.as_str(), "lib_id" | "at" | "unit") {
-            write_node(output, &node.source, 4);
+        match node.head.as_str() {
+            "lib_id" | "at" | "unit" => {}
+            "property" => write_preserved_component_property(
+                output,
+                node,
+                component,
+                &mut emitted_properties,
+                &mut property_occurrences,
+            )?,
+            _ => write_node(output, &node.source, 4),
         }
     }
-    if !has_head(&component.preserved, "property") {
-        for property in &component.properties {
-            let _ = writeln!(
-                output,
-                "    (property {} {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
-                quote(&property.name),
-                quote(&property.value)
-            );
+
+    for (index, property) in component.properties.iter().enumerate() {
+        if !emitted_properties[index] {
+            write_generated_component_property(output, property);
         }
-        if !component.properties.iter().any(|property| property.name == "Reference") {
-            let _ = writeln!(
-                output,
-                "    (property \"Reference\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
-                quote(&component.reference_designator)
-            );
-        }
+    }
+    if !has_preserved_properties
+        && !component.properties.iter().any(|property| property.name == "Reference")
+    {
+        let _ = writeln!(
+            output,
+            "    (property \"Reference\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+            quote(&component.reference_designator)
+        );
     }
     if !has_head(&component.preserved, "uuid") {
         let _ = writeln!(output, "    (uuid {})", quote(&component.id.to_string()));
     }
     output.push_str("  )\n");
     Ok(())
+}
+
+fn write_preserved_component_property(
+    output: &mut String,
+    preserved: &PreservedNode,
+    component: &Component,
+    emitted_properties: &mut [bool],
+    property_occurrences: &mut BTreeMap<String, usize>,
+) -> Result<(), ParseError> {
+    let mut expression = parse_document(&preserved.source)?;
+    let name = expression
+        .items()
+        .filter(|items| items.len() >= 3)
+        .and_then(|items| items[1].atom())
+        .map(str::to_string);
+    let has_value =
+        expression.items().and_then(|items| items.get(2)).and_then(SExpr::atom).is_some();
+    let (Some(name), true) = (name, has_value) else {
+        write_node(output, &preserved.source, 4);
+        return Ok(());
+    };
+
+    let occurrence = property_occurrences.entry(name.clone()).or_insert(0);
+    let placement = component
+        .property_placements
+        .iter()
+        .filter(|placement| placement.name == name)
+        .nth(*occurrence);
+    *occurrence += 1;
+
+    let property_index = component
+        .properties
+        .iter()
+        .enumerate()
+        .find(|(index, property)| !emitted_properties[*index] && property.name == name)
+        .map(|(index, _)| index);
+    let property = property_index.map(|index| &component.properties[index]);
+    merge_component_property_source(&mut expression, property, placement);
+    if let Some(index) = property_index {
+        emitted_properties[index] = true;
+    }
+    write_node(output, &expression.to_source(), 4);
+    Ok(())
+}
+
+fn merge_component_property_source(
+    expression: &mut SExpr,
+    property: Option<&ComponentProperty>,
+    placement: Option<&ComponentPropertyPlacement>,
+) {
+    let SExpr::List(items) = expression else {
+        return;
+    };
+    if let Some(property) = property {
+        if items[1].atom() != Some(property.name.as_str()) {
+            items[1] = SExpr::Quoted(property.name.clone());
+        }
+        if items[2].atom() != Some(property.value.as_str()) {
+            items[2] = SExpr::Quoted(property.value.clone());
+        }
+    }
+
+    let Some(placement) = placement else {
+        return;
+    };
+    let Some(at) = items.iter_mut().find(|item| item.head() == Some("at")) else {
+        return;
+    };
+    let SExpr::List(at_items) = at else {
+        return;
+    };
+    if at_items.len() < 3 {
+        return;
+    }
+    let current_x = at_items[1].atom().and_then(|value| value.parse::<f64>().ok());
+    let current_y = at_items[2].atom().and_then(|value| value.parse::<f64>().ok());
+    if current_x != Some(placement.position.x) {
+        at_items[1] = SExpr::Atom(number(placement.position.x));
+    }
+    if current_y != Some(placement.position.y) {
+        at_items[2] = SExpr::Atom(number(placement.position.y));
+    }
+}
+
+fn write_generated_component_property(output: &mut String, property: &ComponentProperty) {
+    let _ = writeln!(
+        output,
+        "    (property {} {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+        quote(&property.name),
+        quote(&property.value)
+    );
 }
 
 fn write_wire(output: &mut String, wire: &Wire) {

@@ -92,8 +92,9 @@ and footprints, and adds undoable click-to-route track editing with DRC
 preflight. Board objects can be selected and nudged, footprints rotated and
 flipped, and footprints, tracks and vias deleted through the same undo history.
 A second Studio workspace opens and saves `.kicad_sch` schematics,
-draws the supported sheet model on a pan/zoom canvas, and captures two-point
-wires with undo/redo. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
+draws the supported sheet model on a pan/zoom canvas, selects components and
+root-sheet wires by UUID, edits existing Value/Footprint fields, deletes wires
+and captures two-point wires, all through a shared bounded undo/redo history. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` file interchange through `kai-cad pcb|sch|footprint|project`,
 retaining unmodelled constructs instead of silently dropping them. The P2 KiCad
 interoperability milestone is complete: zones, keepouts, arcs, graphics,
@@ -102,7 +103,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **415 passing tests**, clean `cargo clippy --workspace
+The workspace has **427 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [`WEEK1_TASKS.md`](WEEK1_TASKS.md) for Week 1 evidence,
@@ -143,7 +144,8 @@ validation, not full KiCad parity.
 The 16-week plan is the foundation program. The long-range full-KiCad target,
 capability gaps and delivery sequence are in
 [`KICAD_PARITY.md`](KICAD_PARITY.md); do not mark parity complete from the
-16-week milestones alone.
+16-week milestones alone. The proposed editor implementation increments and
+acceptance gates are in [`EDITOR_PARITY_PLAN.md`](EDITOR_PARITY_PLAN.md).
 
 ## 4. Key Milestones
 
@@ -198,9 +200,9 @@ capability gaps and delivery sequence are in
 - [x] Native GUI shell has a document launcher, opens/saves boards, renders navigable 2D/3D views and reports DRC
 - [x] GUI supports basic interactive track routing with undo/redo and DRC preflight
 - [x] GUI supports board-object selection, nudging, footprint rotation/flipping and deletion
-- [x] Studio schematic workspace opens/saves `.kicad_sch` and captures wires with undo/redo
+- [x] Studio schematic workspace opens/saves `.kicad_sch`, selects components/wires, edits existing Value/Footprint fields, deletes wires and captures wires with shared undo/redo
 - [ ] GUI supports footprint placement from a library and complete PCB editing
-- [ ] GUI supports symbol placement, full schematic editing and schematic/PCB cross-probing
+- [ ] GUI supports symbol placement, component deletion, Reference editing, full schematic editing and schematic/PCB cross-probing
 - [ ] Vulkan GPU renderer produces accelerated 2D/3D visualizations
 - [ ] kAI provides meaningful circuit optimization suggestions
 - [ ] Collaborative features (sharing, versioning) are operational

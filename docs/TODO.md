@@ -214,6 +214,31 @@ under `crates/`; commands continue to use their unchanged Cargo package names.
 - Session recents never write a preferences or history file; unified `.kicad_pro` project management remains deferred
 - 5 new tests (navigation/rendering/recents and blank-board behavior); total tests: 415
 
+### Schematic selection and field editing — M1 complete
+- Explicit Select/Wire tools, stable-UUID component/wire hit testing and visible selection on the root-sheet canvas
+- Atomic existing Value/Footprint editing with parser-backed property/source merging; Reference editing and component deletion remain deferred
+- Undoable wire deletion shares bounded history with wire capture and field edits; preview and commit use the same grid snap
+- Imported edit/save/reopen tests retain `lib_symbols`, unknown nodes and child-sheet references; non-default-view and failure-atomicity tests included
+- 12 new tests across core, parser and GUI; total tests: 427
+
+## 🚧 Editor KiCad-parity implementation
+
+The proposed vertical-slice sequence is in
+[`EDITOR_PARITY_PLAN.md`](EDITOR_PARITY_PLAN.md). This is separate from the
+Week 16 foundation release-readiness brief; neither implies feature parity.
+
+- [x] Audit schematic and PCB editor gaps against KiCad 10
+- [x] Record the editor-parity sequence, dependencies and acceptance gates
+- [x] M1: schematic component/wire selection, Value/Footprint editing and wire deletion with undo/redo and round-trip tests
+- [ ] M2: real library-symbol graphics and pin geometry
+- [ ] M3: component placement, drawing and annotation basics
+- [ ] M4: geometry-derived connectivity and integrated ERC
+- [ ] PCB-1: standalone explicit-file footprint placement, board-local nets and stable footprint identity
+- [ ] M5: integrated projects, forward annotation, footprint placement and ratsnest
+- [ ] PCB-2: core PCB object and route editing
+- [ ] PCB-3: board shapes, zones and constrained copper
+- [ ] M7: manufacturing and project outputs
+
 ## 🚧 Next — Week 16: Foundation release readiness
 
 See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
@@ -222,7 +247,7 @@ See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 - [ ] Add a user guide for build, plugin management and limitations
 - [ ] Add performance baselines without timing assertions
 - [ ] Complete the release checklist and compatibility audit
-- [ ] Target: ≥415 tests, clippy/fmt/doc/link/release clean
+- [ ] Target: ≥427 tests, clippy/fmt/doc/link/release clean
 
 ## 🚧 Full KiCad parity — post-beta program
 
@@ -263,7 +288,7 @@ criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
 - ✅ Keyboard shortcuts, drag-and-drop opening and headless state tests
 - ✅ Click-to-route track editing with DRC preflight and undo/redo
 - ✅ 2D wheel zoom, drag panning and fit-to-board (`+`/`-`/`0`)
-- ✅ Schematic workspace with `.kicad_sch` open/save, pan/zoom and wire capture
+- ✅ Schematic workspace with `.kicad_sch` open/save, pan/zoom, Select/Wire tools, component/wire selection, existing Value/Footprint editing, wire deletion and shared undo/redo
 - ✅ Board-object selection, nudging, footprint rotation/flipping and deletion
 - ⬜ Footprint placement from a library, pad/via editing and full transactional board editing
 - ⬜ Native file picker, selection/measurement tools and continuous DRC

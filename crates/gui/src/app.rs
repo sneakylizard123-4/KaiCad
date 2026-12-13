@@ -18,7 +18,8 @@ use crate::editor::{
 };
 use crate::launcher::{LauncherDocumentKind, RecentDocuments};
 use crate::schematic::{
-    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicTransform, WIRE_GRID, WireClick,
+    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSelection, SchematicTool, SchematicTransform,
+    WIRE_GRID, WireClick,
 };
 
 /// Largest viewport side, in pixels, sent to the software rasterizer.
@@ -886,6 +887,9 @@ pub struct StudioApp {
     schematic: Option<SchematicDocument>,
     schematic_path_input: String,
     schematic_notice: Notice,
+    schematic_property_component: Option<Uuid>,
+    schematic_value_input: String,
+    schematic_footprint_input: String,
     path_input: String,
     viewport: Viewport,
     file_dialog: Option<FileDialog>,
@@ -910,8 +914,11 @@ impl StudioApp {
             schematic: Some(SchematicDocument::demo()),
             schematic_path_input: String::new(),
             schematic_notice: Notice::info(
-                "Demo schematic loaded. Click two points to add a wire.",
+                "Demo schematic loaded. Select a component or wire, or choose Wire to add one.",
             ),
+            schematic_property_component: None,
+            schematic_value_input: String::new(),
+            schematic_footprint_input: String::new(),
             path_input: String::new(),
             viewport: Viewport::new(),
             file_dialog: None,
@@ -969,9 +976,10 @@ impl StudioApp {
     fn new_schematic(&mut self) {
         self.schematic = Some(SchematicDocument::empty());
         self.schematic_path_input.clear();
+        self.clear_schematic_property_editor();
         self.mode = StudioMode::Schematic;
         self.schematic_notice =
-            Notice::info("New schematic created. Click two points to add a wire.");
+            Notice::info("New schematic created. Choose Wire and click two points to add a wire.");
         self.launch_editor();
     }
 
@@ -983,6 +991,7 @@ impl StudioApp {
             Ok(()) => {
                 let preserved = document.warnings().len();
                 self.schematic = Some(document);
+                self.clear_schematic_property_editor();
                 self.mode = StudioMode::Schematic;
                 let mut text = format!("Opened {}", path.display());
                 if preserved > 0 {
@@ -1203,6 +1212,27 @@ impl StudioApp {
             self.state.set_tool(tool);
         }
 
+        if self.mode == StudioMode::Schematic && !typing && self.file_dialog.is_none() {
+            let (select, wire, delete) = ctx.input(|input| {
+                (
+                    input.key_pressed(egui::Key::V) && !input.modifiers.command,
+                    input.key_pressed(egui::Key::W) && !input.modifiers.command,
+                    input.key_pressed(egui::Key::Delete),
+                )
+            });
+            if select {
+                self.set_schematic_tool(SchematicTool::Select);
+            }
+            if wire {
+                self.set_schematic_tool(SchematicTool::Wire);
+            }
+            if delete
+                && self.schematic.as_ref().is_some_and(|document| document.selection().is_some())
+            {
+                self.delete_schematic_selection();
+            }
+        }
+
         if self.mode == StudioMode::Board
             && !typing
             && self.file_dialog.is_none()
@@ -1288,6 +1318,21 @@ impl StudioApp {
                 && self.schematic.as_ref().is_some_and(|doc| doc.pending_start().is_some())
             {
                 self.cancel_schematic_wire();
+            } else if self.mode == StudioMode::Schematic
+                && self
+                    .schematic
+                    .as_ref()
+                    .is_some_and(|document| document.tool() == SchematicTool::Wire)
+            {
+                self.set_schematic_tool(SchematicTool::Select);
+            } else if self.mode == StudioMode::Schematic
+                && self.schematic.as_ref().is_some_and(|document| document.selection().is_some())
+            {
+                if let Some(document) = self.schematic.as_mut() {
+                    document.clear_selection();
+                }
+                self.clear_schematic_property_editor();
+                self.schematic_notice = Notice::info("Schematic selection cleared.");
             } else if self.mode == StudioMode::Board
                 && self.state.editor().pending_start().is_some()
             {
@@ -1330,6 +1375,9 @@ impl StudioApp {
 
     fn undo_schematic(&mut self) {
         let changed = self.schematic.as_mut().is_some_and(SchematicDocument::undo);
+        if changed {
+            self.clear_schematic_property_editor();
+        }
         self.schematic_notice = if changed {
             Notice::info("Undid the last schematic edit.")
         } else {
@@ -1339,6 +1387,9 @@ impl StudioApp {
 
     fn redo_schematic(&mut self) {
         let changed = self.schematic.as_mut().is_some_and(SchematicDocument::redo);
+        if changed {
+            self.clear_schematic_property_editor();
+        }
         self.schematic_notice = if changed {
             Notice::info("Redid the last schematic edit.")
         } else {
@@ -1351,6 +1402,117 @@ impl StudioApp {
             document.cancel_wire();
         }
         self.schematic_notice = Notice::info("Schematic wire cancelled.");
+    }
+
+    fn clear_schematic_property_editor(&mut self) {
+        self.schematic_property_component = None;
+        self.schematic_value_input.clear();
+        self.schematic_footprint_input.clear();
+    }
+
+    fn sync_schematic_property_editor(&mut self) {
+        let fields = self.schematic.as_ref().and_then(|document| {
+            document.selected_component().map(|component| {
+                let value = component
+                    .properties
+                    .iter()
+                    .find(|property| property.name == "Value")
+                    .map(|property| property.value.clone())
+                    .unwrap_or_default();
+                let footprint = component
+                    .properties
+                    .iter()
+                    .find(|property| property.name == "Footprint")
+                    .map(|property| property.value.clone())
+                    .unwrap_or_default();
+                (component.id, value, footprint)
+            })
+        });
+        match fields {
+            Some((id, value, footprint)) => {
+                if self.schematic_property_component != Some(id) {
+                    self.schematic_property_component = Some(id);
+                    self.schematic_value_input = value;
+                    self.schematic_footprint_input = footprint;
+                }
+            }
+            None => self.clear_schematic_property_editor(),
+        }
+    }
+
+    fn set_schematic_tool(&mut self, tool: SchematicTool) {
+        let changed = self.schematic.as_ref().is_some_and(|document| document.tool() != tool);
+        if let Some(document) = self.schematic.as_mut() {
+            document.set_tool(tool);
+        }
+        if changed {
+            self.clear_schematic_property_editor();
+        }
+        self.schematic_notice = match tool {
+            SchematicTool::Select => Notice::info("Select tool: click a component or wire."),
+            SchematicTool::Wire => {
+                Notice::info("Wire tool: click a start point, then a destination.")
+            }
+        };
+    }
+
+    fn select_schematic_component(&mut self, id: Uuid) {
+        let selected =
+            self.schematic.as_mut().is_some_and(|document| document.select_component(id));
+        if selected {
+            self.sync_schematic_property_editor();
+            let reference = self
+                .schematic
+                .as_ref()
+                .and_then(SchematicDocument::selected_component)
+                .map(|component| component.reference_designator.clone())
+                .unwrap_or_else(|| "component".to_string());
+            self.schematic_notice = Notice::info(format!("Selected {reference}."));
+        }
+    }
+
+    fn apply_schematic_fields(&mut self) {
+        let (has_value, has_footprint) = self
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::selected_component)
+            .map(|component| {
+                (
+                    component.properties.iter().any(|property| property.name == "Value"),
+                    component.properties.iter().any(|property| property.name == "Footprint"),
+                )
+            })
+            .unwrap_or((false, false));
+        if !has_value && !has_footprint {
+            self.schematic_notice = Notice::error(
+                "The selected component has no existing Value or Footprint field to edit.",
+            );
+            return;
+        }
+        let value = has_value.then_some(self.schematic_value_input.clone());
+        let footprint = has_footprint.then_some(self.schematic_footprint_input.clone());
+        let result = self.schematic.as_mut().map(|document| {
+            document.set_selected_component_fields(value.as_deref(), footprint.as_deref())
+        });
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info("Updated component Value/Footprint fields."),
+            Some(Ok(false)) => Notice::info("No component field changes to apply."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn delete_schematic_selection(&mut self) {
+        let result = self.schematic.as_mut().map(SchematicDocument::delete_selected);
+        self.schematic_notice = match result {
+            Some(Ok(SchematicSelection::Wire(_))) => Notice::info("Deleted the selected wire."),
+            Some(Ok(SchematicSelection::Component(_))) => {
+                Notice::error("Component deletion is not available yet.")
+            }
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        self.clear_schematic_property_editor();
     }
 
     fn menu_bar(&mut self, ctx: &egui::Context) {
@@ -1790,6 +1952,92 @@ impl StudioApp {
             });
     }
 
+    fn schematic_selection_editor(&mut self, ui: &mut egui::Ui) {
+        self.sync_schematic_property_editor();
+        let selection = self.schematic.as_ref().and_then(SchematicDocument::selection);
+        match selection {
+            None => {
+                ui.label(RichText::new("Select a component or wire on the canvas.").weak().small());
+            }
+            Some(SchematicSelection::Wire(id)) => {
+                ui.heading("Selected wire");
+                ui.label(RichText::new(format!("Wire {}", &id.simple().to_string()[..8])).strong());
+                ui.label(
+                    RichText::new("Delete removes this root-sheet wire and is undoable.")
+                        .weak()
+                        .small(),
+                );
+                if ui.button("Delete selected wire (Delete)").clicked() {
+                    self.delete_schematic_selection();
+                }
+            }
+            Some(SchematicSelection::Component(_)) => {
+                let details = self.schematic.as_ref().and_then(|document| {
+                    document.selected_component().map(|component| {
+                        (
+                            component.reference_designator.clone(),
+                            component.library_id.clone(),
+                            component.properties.iter().any(|property| property.name == "Value"),
+                            component
+                                .properties
+                                .iter()
+                                .any(|property| property.name == "Footprint"),
+                        )
+                    })
+                });
+                let Some((reference, library, has_value, has_footprint)) = details else {
+                    return;
+                };
+                ui.heading("Selected component");
+                ui.label(RichText::new(format!("Reference: {reference}")).strong());
+                ui.label(RichText::new(library).weak().small());
+                ui.label(
+                    RichText::new("Reference editing and component deletion are deferred.")
+                        .weak()
+                        .small(),
+                );
+                let value_response = has_value.then(|| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schematic_value_input)
+                            .hint_text("Value")
+                            .desired_width(f32::INFINITY),
+                    )
+                });
+                if !has_value {
+                    ui.label(RichText::new("Value field is not present.").weak().small());
+                }
+                let footprint_response = has_footprint.then(|| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schematic_footprint_input)
+                            .hint_text("Footprint")
+                            .desired_width(f32::INFINITY),
+                    )
+                });
+                if !has_footprint {
+                    ui.label(RichText::new("Footprint field is not present.").weak().small());
+                }
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let enter_apply = enter
+                    && (value_response
+                        .as_ref()
+                        .is_some_and(|response| response.has_focus() || response.lost_focus())
+                        || footprint_response
+                            .as_ref()
+                            .is_some_and(|response| response.has_focus() || response.lost_focus()));
+                if ui
+                    .add_enabled(has_value || has_footprint, egui::Button::new("Apply fields"))
+                    .clicked()
+                    || enter_apply
+                {
+                    self.apply_schematic_fields();
+                }
+                ui.label(
+                    RichText::new("Apply updates both fields in one undoable edit.").weak().small(),
+                );
+            }
+        }
+    }
+
     fn schematic_inspector(&mut self, ui: &mut egui::Ui) {
         ui.heading("Schematic");
         let name = self
@@ -1858,6 +2106,24 @@ impl StudioApp {
             }
         });
 
+        ui.separator();
+        let active_tool =
+            self.schematic.as_ref().map(SchematicDocument::tool).unwrap_or(SchematicTool::Select);
+        ui.horizontal(|ui| {
+            if ui.selectable_label(active_tool == SchematicTool::Select, "Select (V)").clicked() {
+                self.set_schematic_tool(SchematicTool::Select);
+            }
+            if ui.selectable_label(active_tool == SchematicTool::Wire, "Wire (W)").clicked() {
+                self.set_schematic_tool(SchematicTool::Wire);
+            }
+        });
+        ui.label(
+            RichText::new("V Select · W Wire · Esc cancel/clear · Delete selected wire")
+                .weak()
+                .small(),
+        );
+        ui.separator();
+        self.schematic_selection_editor(ui);
         ui.separator();
         ui.heading("Wire capture");
         let (wires, pending, can_undo, can_redo) = self
@@ -2266,7 +2532,7 @@ impl StudioApp {
         }
     }
 
-    fn right_panel(&self, ctx: &egui::Context) {
+    fn right_panel(&mut self, ctx: &egui::Context) {
         if self.mode == StudioMode::Schematic {
             self.schematic_right_panel(ctx);
             return;
@@ -2341,7 +2607,8 @@ impl StudioApp {
             });
     }
 
-    fn schematic_right_panel(&self, ctx: &egui::Context) {
+    fn schematic_right_panel(&mut self, ctx: &egui::Context) {
+        let mut requested_selection = None;
         egui::SidePanel::right("kaicad-schematic-stack")
             .resizable(true)
             .default_width(260.0)
@@ -2364,7 +2631,16 @@ impl StudioApp {
                             .find(|property| property.name == "Value")
                             .map(|property| property.value.as_str())
                             .unwrap_or_default();
-                        ui.label(RichText::new(&component.reference_designator).strong());
+                        if ui
+                            .selectable_label(
+                                document.selection()
+                                    == Some(SchematicSelection::Component(component.id)),
+                                RichText::new(&component.reference_designator).strong(),
+                            )
+                            .clicked()
+                        {
+                            requested_selection = Some(component.id);
+                        }
                         ui.label(
                             RichText::new(format!("{} · {}", component.library_id, value))
                                 .weak()
@@ -2392,6 +2668,9 @@ impl StudioApp {
                     }
                 });
             });
+        if let Some(id) = requested_selection {
+            self.select_schematic_component(id);
+        }
     }
 
     fn status_bar(&self, ctx: &egui::Context) {
@@ -2631,10 +2910,20 @@ impl StudioApp {
             let size = [available.x as f64, available.y as f64];
             let (rect, response) =
                 ui.allocate_exact_size(available, egui::Sense::click_and_drag());
-            let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
+            let schematic_tool = self
+                .schematic
+                .as_ref()
+                .map(SchematicDocument::tool)
+                .unwrap_or(SchematicTool::Select);
+            let response = response.on_hover_cursor(if schematic_tool == SchematicTool::Wire {
+                egui::CursorIcon::Crosshair
+            } else {
+                egui::CursorIcon::Grab
+            });
 
             if response.dragged_by(egui::PointerButton::Middle)
-                || response.dragged_by(egui::PointerButton::Primary)
+                || (schematic_tool == SchematicTool::Select
+                    && response.dragged_by(egui::PointerButton::Primary))
             {
                 let delta = ui.input(|input| input.pointer.delta());
                 let transform = self.schematic.as_ref().and_then(|document| {
@@ -2724,13 +3013,17 @@ impl StudioApp {
                             local.x as f64,
                             local.y as f64,
                         );
-                        let [end_x, end_y] =
-                            transform.schematic_to_screen(hover_x, hover_y);
-                        let end = rect.min + egui::vec2(end_x as f32, end_y as f32);
-                        ui.painter().line_segment(
-                            [screen, end],
-                            egui::Stroke::new(1.0_f32, ACCENT),
-                        );
+                        if let Ok(end_point) =
+                            document.snap_wire_point(Point::new(hover_x, hover_y))
+                        {
+                            let [end_x, end_y] =
+                                transform.schematic_to_screen(end_point.x, end_point.y);
+                            let end = rect.min + egui::vec2(end_x as f32, end_y as f32);
+                            ui.painter().line_segment(
+                                [screen, end],
+                                egui::Stroke::new(1.0_f32, ACCENT),
+                            );
+                        }
                     }
                 }
             }
@@ -2743,25 +3036,51 @@ impl StudioApp {
                     let [x, y] = transform
                         .screen_to_schematic(local.x as f64, local.y as f64);
                     if let Some(document) = self.schematic.as_mut() {
-                        let started = document.pending_start().is_some();
-                        let result = if started {
-                            document.add_wire(Point::new(x, y))
-                        } else {
-                            document.begin_wire(Point::new(x, y))
-                        };
-                        self.schematic_notice = match result {
-                            Ok(WireClick::Started) => {
-                                let snapped_x = (x / WIRE_GRID).round() * WIRE_GRID;
-                                let snapped_y = (y / WIRE_GRID).round() * WIRE_GRID;
-                                Notice::info(format!(
-                                    "Wire start set at {snapped_x:.2}, {snapped_y:.2} mm. Click a destination."
-                                ))
+                        match document.tool() {
+                            SchematicTool::Select => {
+                                let selected = document.select_at(
+                                    Point::new(x, y),
+                                    6.0 / transform.scale(),
+                                );
+                                let text = match selected {
+                                    Some(SchematicSelection::Component(_)) => document
+                                        .selected_component()
+                                        .map(|component| {
+                                            format!("Selected {}.", component.reference_designator)
+                                        })
+                                        .unwrap_or_else(|| "Selected component.".to_string()),
+                                    Some(SchematicSelection::Wire(id)) => {
+                                        format!("Selected wire {}.", &id.simple().to_string()[..8])
+                                    }
+                                    None => "Schematic selection cleared.".to_string(),
+                                };
+                                self.schematic_notice = Notice::info(text);
+                                ctx.request_repaint();
                             }
-                            Ok(WireClick::Added) => {
-                                Notice::info("Wire added. Click another start point.")
+                            SchematicTool::Wire => {
+                                let started = document.pending_start().is_some();
+                                let result = if started {
+                                    document.add_wire(Point::new(x, y))
+                                } else {
+                                    document.begin_wire(Point::new(x, y))
+                                };
+                                self.schematic_notice = match result {
+                                    Ok(WireClick::Started) => document
+                                        .pending_start()
+                                        .map(|start| {
+                                            Notice::info(format!(
+                                                "Wire start set at {:.2}, {:.2} mm. Click a destination.",
+                                                start.x, start.y
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| Notice::error("Wire start was not set.")),
+                                    Ok(WireClick::Added) => {
+                                        Notice::info("Wire added. Click another start point.")
+                                    }
+                                    Err(error) => Notice::error(error.to_string()),
+                                };
                             }
-                            Err(error) => Notice::error(error.to_string()),
-                        };
+                        }
                     }
                 }
             }
@@ -2854,7 +3173,8 @@ impl StudioApp {
                     "Current shell: a document launcher, board opening/saving, 2D/3D views \
                      with 2D zoom/pan, stackup and footprint inspection, DRC, undoable \
                      track routing, board-object selection with nudge/rotate/flip/delete, \
-                     and a schematic workspace with pan/zoom and wire capture.",
+                     and a schematic workspace with selection, Value/Footprint editing, \
+                     undoable wire deletion and grid-snapped wire capture.",
                 );
                 ui.label(
                     "Footprint placement from a library, pad editing, schematic symbol placement \
@@ -2919,6 +3239,8 @@ fn draw_schematic(
         egui::pos2(rect.min.x + screen_x as f32, rect.min.y + screen_y as f32)
     };
     let data = document.data();
+    let selection = document.selection();
+    let selection_color = Color32::from_rgb(255, 215, 90);
 
     let sheet_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(139, 180, 232));
     for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
@@ -2959,10 +3281,14 @@ fn draw_schematic(
         );
         let body = egui::Rect::from_two_pos(top_left, bottom_right);
         painter.rect_filled(body, 3.0, Color32::from_rgb(30, 42, 55));
+        let selected = selection == Some(SchematicSelection::Component(component.id));
         painter.rect_stroke(
             body,
             3.0,
-            egui::Stroke::new(1.5_f32, ACCENT),
+            egui::Stroke::new(
+                if selected { 2.5_f32 } else { 1.5_f32 },
+                if selected { selection_color } else { ACCENT },
+            ),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -2993,11 +3319,19 @@ fn draw_schematic(
     if let Some(root) = document.root_sheet() {
         let wire_stroke = egui::Stroke::new(2.0_f32, Color32::from_rgb(122, 202, 143));
         for wire in &root.wires {
+            let selected = selection == Some(SchematicSelection::Wire(wire.id));
+            let stroke =
+                if selected { egui::Stroke::new(3.0_f32, selection_color) } else { wire_stroke };
             for segment in wire.points.windows(2) {
                 painter.line_segment(
                     [map(segment[0].x, segment[0].y), map(segment[1].x, segment[1].y)],
-                    wire_stroke,
+                    stroke,
                 );
+            }
+            if selected {
+                for point in &wire.points {
+                    painter.circle_filled(map(point.x, point.y), 3.0, selection_color);
+                }
             }
         }
         for junction in &root.junctions {
@@ -3157,6 +3491,57 @@ mod tests {
             app.launcher_panel(context);
         });
         assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn schematic_inspector_actions_share_history_and_update_buffers() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.mode = StudioMode::Schematic;
+        app.launch_editor();
+        let id = app.schematic.as_ref().expect("demo schematic").data().components[0].id;
+        let wire_count =
+            app.schematic.as_ref().expect("demo schematic").data().sheets[0].wires.len();
+
+        app.select_schematic_component(id);
+        assert_eq!(app.schematic_value_input, "10k");
+        assert_eq!(app.schematic_footprint_input, "");
+        app.schematic_value_input = "22k".to_string();
+        app.schematic_footprint_input = "Resistor_SMD:R_0805_2012Metric".to_string();
+        app.apply_schematic_fields();
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Info);
+        let component = app
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::selected_component)
+            .expect("selected component");
+        assert!(
+            component
+                .properties
+                .iter()
+                .any(|property| { property.name == "Value" && property.value == "22k" })
+        );
+        assert!(component.properties.iter().any(|property| {
+            property.name == "Footprint" && property.value == "Resistor_SMD:R_0805_2012Metric"
+        }));
+
+        app.undo_schematic();
+        app.sync_schematic_property_editor();
+        assert_eq!(app.schematic_value_input, "10k");
+        assert_eq!(app.schematic_footprint_input, "");
+        app.redo_schematic();
+        app.sync_schematic_property_editor();
+        assert_eq!(app.schematic_value_input, "22k");
+        assert_eq!(app.schematic_footprint_input, "Resistor_SMD:R_0805_2012Metric");
+
+        app.set_schematic_tool(SchematicTool::Wire);
+        assert_eq!(app.schematic.as_ref().expect("demo schematic").tool(), SchematicTool::Wire);
+        assert_eq!(app.schematic.as_ref().expect("demo schematic").selection(), None);
+        app.set_schematic_tool(SchematicTool::Select);
+        assert_eq!(
+            app.schematic.as_ref().expect("demo schematic").data().sheets[0].wires.len(),
+            wire_count
+        );
     }
 
     #[test]

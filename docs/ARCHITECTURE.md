@@ -21,8 +21,9 @@
 > click-to-route track editing and board-object selection/move/rotate/flip/delete,
 > plus `.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 > file interchange, semantic zones/arcs/graphics/keepouts, library tables and
-> shape-aware DRC, and a schematic workspace with wire capture. The P2 KiCad
-> interoperability milestone is complete. The workspace has 415 passing tests.
+> shape-aware DRC, and a schematic workspace with selection, limited field
+editing and wire capture. The P2 KiCad
+> interoperability milestone is complete. The workspace has 427 passing tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -125,9 +126,9 @@ The UI layer has two front ends. `kai-cad` is the CLI (`crates/kai-cad/src/main.
 it prints a banner, supports `--help`/`--version`, manages plugins, and runs a
 deterministic self-check that calls every subsystem. `kai-cad-gui` is KaiCad
 Studio (`crates/gui/`): a native eframe window for board viewing, inspection, DRC,
-2D track routing and a schematic workspace with pan/zoom and wire capture.
-Footprint/pad editing, schematic symbol placement and cross-probing remain
-unimplemented.
+2D track routing and a schematic workspace with selection, limited field
+editing and wire capture. Footprint/pad editing, schematic symbol placement and
+cross-probing remain unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -525,25 +526,31 @@ and the external `eframe`/`egui` window stack. The crate has a library
   and preservation warnings; unsupported extensions are rejected before I/O.
   Saving creates parent directories, and every I/O, JSON or KiCad failure is
   returned to the UI and shown in the status bar.
-- `schematic` — `SchematicDocument` owns `.kicad_sch` data, a bounded wire
-  history and a `BoardView`-based canvas view. `SchematicTransform` fits the
-  sheet content and round-trips schematic millimetres and logical points. Wire
-  capture snaps to a 1.27 mm grid and assigns deterministic UUIDv5 ids;
-  `undo`/`redo` keep bounded snapshots.
+- `schematic` — `SchematicDocument` owns `.kicad_sch` data, a shared bounded
+  edit history and a `BoardView`-based canvas view. `SchematicTransform` fits
+  the sheet content and round-trips schematic millimetres and logical points.
+  Select/Wire tools hit-test component placeholders and root-sheet wires by
+  stable UUID; the inspector edits existing Value/Footprint fields atomically.
+  Wire capture snaps to a 1.27 mm grid and assigns deterministic UUIDv5 ids;
+  `undo`/`redo` keep bounded snapshots for wire additions, wire deletions and
+  field edits.
 
 Input and shortcuts: `Ctrl+O` opens the path dialog, `Ctrl+S` saves to the
-current path or opens Save As, `Ctrl+Z`/`Ctrl+Y` undo and redo track edits,
-`R` toggles Inspect/Route, `F5` runs DRC, `Esc` cancels a pending route, and a
-dropped file opens as a board. In 2D, the wheel zooms at the pointer,
-middle-drag pans (primary-drag also pans in Inspect), `+`/`-` zoom and `0`
-fits the board; the 3D view auto-fits. The schematic workspace uses the same
-wheel, `+`/`-` and `0` controls, pans with a drag, and captures a two-point
-wire from two left clicks. `StudioApp` switches between board and schematic
-documents, and drag-and-drop dispatches on the extension. The shell offers a
-typed path rather than a native file picker and has no footprint/pad/via
-editing, schematic symbol placement or cross-probing. The window uses eframe/glow for presentation but
-the board image itself is still the deterministic CPU rasterizer; no Vulkan
-code is involved.
+current path or opens Save As, `Ctrl+Z`/`Ctrl+Y` undo and redo board or
+schematic edits, `R` toggles board Select/Route, `F5` runs DRC, `Esc` cancels a
+pending route/wire, leaves the current schematic tool or clears the selection,
+and a dropped file opens as a board. In 2D, the wheel zooms at the pointer,
+middle-drag pans (primary-drag also pans in Select), `+`/`-` zoom and `0` fits
+the board; the 3D view auto-fits. The schematic workspace uses the same wheel,
+`+`/`-` and `0` controls, pans with a drag, selects with `V` and captures a
+two-point wire from two left clicks in the `W` tool. `Delete` removes a selected
+wire. Shortcuts are ignored while a text field owns the keyboard. `StudioApp`
+switches between board and schematic documents, and drag-and-drop dispatches on
+the extension. The shell offers a typed path rather than a native file picker
+and has no footprint/pad/via editing, schematic component deletion or Reference
+editing, schematic symbol placement or cross-probing. The window uses
+eframe/glow for presentation but the board image itself is still the
+deterministic CPU rasterizer; no Vulkan code is involved.
 
 ### `kai-cad` — application binary
 
@@ -768,11 +775,11 @@ deterministic software 2D/3D renderer, the `kai-cad` self-check binary, a
 post-Phase-2 Studio shell (`gui`) for board viewing, 2D zoom/pan, inspection,
 DRC, undoable track routing and selection/nudge/rotate/flip/delete of board
 objects, and a schematic workspace for `.kicad_sch` with
-pan/zoom and wire capture, and `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
+selection, existing Value/Footprint editing, wire capture and shared undo/redo, and `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 file interchange with semantic zones/arcs/graphics, library tables and opaque
 preservation, a five-file corpus and a 19-project template validation pass, CI
 (including a Markdown link check and coverage job), and documentation. The
-workspace has **415 passing tests**.
+workspace has **427 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

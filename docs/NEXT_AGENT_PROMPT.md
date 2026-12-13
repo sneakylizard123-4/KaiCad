@@ -23,7 +23,7 @@ document fully before writing code.
 ## 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 415 passing, 0 failing
+- **Tests:** 427 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later
@@ -69,9 +69,11 @@ find requirements, plans and historical records under `docs/`.
   0.5 mm, `Ctrl+R` rotates a footprint, `F` flips it between board sides and
   `Del` deletes it, all through the shared undo history. A second workspace
   opens/saves `.kicad_sch`, draws the supported schematic model on a pan/zoom
-  canvas, and captures two-point wires with undo/redo. Footprint placement from
-  a library, schematic symbol graphics/placement and cross-probing are not
-  implemented.
+  canvas, selects component placeholders and root-sheet wires by UUID, edits
+  existing Value/Footprint fields, deletes wires and captures two-point wires
+  with shared undo/redo. Footprint placement from a library, schematic symbol
+  graphics/placement, component deletion, Reference editing and cross-probing
+  are not implemented.
 - `kicad-parser` imports/exports the documented `.kicad_pcb` subset with
   semantic zones/fills/keepouts, copper arcs, board graphics and standard pad
   shapes, plus `.kicad_sch`, `.kicad_mod` and `.kicad_pro` interchange.
