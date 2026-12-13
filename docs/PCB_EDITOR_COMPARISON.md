@@ -105,7 +105,7 @@ and [board outlines](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#board-out
 | Teardrops and special copper | **Missing** | No editor for teardrops, custom copper shapes, backdrills, counterbores/countersinks or stacked-via constructions. |
 | Zones and pouring | **Missing** | No zone outline editing, fill controls, thermal/connection settings, island removal, priorities, live fill or repour UI. Imported fills/semantic zones are not a pour editor. |
 | Keepouts/rule areas | **Missing** | No drawing or editing of rule areas and their layer/net/track/via/pad/zone restrictions in the editor. |
-| Net classes and custom rules | **Missing** | No per-net/differential classes, conditional/custom design rules, graphical rule editor or rule-driven routing constraints. |
+| Net classes and custom rules | **Missing** | No per-net/differential classes, conditional/custom design rules, dedicated rule editor or rule-driven routing constraints. |
 
 KiCad's [routing](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#routing-tracks),
 [differential pairs](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#routing-differential-pairs),
