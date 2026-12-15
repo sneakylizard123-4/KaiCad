@@ -19,6 +19,7 @@ mod document;
 mod editor;
 pub mod icons;
 mod launcher;
+mod launcher_ui;
 mod schematic;
 pub mod theme;
 pub mod workspace;
@@ -35,7 +36,10 @@ pub use editor::{
     BoardSelection, MAX_EDIT_HISTORY, MOVE_GRID, PAD_SNAP_RADIUS, RouteClick, RouteEditError,
     SelectionEditError, TrackEditor, footprint_board_bounds,
 };
-pub use launcher::{LauncherDocumentKind, MAX_RECENT_DOCUMENTS, RecentDocument, RecentDocuments};
+pub use launcher::{
+    LauncherDocumentKind, MAX_RECENT_DOCUMENTS, MAX_RECENT_PROJECTS, RecentDocument,
+    RecentDocuments, RecentProjects,
+};
 pub use schematic::{
     MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, NoConnectClick,
     SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSelection, SchematicTool,

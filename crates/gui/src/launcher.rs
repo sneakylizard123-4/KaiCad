@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Headless recent-document state for the KaiCad Studio launcher.
+//! Headless recent-document and recent-project state for KaiCad Studio.
 //!
-//! Recent documents are deliberately session-local: starting KaiCad Studio
-//! never reads or writes configuration files as a side effect.
+//! Recent board/schematic documents remain session-local. KiCad-style project
+//! history supports explicit persistence without affecting editor documents.
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Maximum number of documents shown in the launcher.
@@ -47,6 +49,59 @@ impl RecentDocuments {
     }
 }
 
+/// Maximum number of projects retained by the Project Manager's Open Recent menu.
+pub const MAX_RECENT_PROJECTS: usize = 10;
+
+/// Most-recent-first `.kicad_pro` history, matching KiCad's FILE_HISTORY order.
+#[derive(Debug, Default)]
+pub struct RecentProjects {
+    entries: Vec<PathBuf>,
+}
+
+impl RecentProjects {
+    pub fn remember(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref();
+        self.entries.retain(|entry| entry != path);
+        self.entries.insert(0, path.to_path_buf());
+        self.entries.truncate(MAX_RECENT_PROJECTS);
+    }
+
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let paths: Vec<PathBuf> = serde_json::from_str(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut projects = Self::default();
+        for path in paths.into_iter().rev() {
+            projects.remember(path);
+        }
+        Ok(projects)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&self.entries)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, format!("{text}\n"))?;
+        fs::rename(temporary, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +133,25 @@ mod tests {
         assert!(
             !documents.entries().iter().any(|entry| entry.path == Path::new("board-0.kicad_pcb"))
         );
+    }
+
+    #[test]
+    fn recent_projects_are_unique_bounded_and_persistent() {
+        let path = std::env::temp_dir()
+            .join(format!("kaicad-recent-projects-{}.json", uuid::Uuid::new_v4()));
+        let mut projects = RecentProjects::default();
+        for index in 0..MAX_RECENT_PROJECTS + 2 {
+            projects.remember(format!("project-{index}.kicad_pro"));
+        }
+        projects.remember("project-8.kicad_pro");
+        assert_eq!(projects.entries().len(), MAX_RECENT_PROJECTS);
+        assert_eq!(projects.entries()[0], PathBuf::from("project-8.kicad_pro"));
+        projects.save(&path).expect("save project history");
+
+        let loaded = RecentProjects::load(&path).expect("load project history");
+        assert_eq!(loaded.entries(), projects.entries());
+        projects.clear();
+        assert!(projects.entries().is_empty());
+        fs::remove_file(path).expect("remove test history");
     }
 }

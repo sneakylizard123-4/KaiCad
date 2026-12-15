@@ -151,7 +151,7 @@ and [appearance panel](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#appeara
 | Design variants | **Missing** | No inherited schematic variants, DNP/exclusion display or variant-aware fabrication/model output. |
 | Reusable layouts | **Missing** | No PCB design blocks or multichannel placement/routing-copy workflow. |
 | Scripting and automation | **Missing** | No footprint wizards, Python-compatible scripting, plugin execution UI or custom rule scripting. |
-| Project/file ergonomics | **Partial** | Typed file paths and filtered, session-only recent documents exist; a native file picker, project library discovery, backup/autosave and unsaved-change project flow remain missing. |
+| Project/file ergonomics | **Partial** | Typed file paths, session-only board/schematic history and persistent launcher recent projects exist; a native file picker, loaded project workspace/library discovery, backup/autosave and unsaved-change project flow remain missing. |
 
 KiCad documents these areas under
 [generating outputs](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#generating_outputs),

@@ -15,6 +15,7 @@ documentation, examples and a Criterion benchmark. It is **not yet a complete
 EDA tool**.
 
 ## Features
+- Rust port of the KiCad 10.99 Project Manager launcher with original CC-BY-SA-4.0 icons, eight editor/utility entries, New/Open Project workflows and persistent recent projects (only Schematic/PCB editors are currently available)
 - Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
@@ -52,7 +53,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (458 tests across the workspace)
+# Run tests (465 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -148,7 +149,8 @@ KaiCad/
 │   │       ├── document.rs     # board/schematic document I/O
 │   │       ├── editor.rs       # click-to-route track editor, named nets and undo/redo
 │   │       ├── icons.rs        # self-contained vector toolbar/tool-palette icons
-│   │       ├── launcher.rs     # bounded session-only recent-document state
+│   │       ├── launcher.rs     # session document history + persistent recent projects
+│   │       ├── launcher_ui.rs  # ported KiCad Project Manager assets and metadata
 │   │       ├── schematic.rs    # schematic selection, placement, field editing and history
 │   │       ├── theme.rs        # KiCad 10 dark chrome and exact canvas palettes
 │   │       ├── workspace.rs    # grid, units and layer-visibility presentation state
@@ -218,7 +220,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**458 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**465 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -228,9 +230,13 @@ filters, plus `kai-cad plugins list|show|enable|disable|discover`. Manifests
 never load or execute plugin code.
 
 The post-Phase-2 `gui` crate adds **KaiCad Studio**, a native eframe/egui
-shell. No-argument startup presents a KiCad Project Manager-style launcher for
-new/open/demo board and schematic documents plus filtered, session-only
-recents; a command-line document path opens its editor directly. Both editors
+shell. No-argument startup presents **KaiCad 0.1**, a Rust port of the KiCad
+10.99 Project Manager: left New/Open toolbar, empty Project Files pane, eight
+original-icon entries and File → Open Recent with persistent project history.
+New Project creates a minimal `.kicad_pro`, defaulting to a same-named folder;
+Open Project validates it. A loaded project tree and linked schematic/PCB
+workflow remain deferred. Only Schematic Editor and PCB Editor are enabled;
+a command-line board/schematic path still opens its editor directly. Both editors
 use compact menus, code-drawn vector icon toolbars, a left tool palette, a
 right Appearance/Properties dock and a coordinate/grid/zoom/units status bar.
 Studio opens `.kicad_pcb` boards, renders them with KiCad's default near-black
@@ -259,9 +265,10 @@ hierarchy, library tables and `${KIPRJMOD}` libraries. Custom pad primitives,
 dimensions and some setup fields remain source-preserved.
 Schematic symbol graphics, real symbol/pin placement, connectivity,
 cross-probing, footprint placement from a library, pad editing and native file
-pickers remain unimplemented. The interface reproduces KiCad's layout and
-canvas colours, but its simplified vector icons and placeholder symbol/body
-rendering are not a pixel-identical KiCad frontend.
+pickers remain unimplemented. The launcher uses unmodified KiCad assets under
+CC-BY-SA-4.0 with notices in `crates/gui/assets/launcher/`; editor icons remain
+code-drawn approximations, and placeholder symbol/body rendering means the
+editors are not pixel-identical KiCad frontends.
 
 The Vulkan GPU backend remains deferred. Board rendering is deterministic CPU
 rasterization; eframe presents the framebuffer in a native window. Week 16

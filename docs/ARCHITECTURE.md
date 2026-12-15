@@ -24,7 +24,7 @@
 > shape-aware DRC, and a KiCad-style schematic workspace with selection, limited
 > field editing, wire/junction/no-connect/local/global-label placement and shared
 > undo/redo. The P2 KiCad
-> interoperability milestone is complete. The workspace has 458 passing tests.
+> interoperability milestone is complete. The workspace has 465 passing tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -489,14 +489,18 @@ plugin code is loaded or executed.
 ### `gui` — KaiCad Studio desktop shell
 
 Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
-and the external `eframe`/`egui` window stack. The crate has a library
+`image` (PNG decoding only), and the external `eframe`/`egui` window stack. The crate has a library
 (`kaicad_gui`) and the `kai-cad-gui` binary. Modules:
 
-- `app` — `StudioApp` starts on a KiCad Project Manager-style launcher when no
+- `app` — `StudioApp` starts on the ported KiCad 10.99 Project Manager when no
   document path is supplied and opens a supplied `.kicad_pcb`, `.json` or
-  `.kicad_sch` path directly. The launcher dispatches new/open/demo actions to
-  the board and schematic editors; its Home action returns without discarding
-  editor state. `StudioState` is the headless application model. It owns the
+  `.kicad_sch` path directly. The launcher ports the upstream menu hierarchy,
+  left toolbar, empty Project Files pane and eight original-icon rows. Schematic
+  and PCB entries dispatch to the existing empty editors; unavailable utilities
+  remain disabled. New/Open Project use typed paths and `ProjectFile` persistence,
+  with upstream folder/extension rules and persistent project recents; they do
+  not yet activate a loaded project tree. The editor Home action returns without
+  discarding editor state. `StudioState` is the headless application model. It owns the
   current `PcbDesign`, optional path, `ViewMode`, 2D `BoardView`, `DrcReport`,
   `TrackEditor`, active tool, dirty flag, status notice and a viewport revision.
   Zoom is clamped, panning is stored in board space, and opening or resetting a
@@ -510,10 +514,15 @@ and the external `eframe`/`egui` window stack. The crate has a library
   a texture populated from `renderer::Renderer` output at a size capped by
   `MAX_VIEWPORT_SIDE` (2048 px). Renders are cached by size, view, layer
   visibility and design revision, so idle frames do not rasterize again.
-- `launcher` — `RecentDocuments` is a headless, most-recent-first list of at most
-  eight successfully opened or saved documents. Reopening a path removes its
-  earlier entry. The list is scoped to `StudioApp` and is never persisted; it
-  is document history, not a unified KiCad project manager. `app` owns its UI.
+- `launcher` — `RecentDocuments` remains a session-only MRU list of at most eight
+  opened/saved board or schematic documents. `RecentProjects` separately stores
+  up to ten `.kicad_pro` paths with deduplication, MRU ordering, Clear and JSON
+  persistence under the KaiCad config directory. Project loading/activation is
+  not implied by this history.
+- `launcher_ui` — owns the ported launcher metadata and embedded original KiCad
+  24/48 px PNGs, decoded by `image` into egui textures. Asset provenance and the
+  CC-BY-SA-4.0 license live in `crates/gui/assets/launcher/`; tests validate the
+  exact eight-row order and DIP button sizing without a native window.
 - `editor` — `TrackEditor` owns route layer, net, width and router grid settings,
   a pending start point, and bounded undo/redo snapshots of the board. Named
   board-local nets are validated and created as one undoable edit. A click near
@@ -797,7 +806,7 @@ and shared undo/redo, plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 file interchange with semantic zones/arcs/graphics, library tables and opaque
 preservation, a five-file corpus and a 19-project template validation pass, CI
 (including a Markdown link check and coverage job), and documentation. The
-workspace has **458 passing tests**.
+workspace has **465 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

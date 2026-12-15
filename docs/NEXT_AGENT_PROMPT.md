@@ -9,9 +9,10 @@ the foundation release-readiness audit**. Do not add dynamic plugin execution
 or new engineering engines.
 
 This brief is release hardening, not the full-KiCad replacement program. The
-current Studio shell starts at a KiCad Project Manager-style launcher with
-filtered, session-only recents and compact dark editor toolbars/docks
-(command-line document paths still open an editor directly), has track routing, and the CLI
+current Studio shell starts at a Rust port of the KiCad 10.99 Project Manager with
+original assets, New/Open Project and persistent recent projects (no loaded project
+tree yet), plus compact dark editor toolbars/docks. Command-line document paths
+still open an editor directly; Studio has track routing, and the CLI
 can convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro`
 files, including semantic zones/arcs/graphics/keepouts, project DRC rules and
 library tables. Footprint placement, full schematic capture, manufacturing
@@ -24,7 +25,7 @@ document fully before writing code.
 ## 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 458 passing, 0 failing
+- **Tests:** 465 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later
@@ -200,7 +201,7 @@ Add `docs/RELEASE.md` with a beta checklist that records, at minimum:
 The checklist must distinguish verified items from deferred ones; do not mark
 future work complete.
 
-### 3.5 Tests (target: 12–16 new tests, at least 458 total)
+### 3.5 Tests (target: 12–16 new tests, at least 465 total)
 
 Cover at least:
 
@@ -226,7 +227,7 @@ Cover at least:
 - [ ] `docs/USER_GUIDE.md` and `docs/RELEASE.md` exist and are linked.
 - [ ] Benchmarks compile and are documented.
 - [ ] Existing 415 tests still pass.
-- [ ] Test count rises to at least 458, all passing.
+- [ ] Test count rises to at least 465, all passing.
 - [ ] No plugin code is loaded or executed.
 - [ ] Clippy, fmt, strict rustdoc, links, examples and release build pass.
 - [ ] Documentation updated (§5).

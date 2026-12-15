@@ -236,6 +236,13 @@ under `crates/`; commands continue to use their unchanged Cargo package names.
 - Added headless command and real egui input tests, including continuous-chain save/reopen coverage
 - 6 new GUI tests; total tests: 458
 
+### KiCad 10.99 Project Manager launcher port — UI-3 complete
+- Ported the source-defined menus, left New/Open toolbar, empty Project Files pane, eight original-icon launcher rows and three-field status bar without changing the schematic/PCB editors
+- Embedded unmodified KiCad launcher PNGs with CC-BY-SA-4.0 license and contributor notices
+- Added persistent ten-entry `.kicad_pro` Open Recent/Clear Recent Projects history, separate from session-only document recents
+- Ported New Project same-name folder and extension behavior, no-overwrite validation and bounded Open Project JSON validation; loaded project trees and connected schematic/board documents remain deferred
+- 7 new GUI tests covering assets, recents, project commands, shortcuts and folder/extension behavior; total tests: 465
+
 ## 🚧 Editor KiCad-parity implementation
 
 The proposed vertical-slice sequence is in
@@ -247,6 +254,7 @@ Week 16 foundation release-readiness brief; neither implies feature parity.
 - [x] M1: schematic component/wire selection, Value/Footprint editing and wire deletion with undo/redo and round-trip tests
 - [x] UI-1: KiCad 10 visual shell, schematic junction/no-connect/label placement, PCB grid/layers/named nets and DRC focus
 - [x] UI-2: KiCad-source-derived continuous wire chains, preview controls, Shift grid override and no-connect toggling
+- [x] UI-3: KiCad 10.99 Project Manager launcher, original assets, recent projects and New/Open Project validation
 - [ ] M2: real library-symbol graphics and pin geometry
 - [ ] M3: component placement, drawing and annotation basics
 - [ ] M4: geometry-derived connectivity and integrated ERC
@@ -264,7 +272,7 @@ See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 - [ ] Add a user guide for build, plugin management and limitations
 - [ ] Add performance baselines without timing assertions
 - [ ] Complete the release checklist and compatibility audit
-- [ ] Target: ≥458 tests, clippy/fmt/doc/link/release clean
+- [ ] Target: ≥465 tests, clippy/fmt/doc/link/release clean
 
 ## 🚧 Full KiCad parity — post-beta program
 

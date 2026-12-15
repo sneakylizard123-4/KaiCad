@@ -45,7 +45,7 @@ fn run() -> Result<(), String> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("KaiCad Studio")
+            .with_title("KaiCad 0.1")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 600.0]),
         renderer: eframe::Renderer::Glow,
@@ -54,7 +54,7 @@ fn run() -> Result<(), String> {
     };
 
     eframe::run_native(
-        "KaiCad Studio",
+        "KaiCad 0.1",
         options,
         Box::new(move |cc| Ok(Box::new(StudioApp::new(cc, initial_path)))),
     )

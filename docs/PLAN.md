@@ -83,10 +83,13 @@ history, bounded multi-step undo/redo history, and a validated plugin manifest
 registry with SQLite persistence, activation state and CLI management are in
 place. A deterministic headless software renderer produces framed 2D top views
 and depth-tested 3D board views; the Vulkan GPU backend remains deferred. A
-post-Phase-2 eframe-based KaiCad Studio shell opens on a KiCad Project
-Manager-style document launcher with new/open/demo actions and filtered,
-session-only recent documents; command-line document paths still go straight to
-an editor. Both editors use KiCad 10-style menus, vector toolbars, a left tool
+post-Phase-2 eframe-based KaiCad Studio shell opens on a Rust port of the KiCad
+10.99 Project Manager. The launcher uses the original left toolbar, empty Project
+Files pane, eight original-icon entries, New/Open Project actions and persistent
+recent projects. New Project defaults to a same-named folder and writes a minimal
+`.kicad_pro`; opening validates it without yet loading a project tree. Only the
+existing schematic/PCB editors are enabled, and command-line document paths still
+go straight to an editor. Both editors use KiCad 10-style menus, vector toolbars, a left tool
 palette, Appearance/Properties docks and a status bar. The board opens and saves
 `.kicad_pcb` natively (JSON is optional), presents the software-rendered 2D/3D
 viewport with KiCad colours, 2D zoom/pan, grid and copper-layer visibility
@@ -108,7 +111,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **458 passing tests**, clean `cargo clippy --workspace
+The workspace has **465 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [`WEEK1_TASKS.md`](WEEK1_TASKS.md) for Week 1 evidence,

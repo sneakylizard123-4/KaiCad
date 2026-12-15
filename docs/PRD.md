@@ -170,10 +170,12 @@ headless software 2D/3D renderer, atomic kAI suggestion application with
 undo/redo, permission-checked collaborative edit sessions with version history
 and sync staging, bounded multi-step edit history, and a validated local
 plugin registry with SQLite persistence, activation state and CLI management.
-A native eframe-based Studio shell now starts at a Project Manager-style document
-launcher when no path is supplied. New/open/demo actions cover boards and
-schematics, and filterable recent files are session-local rather than a persisted
-project-manager database. Compact dark menus, icon toolbars, left tool palettes,
+A native eframe-based Studio shell now starts at a Rust port of the KiCad 10.99
+Project Manager when no path is supplied. It reproduces the left toolbar, empty
+Project Files pane, eight original-icon entries and menu hierarchy, with only the
+existing Schematic/PCB editors enabled. New/Open Project support upstream folder
+and extension rules plus persistent recent projects, but do not yet load a project
+tree or linked schematic/board. Compact dark menus, icon toolbars, left tool palettes,
 Appearance/Properties docks and status bars surround KiCad-palette canvases. The
 shell opens and saves `.kicad_pcb` boards, renders 2D/3D views with grid and
 copper-layer visibility controls, reports DRC with clickable location focus,

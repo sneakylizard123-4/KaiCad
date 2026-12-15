@@ -17,7 +17,8 @@ use crate::editor::{
     BoardSelection, MOVE_GRID, NetEditError, RouteClick, RouteEditError, TrackEditor,
     footprint_board_bounds,
 };
-use crate::launcher::{LauncherDocumentKind, RecentDocuments};
+use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
+use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
 use crate::schematic::{
     NoConnectClick, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSelection, SchematicTool,
     SchematicTransform, WIRE_GRID, WireClick,
@@ -893,6 +894,8 @@ fn rasterize(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileMode {
+    NewProject,
+    OpenProject,
     OpenBoard,
     SaveBoard,
     OpenSchematic,
@@ -902,6 +905,8 @@ enum FileMode {
 impl FileMode {
     fn title(self) -> &'static str {
         match self {
+            Self::NewProject => "New Project",
+            Self::OpenProject => "Open Project",
             Self::OpenBoard => "Open KiCad board",
             Self::SaveBoard => "Save KiCad board as",
             Self::OpenSchematic => "Open KiCad schematic",
@@ -911,7 +916,8 @@ impl FileMode {
 
     fn action(self) -> &'static str {
         match self {
-            Self::OpenBoard | Self::OpenSchematic => "Open",
+            Self::NewProject => "Create",
+            Self::OpenProject | Self::OpenBoard | Self::OpenSchematic => "Open",
             Self::SaveBoard | Self::SaveSchematic => "Save",
         }
     }
@@ -921,6 +927,18 @@ struct FileDialog {
     mode: FileMode,
     path: String,
     focused: bool,
+    create_project_folder: bool,
+}
+
+enum LauncherAction {
+    NewProject,
+    OpenProject,
+    OpenRecent(PathBuf),
+    ClearRecentProjects,
+    Redraw,
+    Launch(LauncherTool),
+    ShowAbout,
+    Quit,
 }
 
 /// Native KaiCad Studio window.
@@ -941,7 +959,10 @@ pub struct StudioApp {
     launcher_visible: bool,
     editor_started: bool,
     recent_documents: RecentDocuments,
-    launcher_filter: String,
+    recent_projects: RecentProjects,
+    recent_projects_path: Option<PathBuf>,
+    launcher_assets: LauncherAssets,
+    launcher_notice: Notice,
     layer_visibility: LayerVisibility,
     grid: GridSetting,
     units: Units,
@@ -955,7 +976,18 @@ impl StudioApp {
     /// Create the app, optionally opening a board or schematic supplied on the command line.
     /// Without a path, the launcher is shown before any editor.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        Self::from_context(&cc.egui_ctx, initial_path)
+        let mut app = Self::from_context(&cc.egui_ctx, initial_path);
+        app.recent_projects_path = recent_projects_config_path();
+        if let Some(path) = app.recent_projects_path.clone() {
+            match RecentProjects::load(&path) {
+                Ok(projects) => app.recent_projects = projects,
+                Err(error) => {
+                    app.launcher_notice =
+                        Notice::error(format!("Could not load recent projects: {error}"));
+                }
+            }
+        }
+        app
     }
 
     fn from_context(ctx: &egui::Context, initial_path: Option<PathBuf>) -> Self {
@@ -979,7 +1011,10 @@ impl StudioApp {
             launcher_visible: initial_path.is_none(),
             editor_started: false,
             recent_documents: RecentDocuments::default(),
-            launcher_filter: String::new(),
+            recent_projects: RecentProjects::default(),
+            recent_projects_path: None,
+            launcher_assets: LauncherAssets::load(ctx),
+            launcher_notice: Notice::info(""),
             layer_visibility: LayerVisibility::default(),
             grid: GridSetting::default(),
             units: Units::Millimetres,
@@ -1012,6 +1047,116 @@ impl StudioApp {
     fn show_launcher(&mut self) {
         self.launcher_visible = true;
         self.file_dialog = None;
+    }
+
+    fn open_new_project_dialog(&mut self) {
+        self.file_dialog = Some(FileDialog {
+            mode: FileMode::NewProject,
+            path: "project.kicad_pro".to_string(),
+            focused: false,
+            create_project_folder: true,
+        });
+    }
+
+    fn open_project_dialog(&mut self) {
+        self.file_dialog = Some(FileDialog {
+            mode: FileMode::OpenProject,
+            path: String::new(),
+            focused: false,
+            create_project_folder: false,
+        });
+    }
+
+    fn persist_recent_projects(&mut self) {
+        let Some(path) = self.recent_projects_path.clone() else {
+            return;
+        };
+        if let Err(error) = self.recent_projects.save(path) {
+            self.launcher_notice =
+                Notice::error(format!("Could not save recent projects: {error}"));
+        }
+    }
+
+    fn remember_project(&mut self, path: &Path) {
+        self.recent_projects.remember(path);
+        self.persist_recent_projects();
+    }
+
+    fn create_project(&mut self, path: PathBuf) {
+        if !is_project_path(&path) {
+            self.launcher_notice = Notice::error("Project files must use the .kicad_pro extension");
+            return;
+        }
+        if path.exists() {
+            self.launcher_notice =
+                Notice::error(format!("Project already exists: {}", path.display()));
+            return;
+        }
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project.kicad_pro".to_string());
+        let source = serde_json::json!({
+            "meta": { "filename": filename, "version": 1 }
+        })
+        .to_string();
+        let result =
+            kicad_parser::ProjectFile::parse(&source).and_then(|project| project.save(&path));
+        match result {
+            Ok(()) => {
+                self.launcher_notice = Notice::info(format!(
+                    "Created {}. Project-loaded workflows are not implemented yet.",
+                    path.display()
+                ));
+                self.remember_project(&path);
+            }
+            Err(error) => {
+                self.launcher_notice = Notice::error(error.to_string());
+            }
+        }
+    }
+
+    fn open_project(&mut self, path: PathBuf) {
+        if !is_project_path(&path) {
+            self.launcher_notice = Notice::error("Project files must use the .kicad_pro extension");
+            return;
+        }
+        match kicad_parser::ProjectFile::load(&path) {
+            Ok(_) => {
+                self.launcher_notice = Notice::info(format!(
+                    "Opened {}. Project-loaded workflows are not implemented yet.",
+                    path.display()
+                ));
+                self.remember_project(&path);
+            }
+            Err(error) => {
+                self.launcher_notice = Notice::error(error.to_string());
+            }
+        }
+    }
+
+    fn perform_launcher_action(&mut self, ctx: &egui::Context, action: LauncherAction) {
+        match action {
+            LauncherAction::NewProject => self.open_new_project_dialog(),
+            LauncherAction::OpenProject => self.open_project_dialog(),
+            LauncherAction::OpenRecent(path) => self.open_project(path),
+            LauncherAction::ClearRecentProjects => {
+                self.recent_projects.clear();
+                self.launcher_notice = Notice::info("Recent projects cleared.");
+                self.persist_recent_projects();
+            }
+            LauncherAction::Redraw => ctx.request_repaint(),
+            LauncherAction::Launch(LauncherTool::Schematic) => self.new_schematic(),
+            LauncherAction::Launch(LauncherTool::Pcb) => self.new_board(),
+            LauncherAction::Launch(tool) => {
+                self.launcher_notice =
+                    Notice::info(format!("{} is not implemented in KaiCad.", tool.title()));
+            }
+            LauncherAction::ShowAbout => self.show_about = true,
+            LauncherAction::Quit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
     }
 
     fn new_board(&mut self) {
@@ -1155,6 +1300,7 @@ impl StudioApp {
             mode: FileMode::OpenBoard,
             path: self.suggested_path(),
             focused: false,
+            create_project_folder: false,
         });
     }
 
@@ -1163,6 +1309,7 @@ impl StudioApp {
             mode: FileMode::SaveBoard,
             path: self.suggested_path(),
             focused: false,
+            create_project_folder: false,
         });
     }
 
@@ -1171,6 +1318,7 @@ impl StudioApp {
             mode: FileMode::OpenSchematic,
             path: self.suggested_schematic_path(),
             focused: false,
+            create_project_folder: false,
         });
     }
 
@@ -1179,6 +1327,7 @@ impl StudioApp {
             mode: FileMode::SaveSchematic,
             path: self.suggested_schematic_path(),
             focused: false,
+            create_project_folder: false,
         });
     }
 
@@ -1189,6 +1338,9 @@ impl StudioApp {
         let mut path = PathBuf::from(dialog.path.trim());
         if path.as_os_str().is_empty() {
             match dialog.mode {
+                FileMode::NewProject | FileMode::OpenProject => {
+                    self.launcher_notice = Notice::error("Enter a project path first.");
+                }
                 FileMode::OpenSchematic | FileMode::SaveSchematic => {
                     self.mode = StudioMode::Schematic;
                     self.schematic_notice = Notice::error("Enter a schematic path first.");
@@ -1201,6 +1353,10 @@ impl StudioApp {
         }
         if path.extension().is_none() {
             match dialog.mode {
+                FileMode::OpenProject => {
+                    path.set_extension("kicad_pro");
+                }
+                FileMode::NewProject => {}
                 FileMode::SaveBoard => {
                     path.set_extension("kicad_pcb");
                 }
@@ -1211,6 +1367,15 @@ impl StudioApp {
             }
         }
         match dialog.mode {
+            FileMode::NewProject => {
+                if let Some(path) = normalized_new_project_path(&path, dialog.create_project_folder)
+                {
+                    self.create_project(path);
+                } else {
+                    self.launcher_notice = Notice::error("Enter a project filename first.");
+                }
+            }
+            FileMode::OpenProject => self.open_project(path),
             FileMode::OpenBoard => self.open_board(path),
             FileMode::SaveBoard => self.save_board(path),
             FileMode::OpenSchematic => self.open_schematic(path),
@@ -2137,282 +2302,329 @@ impl StudioApp {
         );
     }
 
-    fn launcher_panel(&mut self, ctx: &egui::Context) {
-        let recent_documents = self.recent_documents.entries().to_vec();
-        egui::TopBottomPanel::top("kicad-project-menu").frame(theme::toolbar_frame()).show(
+    fn launcher_menu_item(
+        ui: &mut egui::Ui,
+        label: &str,
+        shortcut: &str,
+        action: LauncherAction,
+        slot: &mut Option<LauncherAction>,
+    ) {
+        if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+            *slot = Some(action);
+            ui.close();
+        }
+    }
+
+    fn launcher_menu_bar(&mut self, ctx: &egui::Context) -> Option<LauncherAction> {
+        let mut action = None;
+        let recent_projects = self.recent_projects.entries().to_vec();
+        egui::TopBottomPanel::top("kicad-manager-menu").frame(theme::toolbar_frame()).show(
             ctx,
             |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
-                        if ui.button("New schematic").clicked() {
-                            self.new_schematic();
-                        }
-                        if ui.button("New PCB").clicked() {
-                            self.new_board();
-                        }
-                        if ui.button("Open schematic…").clicked() {
-                            self.open_schematic_dialog();
-                        }
-                        if ui.button("Open PCB…").clicked() {
-                            self.open_dialog();
-                        }
+                        Self::launcher_menu_item(
+                            ui,
+                            "New Project…",
+                            "Ctrl+N",
+                            LauncherAction::NewProject,
+                            &mut action,
+                        );
+                        Self::launcher_menu_item(
+                            ui,
+                            "Open Project…",
+                            "Ctrl+O",
+                            LauncherAction::OpenProject,
+                            &mut action,
+                        );
+                        ui.add_enabled_ui(!recent_projects.is_empty(), |ui| {
+                            ui.menu_image_text_button(
+                                egui::Image::new(&self.launcher_assets.recent)
+                                    .fit_to_exact_size(egui::Vec2::splat(16.0)),
+                                "Open Recent",
+                                |ui| {
+                                    for path in &recent_projects {
+                                        let name = path
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| path.display().to_string());
+                                        if ui
+                                            .button(name)
+                                            .on_hover_text(path.display().to_string())
+                                            .clicked()
+                                        {
+                                            action = Some(LauncherAction::OpenRecent(path.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Clear Recent Projects").clicked() {
+                                        action = Some(LauncherAction::ClearRecentProjects);
+                                        ui.close();
+                                    }
+                                },
+                            );
+                        });
                         ui.separator();
-                        if ui.button("Quit").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button("Edit", |ui| {
-                        ui.label("Open a document to edit it.");
-                    });
-                    ui.menu_button("View", |ui| {
-                        if ui.button("Project manager").clicked() {
-                            self.launcher_visible = true;
-                        }
-                        ui.add_enabled_ui(self.editor_started, |ui| {
-                            if ui.button("Current editor").clicked() {
-                                self.launch_editor();
+                        ui.add_enabled(false, egui::Button::new("New Jobset File…"));
+                        ui.add_enabled(false, egui::Button::new("Open Jobset File…"));
+                        ui.add_enabled(false, egui::Button::new("Close Project"));
+                        ui.separator();
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Restore Project from Local History..."),
+                        );
+                        ui.add_enabled(false, egui::Button::new("Save As..."));
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Export for Older KiCad Version..."),
+                        );
+                        ui.menu_button("Import Non-KiCad Project...", |ui| {
+                            for label in [
+                                "Altium Project...",
+                                "CADSTAR Project...",
+                                "EAGLE Project...",
+                                "EasyEDA (JLCEDA) Std Backup...",
+                                "EasyEDA (JLCEDA) Pro Project...",
+                                "PADS Project...",
+                                "P-CAD Project...",
+                                "gEDA / Lepton EDA Project...",
+                                "DipTrace Project...",
+                                "Easy-PC / DesignSpark PCB Project...",
+                                "TARGET 3001! Project...",
+                                "OrCAD Project...",
+                            ] {
+                                ui.add_enabled(false, egui::Button::new(label));
                             }
                         });
+                        ui.separator();
+                        ui.add_enabled(false, egui::Button::new("Archive Project…"));
+                        ui.add_enabled(false, egui::Button::new("Unarchive Project…"));
+                        ui.separator();
+                        Self::launcher_menu_item(
+                            ui,
+                            "Quit",
+                            "Ctrl+Q",
+                            LauncherAction::Quit,
+                            &mut action,
+                        );
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        ui.add_enabled(false, egui::Button::new("Cut").shortcut_text("Ctrl+X"));
+                        ui.add_enabled(false, egui::Button::new("Copy").shortcut_text("Ctrl+C"));
+                        ui.add_enabled(false, egui::Button::new("Paste").shortcut_text("Ctrl+V"));
+                    });
+                    ui.menu_button("View", |ui| {
+                        ui.menu_button("Panels", |ui| {
+                            ui.add_enabled(false, egui::Button::new("Local History"));
+                            ui.add_enabled(false, egui::Button::new("Git Commit"));
+                        });
+                        Self::launcher_menu_item(
+                            ui,
+                            "Redraw",
+                            "",
+                            LauncherAction::Redraw,
+                            &mut action,
+                        );
+                        ui.add_enabled(false, egui::Button::new("Open Text Editor"));
+                        ui.add_enabled(false, egui::Button::new("Browse Project Files"));
                     });
                     ui.menu_button("Tools", |ui| {
-                        if ui.button("Demo schematic").clicked() {
-                            self.schematic = Some(SchematicDocument::demo());
-                            self.schematic_path_input.clear();
-                            self.mode = StudioMode::Schematic;
-                            self.launch_editor();
+                        for (index, tool) in LauncherTool::ALL.into_iter().enumerate() {
+                            if index == 4 {
+                                ui.separator();
+                            }
+                            let button = egui::Button::new(tool.title())
+                                .shortcut_text(tool.shortcut().unwrap_or(""));
+                            if ui.add_enabled(tool.available(), button).clicked() {
+                                action = Some(LauncherAction::Launch(tool));
+                                ui.close();
+                            }
                         }
-                        if ui.button("Demo PCB").clicked() {
-                            self.new_demo_board();
-                        }
+                        ui.separator();
+                        ui.add_enabled(false, egui::Button::new("Compare Project Branches..."));
+                        ui.add_enabled(false, egui::Button::new("Edit Local File..."));
+                    });
+                    ui.menu_button("Preferences", |ui| {
+                        ui.add_enabled(false, egui::Button::new("Configure Paths…"));
+                        ui.add_enabled(false, egui::Button::new("Manage Symbol Libraries…"));
+                        ui.add_enabled(false, egui::Button::new("Manage Footprint Libraries…"));
+                        ui.add_enabled(false, egui::Button::new("Manage Design Block Libraries…"));
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Preferences…").shortcut_text("Ctrl+,"),
+                        );
+                        ui.separator();
+                        ui.menu_button("Language", |ui| {
+                            ui.add_enabled(false, egui::Button::new("English (Default)"));
+                        });
                     });
                     ui.menu_button("Help", |ui| {
-                        if ui.button("About KaiCad").clicked() {
-                            self.show_about = true;
-                        }
-                    });
-                });
-            },
-        );
-        egui::TopBottomPanel::top("kicad-project-toolbar").frame(theme::toolbar_frame()).show(
-            ctx,
-            |ui| {
-                ui.horizontal(|ui| {
-                    if icons::button(ui, icons::Icon::NewProject, "New PCB document").clicked() {
-                        self.new_board();
-                    }
-                    if icons::button(ui, icons::Icon::OpenProject, "Open PCB…").clicked() {
-                        self.open_dialog();
-                    }
-                    ui.separator();
-                    if icons::button(ui, icons::Icon::Schematic, "New schematic").clicked() {
-                        self.new_schematic();
-                    }
-                    if icons::button(ui, icons::Icon::Board, "New PCB").clicked() {
-                        self.new_board();
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("KaiCad Project Manager").strong());
-                });
-            },
-        );
-        egui::TopBottomPanel::bottom("kicad-project-status").frame(theme::toolbar_frame()).show(
-            ctx,
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Ready");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Drop a .kicad_sch or .kicad_pcb file to open it")
-                                .color(theme::TEXT_MUTED)
-                                .small(),
+                        ui.add_enabled(false, egui::Button::new("Help"));
+                        ui.add_enabled(false, egui::Button::new("Getting Started with KaiCad"));
+                        ui.add_enabled(false, egui::Button::new("List Hotkeys..."));
+                        ui.add_enabled(false, egui::Button::new("Get Involved"));
+                        ui.add_enabled(false, egui::Button::new("Donate"));
+                        ui.add_enabled(false, egui::Button::new("Report Bug"));
+                        ui.separator();
+                        Self::launcher_menu_item(
+                            ui,
+                            "About KaiCad",
+                            "",
+                            LauncherAction::ShowAbout,
+                            &mut action,
                         );
                     });
                 });
             },
         );
-        egui::SidePanel::left("kicad-project-tree")
+        action
+    }
+
+    fn launcher_toolbar(&mut self, ctx: &egui::Context) -> Option<LauncherAction> {
+        let mut action = None;
+        let assets = &self.launcher_assets;
+        egui::SidePanel::left("kicad-manager-toolbar")
+            .exact_width(40.0)
+            .resizable(false)
+            .frame(theme::toolbar_frame())
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if bitmap_button(ui, &assets.new_project, 24.0, "New Project [Ctrl+N]", true)
+                        .clicked()
+                    {
+                        action = Some(LauncherAction::NewProject);
+                    }
+                    if bitmap_button(ui, &assets.open_project, 24.0, "Open Project [Ctrl+O]", true)
+                        .clicked()
+                    {
+                        action = Some(LauncherAction::OpenProject);
+                    }
+                    ui.separator();
+                    bitmap_button(ui, &assets.archive, 24.0, "Archive Project", false);
+                    bitmap_button(ui, &assets.unarchive, 24.0, "Unarchive Project", false);
+                    ui.separator();
+                    if bitmap_button(ui, &assets.redraw, 24.0, "Redraw", true).clicked() {
+                        action = Some(LauncherAction::Redraw);
+                    }
+                    ui.separator();
+                    bitmap_button(ui, &assets.browse, 24.0, "Browse Project Files", false);
+                });
+            });
+        action
+    }
+
+    fn launcher_project_files(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("kicad-project-files")
+            .default_width(250.0)
+            .min_width(120.0)
             .resizable(true)
-            .default_width(230.0)
-            .width_range(180.0..=330.0)
             .frame(theme::dock_frame())
             .show(ctx, |ui| {
-                theme::dock_heading(ui, "Project");
-                egui::CollapsingHeader::new("Workspace").default_open(true).show(ui, |ui| {
-                    if ui
-                        .selectable_label(
-                            self.editor_started && self.mode == StudioMode::Schematic,
-                            "  Schematic editor",
-                        )
-                        .clicked()
-                    {
-                        self.mode = StudioMode::Schematic;
-                        self.launch_editor();
-                    }
-                    if ui
-                        .selectable_label(
-                            self.editor_started && self.mode == StudioMode::Board,
-                            "  PCB editor",
-                        )
-                        .clicked()
-                    {
-                        self.mode = StudioMode::Board;
-                        self.launch_editor();
-                    }
-                });
-                ui.separator();
-                theme::dock_heading(ui, "Recent files");
-                for document in recent_documents.iter().take(6) {
-                    let name = document
-                        .path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| document.path.display().to_string());
-                    let icon = match document.kind {
-                        LauncherDocumentKind::Board => icons::Icon::Board,
-                        LauncherDocumentKind::Schematic => icons::Icon::Schematic,
-                    };
-                    ui.horizontal(|ui| {
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(18.0, 18.0)),
-                            icon,
-                            theme::TEXT_MUTED,
-                        );
-                        ui.add_space(18.0);
-                        if ui
-                            .link(name)
-                            .on_hover_text(document.path.display().to_string())
+                theme::dock_heading(ui, "Project Files");
+            });
+    }
+
+    fn launcher_editors(&mut self, ctx: &egui::Context) -> Option<LauncherAction> {
+        let mut action = None;
+        let assets = &self.launcher_assets;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::PANEL)).show(
+            ctx,
+            |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(5.0);
+                    for tool in LauncherTool::ALL {
+                        ui.horizontal(|ui| {
+                            ui.add_space(5.0);
+                            if bitmap_button(
+                                ui,
+                                assets.editor(tool),
+                                48.0,
+                                tool.tooltip(),
+                                tool.available(),
+                            )
                             .clicked()
-                        {
-                            match document.kind {
-                                LauncherDocumentKind::Board => {
-                                    self.open_board(document.path.clone())
-                                }
-                                LauncherDocumentKind::Schematic => {
-                                    self.open_schematic(document.path.clone())
-                                }
+                            {
+                                action = Some(LauncherAction::Launch(tool));
                             }
-                        }
-                    });
-                }
-                if recent_documents.is_empty() {
-                    ui.label(RichText::new("No recent documents").weak().small());
-                }
-            });
-        egui::CentralPanel::default().frame(theme::dock_frame()).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("KaiCad").strong().size(25.0));
-                    ui.label(RichText::new("Studio").size(18.0).color(theme::TEXT_MUTED));
-                });
-                ui.label(RichText::new("Schematic and PCB design workspace").weak());
-                ui.add_space(16.0);
-                ui.columns(2, |columns| {
-                    egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
-                        ui.set_min_height(130.0);
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(30.0, 30.0)),
-                            icons::Icon::Schematic,
-                            theme::ACCENT,
-                        );
-                        ui.add_space(30.0);
-                        ui.heading("Schematic Editor");
-                        ui.label("Create and edit KiCad schematic documents.");
-                        if ui.button("New schematic").clicked() {
-                            self.new_schematic();
-                        }
-                        if ui.button("Open schematic…").clicked() {
-                            self.open_schematic_dialog();
-                        }
-                    });
-                    egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
-                        ui.set_min_height(130.0);
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(30.0, 30.0)),
-                            icons::Icon::Board,
-                            theme::ACCENT,
-                        );
-                        ui.add_space(30.0);
-                        ui.heading("PCB Editor");
-                        ui.label("Lay out, route and inspect KiCad boards.");
-                        if ui.button("New PCB").clicked() {
-                            self.new_board();
-                        }
-                        if ui.button("Open PCB…").clicked() {
-                            self.open_dialog();
-                        }
-                    });
-                });
-                if self.editor_started {
-                    ui.add_space(8.0);
-                    if ui.button("Continue current document").clicked() {
-                        self.launch_editor();
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(tool.title()).strong());
+                                ui.label(RichText::new(tool.description()).italics());
+                            });
+                        });
+                        ui.add_space(10.0);
                     }
-                }
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.heading("Recent documents");
-                    ui.add_space(12.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.launcher_filter)
-                            .hint_text("Filter")
-                            .desired_width(180.0),
-                    );
                 });
-                ui.separator();
-                let filter = self.launcher_filter.trim().to_lowercase();
-                let mut shown = 0usize;
-                for document in &recent_documents {
-                    let path = document.path.display().to_string();
-                    if !filter.is_empty() && !path.to_lowercase().contains(&filter) {
-                        continue;
-                    }
-                    shown += 1;
-                    let kind = match document.kind {
-                        LauncherDocumentKind::Board => "PCB",
-                        LauncherDocumentKind::Schematic => "Schematic",
-                    };
-                    let name = document
-                        .path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.clone());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(kind).color(theme::TEXT_MUTED).small());
-                        if ui.link(name).clicked() {
-                            match document.kind {
-                                LauncherDocumentKind::Board => {
-                                    self.open_board(document.path.clone())
-                                }
-                                LauncherDocumentKind::Schematic => {
-                                    self.open_schematic(document.path.clone())
-                                }
-                            }
-                        }
-                        ui.label(RichText::new(path).weak().small());
-                    });
-                }
-                if shown == 0 {
-                    ui.label(
-                        RichText::new("Documents opened or saved during this session appear here.")
-                            .weak(),
-                    );
-                }
-                let notice = if self.mode == StudioMode::Schematic {
-                    &self.schematic_notice
-                } else {
-                    self.state.notice()
+            },
+        );
+        action
+    }
+
+    fn launcher_status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("kicad-manager-status").frame(theme::toolbar_frame()).show(
+            ctx,
+            |ui| {
+                let width = ui.available_width();
+                let message_width = (width - 164.0).max(80.0);
+                let color = match self.launcher_notice.kind {
+                    NoticeKind::Error => ERROR_COLOR,
+                    NoticeKind::Info => theme::TEXT,
                 };
-                if notice.kind == NoticeKind::Error {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(&notice.text).color(ERROR_COLOR));
-                }
-            });
-        });
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [message_width, 18.0],
+                        egui::Label::new(RichText::new(&self.launcher_notice.text).color(color))
+                            .truncate(),
+                    );
+                    ui.separator();
+                    ui.add_sized([70.0, 18.0], egui::Label::new(""));
+                    ui.separator();
+                    ui.add_sized([70.0, 18.0], egui::Label::new(""));
+                });
+            },
+        );
+    }
+
+    fn launcher_shortcut(ctx: &egui::Context) -> Option<LauncherAction> {
+        if ctx.wants_keyboard_input() {
+            return None;
+        }
+        ctx.input_mut(|input| {
+            let command = egui::Modifiers::COMMAND;
+            if input.consume_key(command, egui::Key::N) {
+                Some(LauncherAction::NewProject)
+            } else if input.consume_key(command, egui::Key::O) {
+                Some(LauncherAction::OpenProject)
+            } else if input.consume_key(command, egui::Key::E) {
+                Some(LauncherAction::Launch(LauncherTool::Schematic))
+            } else if input.consume_key(command, egui::Key::P) {
+                Some(LauncherAction::Launch(LauncherTool::Pcb))
+            } else if input.consume_key(command, egui::Key::Q) {
+                Some(LauncherAction::Quit)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn launcher_panel(&mut self, ctx: &egui::Context) {
+        let mut action =
+            if self.file_dialog.is_none() { Self::launcher_shortcut(ctx) } else { None };
+        if let Some(next) = self.launcher_menu_bar(ctx) {
+            action = Some(next);
+        }
+        if let Some(next) = self.launcher_toolbar(ctx) {
+            action = Some(next);
+        }
+        self.launcher_project_files(ctx);
+        self.launcher_status_bar(ctx);
+        if let Some(next) = self.launcher_editors(ctx) {
+            action = Some(next);
+        }
+        if let Some(action) = action {
+            self.perform_launcher_action(ctx, action);
+        }
     }
 
     fn left_panel(&mut self, ctx: &egui::Context) {
@@ -3862,25 +4074,46 @@ impl StudioApp {
             .default_width(460.0)
             .open(&mut window_open)
             .show(ctx, |ui| {
-                ui.label("Board path");
+                let (label, hint_text) = match dialog.mode {
+                    FileMode::NewProject | FileMode::OpenProject => {
+                        ("Project path", "project.kicad_pro")
+                    }
+                    FileMode::OpenSchematic | FileMode::SaveSchematic => {
+                        ("Schematic path", "root.kicad_sch")
+                    }
+                    FileMode::OpenBoard | FileMode::SaveBoard => {
+                        ("Board path", "board.kicad_pcb")
+                    }
+                };
+                ui.label(label);
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut dialog.path)
-                        .hint_text("board.kicad_pcb")
+                        .hint_text(hint_text)
                         .desired_width(f32::INFINITY),
                 );
                 if !dialog.focused {
                     response.request_focus();
                     dialog.focused = true;
                 }
-                let hint = if matches!(
-                    dialog.mode,
-                    FileMode::OpenSchematic | FileMode::SaveSchematic
-                ) {
-                    "Use an absolute path or a path relative to the launch directory. .kicad_sch is required."
-                } else {
-                    "Use an absolute path or a path relative to the launch directory. .kicad_pcb is native; .json is supported."
+                let hint = match dialog.mode {
+                    FileMode::NewProject => {
+                        "The .kicad_pro extension is added when needed. Existing projects are not overwritten."
+                    }
+                    FileMode::OpenProject => "Open an existing .kicad_pro project file.",
+                    FileMode::OpenSchematic | FileMode::SaveSchematic => {
+                        "Use an absolute path or a path relative to the launch directory. .kicad_sch is required."
+                    }
+                    FileMode::OpenBoard | FileMode::SaveBoard => {
+                        "Use an absolute path or a path relative to the launch directory. .kicad_pcb is native; .json is supported."
+                    }
                 };
                 ui.label(RichText::new(hint).weak().small());
+                if dialog.mode == FileMode::NewProject {
+                    ui.checkbox(
+                        &mut dialog.create_project_folder,
+                        "Create a new folder for the project",
+                    );
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -3954,7 +4187,9 @@ impl eframe::App for StudioApp {
                     input.raw.dropped_files.first().and_then(|file| file.path.clone())
                 });
                 if let Some(path) = dropped {
-                    if is_schematic_path(&path) {
+                    if is_project_path(&path) {
+                        self.open_project(path);
+                    } else if is_schematic_path(&path) {
                         self.open_schematic(path);
                     } else {
                         self.open_board(path);
@@ -3980,10 +4215,38 @@ impl eframe::App for StudioApp {
     }
 }
 
+fn recent_projects_config_path() -> Option<PathBuf> {
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(config).join("kaicad/recent_projects.json"));
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".config/kaicad/recent_projects.json"))
+}
+
 fn is_schematic_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_sch"))
+}
+
+fn is_project_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_pro"))
+}
+
+/// Match KiCad's New Project path handling: preserve a non-project extension as
+/// part of the project name, enforce `.kicad_pro`, and optionally append a
+/// same-named project directory.
+fn normalized_new_project_path(path: &Path, create_folder: bool) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    let project_name = if is_project_path(path) { path.file_stem()? } else { file_name };
+    let mut project_file_name = project_name.to_os_string();
+    project_file_name.push(".kicad_pro");
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let directory = if create_folder { parent.join(project_name) } else { parent.to_path_buf() };
+    Some(directory.join(project_file_name))
 }
 
 fn draw_board_grid(
@@ -4393,10 +4656,147 @@ mod tests {
     fn launcher_renders_without_a_native_window() {
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
+        app.recent_projects.remember(PathBuf::from("/tmp/example.kicad_pro"));
         let output = context.run(egui::RawInput::default(), |context| {
             app.launcher_panel(context);
         });
         assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn launcher_creates_projects_without_overwriting_or_changing_extensions() {
+        let directory = temp_dir();
+        let path = directory.join("project.kicad_pro");
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+
+        app.create_project(path.clone());
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+        assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&path));
+        let project = kicad_parser::ProjectFile::load(&path).expect("created project parses");
+        let json: serde_json::Value =
+            serde_json::from_str(&project.to_json().expect("created project serializes"))
+                .expect("created project contains JSON");
+        assert_eq!(json["meta"]["filename"], "project.kicad_pro");
+
+        let original = std::fs::read_to_string(&path).expect("read project");
+        app.create_project(path.clone());
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Error);
+        assert_eq!(std::fs::read_to_string(&path).expect("read project"), original);
+        assert_eq!(app.recent_projects.entries().len(), 1);
+
+        let wrong_extension = directory.join("project.json");
+        app.create_project(wrong_extension.clone());
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Error);
+        assert!(!wrong_extension.exists());
+        assert_eq!(app.recent_projects.entries(), &[path]);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn new_project_paths_match_kicad_folder_and_extension_rules() {
+        let base = Path::new("/tmp/demos");
+        assert_eq!(
+            normalized_new_project_path(&base.join("demo"), true),
+            Some(base.join("demo/demo.kicad_pro"))
+        );
+        assert_eq!(
+            normalized_new_project_path(&base.join("demo.kicad_pro"), true),
+            Some(base.join("demo/demo.kicad_pro"))
+        );
+        assert_eq!(
+            normalized_new_project_path(&base.join("demo.backup"), true),
+            Some(base.join("demo.backup/demo.backup.kicad_pro"))
+        );
+        assert_eq!(
+            normalized_new_project_path(&base.join("demo.backup"), false),
+            Some(base.join("demo.backup.kicad_pro"))
+        );
+        assert_eq!(normalized_new_project_path(Path::new("/"), true), None);
+
+        let directory = temp_dir();
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.file_dialog = Some(FileDialog {
+            mode: FileMode::NewProject,
+            path: directory.join("demo.backup").display().to_string(),
+            focused: false,
+            create_project_folder: true,
+        });
+        app.confirm_dialog();
+        let created = directory.join("demo.backup/demo.backup.kicad_pro");
+        assert!(created.is_file());
+        assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&created));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn launcher_open_validates_projects_and_clear_empties_recents() {
+        let directory = temp_dir();
+        let path = directory.join("project.kicad_pro");
+        kicad_parser::ProjectFile::parse(
+            "{\"meta\":{\"filename\":\"project.kicad_pro\",\"version\":1}}",
+        )
+        .expect("valid project")
+        .save(&path)
+        .expect("fixture saves");
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+
+        app.open_project(path.clone());
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+        assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&path));
+        app.open_project(path.clone());
+        assert_eq!(app.recent_projects.entries().len(), 1);
+
+        app.open_project(directory.join("project.json"));
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Error);
+        app.open_project(directory.join("missing.kicad_pro"));
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Error);
+        assert_eq!(app.recent_projects.entries(), &[path]);
+
+        app.perform_launcher_action(&context, LauncherAction::ClearRecentProjects);
+        assert!(app.recent_projects.entries().is_empty());
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn launcher_shortcuts_match_kicad_manager_actions() {
+        for (key, expected) in [
+            (egui::Key::N, "new"),
+            (egui::Key::O, "open"),
+            (egui::Key::E, "schematic"),
+            (egui::Key::P, "pcb"),
+            (egui::Key::Q, "quit"),
+        ] {
+            let context = egui::Context::default();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let mut action = None;
+            let _ = context.run(input, |context| {
+                action = StudioApp::launcher_shortcut(context);
+            });
+            let matches = matches!(
+                (expected, action),
+                ("new", Some(LauncherAction::NewProject))
+                    | ("open", Some(LauncherAction::OpenProject))
+                    | ("schematic", Some(LauncherAction::Launch(LauncherTool::Schematic)))
+                    | ("pcb", Some(LauncherAction::Launch(LauncherTool::Pcb)))
+                    | ("quit", Some(LauncherAction::Quit))
+            );
+            assert!(matches, "unexpected action for {expected}");
+        }
     }
 
     #[test]

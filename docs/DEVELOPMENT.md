@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (458 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (465 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md);
 > full KiCad parity is tracked separately in
 > [`KICAD_PARITY.md`](KICAD_PARITY.md).
@@ -149,14 +149,14 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **458 tests**, all passing:
+`cargo test --workspace` currently runs **465 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 65 |
-| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 82 |
+| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `launcher_ui.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 89 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
@@ -225,16 +225,21 @@ cargo run -p gui -- path/to/board.kicad_pcb
 cargo run -p gui -- path/to/schematic.kicad_sch
 ```
 
-Without a document path, the `kai-cad-gui` binary opens **KaiCad Studio** on a
-KiCad Project Manager-style launcher with compact menus, vector icon toolbars,
-a workspace/recent-document tree and filtered recent files. Choose a blank
-two-layer PCB, open a board or schematic, or explore a built-in demo.
-Successfully opened or saved documents appear in a bounded, most-recent-first
-list for the current session only; no recent-file history is written to disk.
-Returning to the launcher from the Home toolbar action retains editor state and
-enables **Continue current document**. Dropping a document on the launcher also
-opens it. This is a document launcher, not yet a unified `.kicad_pro` project
-manager or persistent project database.
+Without a document path, the `kai-cad-gui` binary opens **KaiCad 0.1**, a Rust
+port of the KiCad 10.99 Project Manager layout. It has the original left New/Open
+toolbar, an empty 250 px **Project Files** pane and eight launcher rows with
+KiCad's original 48 px icons. Schematic Editor and PCB Editor open KaiCad's
+existing empty editors; unavailable KiCad tools remain visibly disabled.
+**File → Open Recent** stores up to ten `.kicad_pro` paths in
+`$XDG_CONFIG_HOME/kaicad/recent_projects.json` (or `~/.config/kaicad/`) and can
+be cleared. New Project uses a typed path, defaults to creating a same-named
+folder, appends `.kicad_pro` without discarding another extension, and refuses to
+overwrite an existing file. Opening validates the JSON project and records it,
+but does not load a project tree or connect its schematic/board yet. Dropping a
+project records it; dropping a board/schematic opens that editor. Separate
+board/schematic recent-document state remains session-only. Original launcher
+icons are unmodified CC-BY-SA-4.0 KiCad assets with notices in
+`crates/gui/assets/launcher/`.
 
 Both editors use a KiCad 10-style dark shell: menu and icon toolbars above the
 canvas, a narrow left tool palette, a tabbed **Appearance/Properties** dock on

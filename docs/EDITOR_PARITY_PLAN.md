@@ -2,10 +2,10 @@
 
 ## Status and scope
 
-**Status:** M0, M1 and the bounded UI-1/UI-2 visual and interaction increments
-are implemented and verified (458 workspace tests). M2 is the next schematic
-increment; a bounded standalone PCB slice can proceed in parallel. This plan
-does not claim KiCad feature parity.
+**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3 visual and interaction
+increments are implemented and verified (465 workspace tests). M2 is the next
+schematic increment; a bounded standalone PCB slice can proceed in parallel.
+This plan does not claim KiCad feature parity.
 
 This document breaks the editor portions of the
 [KiCad parity program](KICAD_PARITY.md) into testable vertical slices. The gap
@@ -66,7 +66,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 458.
+the current verified workspace total is 465.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -181,6 +181,35 @@ Rust; no C++ implementation was copied verbatim.
 state, one-step chain undo/redo, point removal, Shift override, start-only finish,
 no-connect toggling, real egui input dispatch and continuous-chain save/reopen.
 This does not complete M2 geometry or M4 connectivity.
+
+### UI-3 — KiCad 10.99 Project Manager launcher port
+
+**Status: complete for the empty Project Manager plus recent-project scope.**
+This increment ports the launcher from the local KiCad source at
+`d38a98fc410d3b9313ee909b34af0b4e4a60d0f8`; it does not implement a loaded
+project workspace or change either editor.
+
+- Match the six menu families, left New/Open toolbar, empty 250 px Project Files
+  pane, eight launcher rows and three-field status bar. Only Schematic Editor
+  and PCB Editor launch implemented KaiCad functionality; other tools stay
+  disabled rather than opening placeholder windows.
+- Embed KiCad's original unmodified 24 px/48 px launcher PNGs, including their
+  CC-BY-SA-4.0 license and contributor attribution under
+  `crates/gui/assets/launcher/`.
+- Keep a separate persistent, bounded `.kicad_pro` history with Open Recent and
+  Clear Recent Projects. Existing board/schematic recent-document history stays
+  session-only.
+- Port New Project folder and extension behavior: create a same-named folder by
+  default, preserve other filename extensions, append `.kicad_pro`, and refuse
+  overwrites. Open Project validates the JSON and records it without pretending
+  to load or connect a project tree.
+- Preserve typed path dialogs and headless operation; a native file picker and
+  loaded-project tree remain separate work.
+
+**Verified evidence:** 465 workspace tests pass. Seven new GUI tests cover
+launcher metadata/assets, recent-project persistence, create/open validation,
+shortcut actions, folder/extension rules and a populated headless launcher.
+Original PNGs were verified byte-for-byte against the KiCad source checkout.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
