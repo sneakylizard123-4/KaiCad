@@ -20,12 +20,18 @@ use uuid::Uuid;
 
 use crate::document::DocumentError;
 
-/// Smallest 2D schematic zoom multiplier.
-pub const MIN_SCHEMATIC_ZOOM: f64 = 0.25;
-/// Largest 2D schematic zoom multiplier.
-pub const MAX_SCHEMATIC_ZOOM: f64 = 32.0;
+/// Smallest 2D schematic zoom multiplier supported by KiCad.
+pub const MIN_SCHEMATIC_ZOOM: f64 = 0.01;
+/// Largest 2D schematic zoom multiplier supported by KiCad.
+pub const MAX_SCHEMATIC_ZOOM: f64 = 100.0;
 /// Multiplier applied by one schematic zoom step.
-pub const SCHEMATIC_ZOOM_STEP: f64 = 1.25;
+pub const SCHEMATIC_ZOOM_STEP: f64 = 1.3;
+/// KiCad's default A4 landscape page width in millimetres.
+pub const SCHEMATIC_PAGE_WIDTH: f64 = 297.0;
+/// KiCad's default A4 landscape page height in millimetres.
+pub const SCHEMATIC_PAGE_HEIGHT: f64 = 210.0;
+/// Default viewport margin around the complete drawing sheet in logical points.
+pub const SCHEMATIC_PAGE_MARGIN: f64 = 12.0;
 /// Wire endpoint snap grid in schematic millimetres.
 pub const WIRE_GRID: f64 = 1.27;
 /// Maximum number of schematic snapshots retained for undo.
@@ -175,14 +181,14 @@ pub struct SchematicTransform {
 }
 
 impl SchematicTransform {
-    /// Fit the schematic content into a `width` by `height` viewport.
+    /// Fit the complete A4 drawing sheet into a `width` by `height` viewport.
     pub fn for_data(data: &SchematicData, width: f64, height: f64) -> Option<Self> {
         Self::for_view(data, width, height, BoardView::default())
     }
 
-    /// Fit the schematic content and apply a zoom and pan view.
+    /// Fit the complete A4 drawing sheet and apply a zoom and pan view.
     pub fn for_view(
-        data: &SchematicData,
+        _data: &SchematicData,
         width: f64,
         height: f64,
         view: BoardView,
@@ -196,19 +202,17 @@ impl SchematicTransform {
         {
             return None;
         }
-        let bounds = content_bounds(data).unwrap_or([-25.0, -25.0, 25.0, 25.0]);
         let center =
-            view.center.unwrap_or([(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0]);
+            view.center.unwrap_or([SCHEMATIC_PAGE_WIDTH / 2.0, SCHEMATIC_PAGE_HEIGHT / 2.0]);
         if center.iter().any(|value| !value.is_finite()) {
             return None;
         }
 
-        let margin = (width.min(height) * 0.08).max(12.0);
+        let margin = SCHEMATIC_PAGE_MARGIN.min(width.min(height) / 4.0);
         let usable_width = (width - margin * 2.0).max(1.0);
         let usable_height = (height - margin * 2.0).max(1.0);
-        let content_width = (bounds[2] - bounds[0]).max(1e-9);
-        let content_height = (bounds[3] - bounds[1]).max(1e-9);
-        let fit_scale = (usable_width / content_width).min(usable_height / content_height);
+        let fit_scale =
+            (usable_width / SCHEMATIC_PAGE_WIDTH).min(usable_height / SCHEMATIC_PAGE_HEIGHT);
         let scale = fit_scale * view.zoom;
         if !scale.is_finite() || scale <= 0.0 {
             return None;
@@ -226,7 +230,7 @@ impl SchematicTransform {
     pub fn schematic_to_screen(&self, x: f64, y: f64) -> [f64; 2] {
         [
             self.width / 2.0 + (x - self.center_x) * self.scale,
-            self.height / 2.0 - (y - self.center_y) * self.scale,
+            self.height / 2.0 + (y - self.center_y) * self.scale,
         ]
     }
 
@@ -234,7 +238,7 @@ impl SchematicTransform {
     pub fn screen_to_schematic(&self, x: f64, y: f64) -> [f64; 2] {
         [
             self.center_x + (x - self.width / 2.0) / self.scale,
-            self.center_y - (y - self.height / 2.0) / self.scale,
+            self.center_y + (y - self.height / 2.0) / self.scale,
         ]
     }
 }
@@ -340,6 +344,8 @@ impl SchematicDocument {
                 ..Default::default()
             },
             library_id: "Device:R".to_string(),
+            lib_name: String::new(),
+            pins: Vec::new(),
             preserved: Vec::new(),
         };
         let child = Sheet {
@@ -483,7 +489,7 @@ impl SchematicDocument {
         let scale = fit.scale() * zoom;
         let center = [
             anchor_x - (pixel[0] - size[0] / 2.0) / scale,
-            anchor_y + (pixel[1] - size[1] / 2.0) / scale,
+            anchor_y - (pixel[1] - size[1] / 2.0) / scale,
         ];
         if !scale.is_finite() || scale <= 0.0 || center.iter().any(|value| !value.is_finite()) {
             return false;
@@ -498,11 +504,8 @@ impl SchematicDocument {
         if !dx.is_finite() || !dy.is_finite() {
             return false;
         }
-        let center = self.view.center.unwrap_or_else(|| {
-            content_bounds(&self.data)
-                .map(|bounds| [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0])
-                .unwrap_or([0.0, 0.0])
-        });
+        let center =
+            self.view.center.unwrap_or([SCHEMATIC_PAGE_WIDTH / 2.0, SCHEMATIC_PAGE_HEIGHT / 2.0]);
         let next = [center[0] + dx, center[1] + dy];
         if next.iter().any(|value| !value.is_finite()) {
             return false;
@@ -1131,56 +1134,6 @@ fn push_bounded(stack: &mut Vec<SchematicData>, data: SchematicData) {
         stack.remove(0);
     }
     stack.push(data);
-}
-
-fn content_bounds(data: &SchematicData) -> Option<[f64; 4]> {
-    let mut bounds: Option<[f64; 4]> = None;
-    let mut include = |x: f64, y: f64| {
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-        match &mut bounds {
-            Some(values) => {
-                values[0] = values[0].min(x);
-                values[1] = values[1].min(y);
-                values[2] = values[2].max(x);
-                values[3] = values[3].max(y);
-            }
-            None => bounds = Some([x, y, x, y]),
-        }
-    };
-
-    if let Some(sheet) = data.sheets.iter().find(|sheet| sheet.parent.is_none()) {
-        for wire in &sheet.wires {
-            for point in &wire.points {
-                include(point.x, point.y);
-            }
-        }
-        for junction in &sheet.junctions {
-            include(junction.position.x, junction.position.y);
-        }
-        for no_connect in &sheet.no_connects {
-            include(no_connect.position.x, no_connect.position.y);
-        }
-        for label in &sheet.labels {
-            include(label.position.x, label.position.y);
-        }
-    }
-
-    for component in &data.components {
-        let position = component.placement.position;
-        include(position.x - COMPONENT_WIDTH / 2.0, position.y - COMPONENT_HEIGHT / 2.0);
-        include(position.x + COMPONENT_WIDTH / 2.0, position.y + COMPONENT_HEIGHT / 2.0);
-    }
-
-    for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
-        let width = sheet.size.x.max(10.0);
-        let height = sheet.size.y.max(7.5);
-        include(sheet.position.x, sheet.position.y);
-        include(sheet.position.x + width, sheet.position.y + height);
-    }
-
-    bounds
 }
 
 #[cfg(test)]

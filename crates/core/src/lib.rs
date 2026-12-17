@@ -14,7 +14,9 @@ pub mod source;
 pub mod symbol;
 pub mod symbol_library;
 
-pub use component::{Component, ComponentPlacement, ComponentProperty};
+pub use component::{
+    Component, ComponentMirror, ComponentPin, ComponentPlacement, ComponentProperty,
+};
 pub use edit::{AppliedChange, EditError, EditTransaction};
 pub use geometry::Point;
 pub use history::{EditHistory, HistoryError};

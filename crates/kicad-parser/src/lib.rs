@@ -141,7 +141,13 @@ fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseError> {
     let mut pins = Vec::new();
     collect_pins(node, id, &mut pins)?;
 
-    Ok(Symbol { id, name, pins, library: library.to_string() })
+    Ok(Symbol {
+        id,
+        name,
+        pins,
+        library: library.to_string(),
+        ..Symbol::default()
+    })
 }
 
 /// Collect pin definitions, including those inside nested unit symbols.
@@ -190,6 +196,7 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid) -> Result<Pin, ParseError> {
         electrical_type: pin_type(electrical),
         position: pin_position(node)?,
         direction: pin_direction(electrical),
+        ..Pin::default()
     })
 }
 

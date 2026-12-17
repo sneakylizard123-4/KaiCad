@@ -346,8 +346,10 @@ fn parse_component(
         symbol_id,
         footprint_id,
         properties,
-        placement: ComponentPlacement { position, rotation, unit },
+        placement: ComponentPlacement { position, rotation, unit, ..ComponentPlacement::default() },
         library_id: lib_id,
+        lib_name: String::new(),
+        pins: Vec::new(),
         property_placements,
         preserved,
     })

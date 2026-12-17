@@ -60,6 +60,7 @@ mod tests {
                 name: "Device:R".to_string(),
                 pins: vec![sync_pin],
                 library: "Device".to_string(),
+                ..Symbol::default()
             }],
         };
 
