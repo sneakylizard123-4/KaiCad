@@ -267,24 +267,29 @@ accepted when interoperability or debugging needs an explicit KaiCad board
 document.
 
 **Schematic workspace.** File → New/Open schematic switches Studio to the
-schematic document. The light canvas draws wires, junctions, local/global
-labels, no-connects, child-sheet symbols and labeled component placeholders,
-with wheel zoom, drag panning and `+`/`-`/`0` controls. `V` selects, `W` draws
-continuous wire chains, `J` places junctions, `Q` places or removes no-connects,
+schematic document. The light canvas draws wires, junctions, local/global and
+parsed hierarchical labels, no-connects, child-sheet symbols with pin labels and
+markers, resolved library symbol bodies/pins, and Reference/Value fields at
+parsed KiCad placements (position, rotation, font size and justification).
+Unresolved symbols use placeholders. Text and text offsets use millimetre sizes
+and scale with zoom, with wheel zoom, drag panning and `+`/`-`/`0` controls. `V`
+selects, `W` draws continuous wire chains, `J` places junctions, `Q` places or
+removes no-connects,
 and `L`/`G` place local/global labels using the editable label-name field. In
 Wire mode each click fixes a vertex, double-click or `Enter` commits the whole
 chain as one undo step, and `Backspace` removes the last fixed vertex. Holding
 `Shift` bypasses the grid for both the rubber-band preview and committed points;
 only the finished chain enters document history. Select mode hit-tests component
-placeholders, root-sheet wires, junctions, no-connects and labels by stable UUID.
+placeholder bounds, root-sheet wires, junctions, no-connects and labels by stable
+UUID.
 The Properties dock edits existing component Value/Footprint fields with
 one-step Apply; missing fields are not created and Reference is read-only.
 `Delete` removes a selected root-sheet wire, junction, no-connect or label.
 Placement uses the same 1.27 mm snap as wires, and all supported edits share
 bounded `Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
-`kicad-parser`, retaining unmodelled nodes. Symbol graphics are still
-placeholders; component deletion, Reference editing, real symbol/pin placement
-and cross-probing are not implemented.
+`kicad-parser`, retaining unmodelled nodes. Arc/text symbol graphics, component
+deletion, Reference editing, symbol placement, editable sheet pins and
+cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -320,7 +325,7 @@ inside schematics or project-wide file navigation yet.
 | Double-click in another placement tool | finish placement and return to Select |
 | Click in a schematic placement tool | place the selected junction, no-connect or label |
 | Drag in the schematic | pan the schematic canvas |
-| Click in schematic Select | select a component placeholder, root-sheet wire, junction, no-connect or label |
+| Click in schematic Select | select a component (placeholder hit bounds), root-sheet wire, junction, no-connect or label |
 | Click in board Select | select a footprint, track or via |
 | Arrow keys | nudge the board selection by 0.5 mm |
 | `Ctrl+R` | rotate the selected board footprint by 90 degrees |
@@ -335,8 +340,9 @@ inside schematics or project-wide file navigation yet.
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
-symbol graphics and real symbol/pin placement are not modeled; connectivity,
-hierarchical labels and cross-probing are not implemented; native open/save
+symbol placement, arc/text symbol graphics, editable sheet pins and
+hierarchical label placement are not implemented; connectivity and
+cross-probing are not implemented; native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and
 `.kicad_sch` are the native Studio formats, while board `.json` is optional. The board viewport is capped at 2048 pixels on its

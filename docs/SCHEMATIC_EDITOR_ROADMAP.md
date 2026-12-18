@@ -15,8 +15,8 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
   - pan/zoom/fit canvas transform, fixed 1.27mm grid, wire preview chain with finish/backspace/cancel.
 - M2 groundwork started:
   - `core` symbol/component model includes graphics/pins/units/body styles/mirror/placement transforms.
-  - `kicad-parser` parses embedded `lib_symbols` into `SchematicData.symbols` and parses placed-symbol fields (`lib_name`, pins, body_style/convert, mirror).
-  - GUI renders a first-pass symbol body/pins/labels (rect/polyline/circle + basic pin lines/names/numbers) and uses KiCad-style schematic toolbar shell assets/actions (unsupported actions remain visible but disabled).
+  - `kicad-parser` parses embedded `lib_symbols` into `SchematicData.symbols`, placed-symbol fields (`lib_name`, pins, body_style/convert, mirror), property placements (position, rotation, font size, justification) and typed child-sheet pins.
+  - GUI renders resolved symbol bodies/pins/labels (rect/polyline/circle + basic pin lines/names/numbers), Reference/Value fields at parsed KiCad placements, read-only child-sheet pin markers/labels and millimetre-sized text that scales with zoom; KiCad-style schematic toolbar shell assets/actions remain (unsupported actions stay visible but disabled).
 - Studio is being moved to schematic-only UX; PCB paths/actions should not open a PCB editor in this mode.
 
 ## Constraints / rules
@@ -111,7 +111,7 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 **Scope**
 - Load/display sheet hierarchy (root + child sheets) from project/schematic references.
 - Navigate into/out of hierarchical sheets (breadcrumbs/history).
-- Render hierarchical sheet pins/labels; support placing/editing sheet pins/labels (minimum).
+- Render hierarchical sheet pins/labels (imported sheet pins already render read-only); support placing/editing sheet pins/labels (minimum).
 - Cross-sheet label/global/power connectivity awareness.
 
 **Acceptance (imported)**

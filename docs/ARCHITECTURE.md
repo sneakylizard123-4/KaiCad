@@ -426,8 +426,10 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
 - `parse_pcb(input) -> Result<PcbImport, ParseError>` and `load_pcb(path)` map
   supported `.kicad_pcb` content into `pcb::PcbDesign`; `PcbImport` carries the
   board and deterministic warnings.
-- `parse_schematic`/`load_schematic` map components, wires, labels, junctions,
-  no-connects and sheet symbols into `core::project::SchematicData`.
+- `parse_schematic`/`load_schematic` map components (including parsed property
+  placements with position, rotation, font size and justification), wires,
+  labels, junctions, no-connects, sheet symbols and typed child-sheet pins into
+  `core::project::SchematicData`.
 - `parse_footprint`/`load_footprint` map standalone `.kicad_mod` files into
   `pcb::Footprint`. `ProjectFile::{load, parse, save}` preserves `.kicad_pro`
   JSON and exposes parsed board DRC rules.
@@ -448,7 +450,9 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
   still uses pad rectangles.
 - Schematic conversion retains `lib_symbols`, property effects, pin blocks,
   instance paths, buses, text, images and unknown nodes. Child sheet symbols
-  record their file name and placement.
+  record their file name, placement and `SheetPin` entries (name, electrical
+  type, position, rotation, font size and justification); source pin nodes stay
+  preserved on the sheet for export.
 - `ParseError::{Io, Syntax, Unsupported}` implements `Display` and
   `std::error::Error`; malformed input never panics.
 - The parser implements a minimal deterministic S-expression tokenizer/parser
@@ -559,8 +563,8 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 - `schematic` — `SchematicDocument` owns `.kicad_sch` data, a shared bounded
   edit history and a `BoardView`-based canvas view. `SchematicTransform` fits
   the sheet content and round-trips schematic millimetres and logical points.
-  Select mode hit-tests component placeholders, root-sheet wires, junctions,
-  no-connects and labels by stable UUID; the inspector edits existing
+  Select mode hit-tests component placeholder bounds, root-sheet wires,
+  junctions, no-connects and labels by stable UUID; the inspector edits existing
   Value/Footprint fields atomically. Wire clicks build a non-document preview
   chain; `finish_wire` commits every segment through one candidate/history edit,
   while `undo_last_wire_point` edits only the preview. Grid resolution is shared
@@ -568,7 +572,11 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   local/global label placement snaps to 1.27 mm and assigns deterministic UUIDv5
   ids; `toggle_no_connect` removes an existing snapped marker or places a new one
   as a single edit. `undo`/`redo` keep bounded snapshots for every supported
-  placement, deletion and field edit.
+  placement, deletion and field edit. The schematic canvas draws the KiCad
+  worksheet and grid, resolved library symbol bodies and pins, Reference/Value
+  fields at parsed KiCad placements, child-sheet boxes with typed sheet-pin
+  markers/labels, and millimetre-sized text whose size and offsets scale with
+  zoom.
 - `theme` — compact KiCad 10-style dark egui chrome and the exact default
   schematic/PCB canvas colour constants.
 - `icons` — self-contained vector toolbar and tool-palette icons; no external

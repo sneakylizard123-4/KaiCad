@@ -2,9 +2,10 @@
 
 ## Status and scope
 
-**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4/UI-5 visual and interaction
-increments are implemented and verified (487 workspace tests). M2 is the next
-schematic increment; a bounded standalone PCB slice can proceed in parallel.
+**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4/UI-5/UI-6 visual and
+interaction increments are implemented and verified (487 workspace tests). The
+remaining M2 symbol fidelity/hit-testing work is the next schematic increment;
+a bounded standalone PCB slice can proceed in parallel.
 This plan does not claim KiCad feature parity.
 
 This document breaks the editor portions of the
@@ -25,8 +26,10 @@ some objects and retain many unmodelled KiCad constructs. A KiCad-style dark
 shell surrounds a light schematic sheet and dark PCB canvas. The schematic has
 Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous
 wire-chain preview/one-step commit, no-connect toggling, root-sheet
-selection/deletion, existing Value/Footprint editing and shared undo/redo, but
-still renders placeholder symbol bodies. The PCB exposes grid/layer visibility,
+selection/deletion, existing Value/Footprint editing and shared undo/redo.
+Resolved symbols render library bodies/pins, placed Reference/Value fields,
+read-only child-sheet pin labels and zoom-scaled text; hit testing still uses
+placeholder bounds. The PCB exposes grid/layer visibility,
 named board-local nets and DRC location focus. Board and schematic documents
 remain independent, and several engine capabilities are not connected to the GUI.
 
@@ -134,8 +137,8 @@ component deletion or hand-authored substitute symbol graphics is in scope.
 `core`/`kicad-parser`; selection, shared history and canvas/inspector actions
 are in `gui`. Headless tests cover non-default-view hit testing, atomic field
 validation, mixed undo/redo, grid preview/commit and imported save/reopen
-preservation. Reference editing, component deletion, real pins, connectivity
-and component movement remain explicitly deferred.
+preservation. Reference editing, component deletion, body/pin-aware hit
+testing, connectivity and component movement remain explicitly deferred.
 
 ### UI-1 — KiCad 10 shell and bounded object workflows
 
@@ -252,7 +255,33 @@ three new GUI flow tests cover fake selection/cancellation, New Project
 folder/extension rules, project/schematic opening and untitled deferred Save As
 through the native picker.
 
+### UI-6 — Schematic text and sheet-pin rendering
+
+**Status: complete for the documented rendering subset.**
+
+- Parse and render KiCad property placements for component fields: absolute
+  position, rotation, font size and justify flags now place Reference/Value
+  text; missing placements fall back to symbol bounds.
+- Parse child-sheet pins into typed `SheetPin` records and render their markers
+  and labels inside the child-sheet border; preserved source pin nodes still
+  round-trip through export.
+- Convert schematic text and text offsets from KiCad millimetre heights so zoom
+  changes text size with geometry, instead of keeping fixed pixel fonts.
+- Add one headless GUI canvas render test (486 to 487 total); extend parser
+  and GUI test assertions for property placement/font/justify, sheet-pin label
+  anchors/rotation and text size growth with zoom.
+
+**Verified evidence:** 487 workspace tests pass, including parser assertions
+for property placement/font/justify and sheet pins, and the headless schematic
+render test that checks field anchors, sheet-pin label anchors/rotation and
+text size growth with zoom.
+
 ### M2 — Real library symbol graphics, pin geometry and component transforms
+
+**Partial groundwork:** UI-6 added parsed rectangle/polyline/circle body
+rendering, pin lines/names/numbers, Reference/Value field placement/font/
+justify, read-only sheet-pin rendering and zoom-scaled text. Body/pin-aware hit
+testing, arc/text graphics and full pin style coverage remain.
 
 - Parse/port the embedded `lib_symbols` definitions needed by rendering,
   including units/body styles, symbol transforms and the supported pin

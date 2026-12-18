@@ -275,6 +275,12 @@ to use their unchanged Cargo package names.
 - Headless tests inject a fake picker so no display or native dialog is needed
 - 5 new GUI tests; total tests: 486
 
+### Schematic text and sheet pin rendering — UI-6 complete
+- Parse and render KiCad component property placements: field position, rotation, font size and justify flags now drive Reference/Value text, with fallback placement around symbol bounds
+- Parse child-sheet pins into typed `SheetPin` records (name, electrical type, position, rotation, font size, justification) and render their markers and labels inside the child-sheet border; source pin nodes stay preserved for export
+- Convert schematic text sizes and text offsets to KiCad millimetre heights so text grows and shrinks with zoom like KiCad
+- Added one headless GUI canvas render test (raising the total from 486 to 487) and extended parser/GUI assertions for property placements, sheet pins and zoom-scaled text
+
 ## 🎯 KiCad porting priorities
 
 KaiCad's active work is porting the KiCad tools in the priority order below.
@@ -308,15 +314,17 @@ their tool exists.
 Current: schematic-only Studio shell with KiCad schematic toolbar assets;
 root-sheet selection, Value/Footprint editing, placement/deletion of wires,
 junctions, no-connects and local/global labels, continuous wire chains and
-shared undo/redo; first-pass library symbol body/pin rendering and parsing.
+shared undo/redo; first-pass library symbol body/pin rendering and parsing,
+parsed Reference/Value field placement/font/rotation/justify, read-only
+child-sheet sheet-pin labels and zoom-scaled millimetre text.
 Unsupported toolbar actions are visible but disabled.
 
-- [ ] Real symbol fidelity and hit testing (roadmap M1): complete rectangle/polyline/circle/arc/text graphics coverage, pin orientation/name/number with rotation/mirror/unit/body-style transforms, body/pin-aware hit testing, validate on `mesh_hand` and `sdr_display`
+- [ ] Real symbol fidelity and hit testing (roadmap M1): parsed rectangle/polyline/circle graphics, pin names/numbers and Reference/Value field placement/font/rotation/justify render; remaining work is arc/text graphics, full pin styling coverage and body/pin-aware hit testing, validated on `mesh_hand` and `sdr_display`
 - [ ] Core object editing (roadmap M2 / parity M2–M3): move/drag, rotate/mirror, component deletion preserving KiCad instance/source records, Reference plus general field editing, basic copy/paste/duplicate
 - [ ] Symbol placement and annotation (parity M3): symbol chooser/browser from an explicit `.kicad_sym` or project library table, placement, power symbols, annotation preserving intentional references, undoable compound placement
 - [ ] Connectivity-aware wiring (roadmap M3 / parity M4): snap wire endpoints to pins, junctions and wire endpoints; automatic junctions; wire geometry drag/edit; configurable 45°/90° modes; net highlight and connectivity inspection
 - [ ] Geometry-derived connectivity and integrated ERC (parity M4): deterministic net identity from semantic anchors, pin-conflict and connectivity rules, ERC action/markers panel/navigation, severity and exclusions
-- [ ] Hierarchy and multi-sheet support (roadmap M4): recursive child-sheet loading, hierarchy navigator and breadcrumbs, hierarchical labels and sheet pins, cross-sheet global/power connectivity, sheet settings/title block
+- [ ] Hierarchy and multi-sheet support (roadmap M4): recursive child-sheet loading, hierarchy navigator and breadcrumbs, hierarchical labels and editable/synchronized sheet pins (imported sheet-pin markers/labels already render read-only), cross-sheet global/power connectivity, sheet settings/title block
 - [ ] Buses, bus entries/members, directive labels, net/component classes and general drawing objects/text
 - [ ] Symbol Fields Table, find/search, general property dialogs, selection filters, configurable grid/snapping and keyboard workflow
 - [ ] Footprint assignment, forward/back annotation, cross-probing and ratsnest together with the PCB editor (parity M5)
@@ -519,10 +527,12 @@ controls, runs navigable DRC, inspects the stackup and footprints, creates
 named nets and adds undoable click-to-route track editing with DRC preflight.
 Board objects can be selected and nudged, footprints rotated and flipped, and
 footprints, tracks and vias deleted through the same undo history. The light
-schematic worksheet opens and saves `.kicad_sch`, selects components and
-root-sheet objects by UUID, edits existing Value/Footprint fields, places and
-deletes wires, junctions, no-connects and local/global labels, all through a
-shared bounded undo/redo history. Wire chains follow KiCad's continuous preview
+schematic worksheet opens and saves `.kicad_sch`, renders resolved library
+symbol bodies/pins, KiCad-placed Reference/Value fields, read-only child-sheet
+pin labels and zoom-scaled millimetre text, selects components and root-sheet
+objects by UUID, edits existing Value/Footprint fields, places and deletes
+wires, junctions, no-connects and local/global labels, all through a shared
+bounded undo/redo history. Wire chains follow KiCad's continuous preview
 interaction: clicks add vertices, double-click/Enter commits one edit, Backspace
 removes a vertex and Shift bypasses the grid; the No-Connect tool toggles markers. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` file interchange through `kai-cad pcb|sch|footprint|project`,
@@ -630,7 +640,7 @@ acceptance gates are in [`EDITOR_PARITY_PLAN.md`](EDITOR_PARITY_PLAN.md).
 - [x] Native GUI shell has a KiCad-style launcher/toolbars/docks, opens/saves boards, renders navigable 2D/3D views, controls grid/layers and reports navigable DRC
 - [x] GUI supports basic interactive track routing with undo/redo and DRC preflight
 - [x] GUI supports board-object selection, nudging, footprint rotation/flipping and deletion
-- [x] Studio schematic workspace opens/saves `.kicad_sch`, selects root-sheet objects, edits existing Value/Footprint fields, places/deletes wires, junctions, no-connects and local/global labels with shared undo/redo
+- [x] Studio schematic workspace opens/saves `.kicad_sch`, renders resolved symbol bodies/pins, placed fields, sheet-pin labels and zoom-scaled text, selects root-sheet objects, edits existing Value/Footprint fields, places/deletes wires, junctions, no-connects and local/global labels with shared undo/redo
 - [ ] GUI supports footprint placement from a library and complete PCB editing
 - [ ] GUI supports symbol placement, component deletion, Reference editing, full schematic editing and schematic/PCB cross-probing
 - [ ] Vulkan GPU renderer produces accelerated 2D/3D visualizations
@@ -665,9 +675,11 @@ not yet have a complete EDA workflow. Detailed interactive gap audits are in the
 [PCB editor comparison](PCB_EDITOR_COMPARISON.md); this document remains the
 canonical project-wide interoperability and delivery reference. The
 [editor parity implementation plan](EDITOR_PARITY_PLAN.md) breaks the interactive
-work into bounded increments with explicit acceptance gates. The M0 baseline and
-M1 standalone schematic selection/field/wire-editing slice are complete and
-verified; M2 symbol graphics and the planned standalone PCB-1 slice are next.
+work into bounded increments with explicit acceptance gates. The M0 baseline,
+M1 standalone schematic selection/field/wire-editing slice and the bounded
+UI-6 schematic rendering fixes (parsed field placement, sheet-pin labels and
+zoom-scaled text) are complete and verified; the remaining M2 symbol
+fidelity/hit testing and the planned standalone PCB-1 slice are next.
 This is not full KiCad parity. The current Studio shell additionally adopts
 KiCad 10's dark chrome, light schematic worksheet, exact default canvas colours,
 tool/dock layout and code-drawn vector icons. That visual alignment is not a
@@ -676,7 +688,7 @@ claim of pixel-identical widgets or complete editing workflows.
 | Area | Implemented now | Missing for parity |
 |------|-----------------|--------------------|
 | **Project model** | `core::Project` with schematic and board metadata; `PcbDesign` JSON; SQLite project/board persistence; `.kicad_pro` JSON preserved; recursive project-bundle load/save with `sym-lib-table`/`fp-lib-table` and `${KIPRJMOD}` library copying | One project document that owns schematic and board together; project manager and installed-library discovery |
-| **Schematic** | Symbols, sheets, nets, wires/labels data types; netlist generation; connectivity graph; five ERC rules; KiCad netlist export; `.kicad_sch` subset read/write with opaque source preservation; Studio Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire-chain preview/commit, Shift grid override, no-connect toggling, root-sheet object selection/deletion, existing Value/Footprint editing, shared undo/redo, pan/zoom and 1.27 mm placement | Real symbol graphics and placement; general field editing; bus drawing; annotation; symbol chooser; geometry-based connectivity and full ERC |
+| **Schematic** | Symbols, sheets, nets, wires/labels data types; netlist generation; connectivity graph; five ERC rules; KiCad netlist export; `.kicad_sch` subset read/write with opaque source preservation; Studio Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire-chain preview/commit, Shift grid override, no-connect toggling, root-sheet object selection/deletion, existing Value/Footprint editing, shared undo/redo, pan/zoom and 1.27 mm placement; first-pass resolved symbol body/pin rendering, parsed Reference/Value field placement/font/justify, read-only child-sheet sheet-pin labels and zoom-scaled millimetre text | Body/pin-aware hit testing, arc/text symbol graphics, editable sheet pins and hierarchy navigation; general field editing; bus drawing; annotation; symbol chooser; geometry-based connectivity and full ERC |
 | **PCB** | Outline geometry; layer stack validation; footprint libraries; pads, tracks, vias, copper arcs, zones, keepouts and board graphics; shape-aware DRC; single/multi-layer A* routing; push-and-shove; blind/buried vias; click-to-route track editor with undo; selection, nudging, footprint rotation/flipping and deletion | Footprint placement from a library; pad/via editing; zone editing and pouring; net classes and impedance rules; differential pairs; length matching; ratsnest; stackup editor; measurement |
 | **Manufacturing** | None | Gerber, Excellon drill, BOM, pick-and-place, 3D models and enclosure/manufacturing packages |
 | **Libraries** | KiCad `.kicad_sym` import; `.kicad_mod` import/export; KaiCad JSON footprint libraries; `sym-lib-table`/`fp-lib-table` parsing and rewriting | Symbol and footprint editors; global library discovery, versioned libraries and library management UI |
@@ -794,8 +806,11 @@ returns `PcbImport { design, warnings }`.
 #### Supported `.kicad_sch`, `.kicad_mod` and `.kicad_pro` subset
 
 - Schematic components map to `core::Component` with placement, unit, library
-  id and properties. Junctions, no-connects, wires and the four label types map
-  to the sheet model. Child sheet symbols record their file name and placement.
+  id, properties and parsed property placements (position, rotation, font size
+  and justification). Junctions, no-connects, wires and the four label types map
+  to the sheet model. Child sheet symbols record their file name, placement and
+  typed `SheetPin` entries (name, electrical type, position, rotation, font size
+  and justification); source pin nodes stay preserved for export.
 - `lib_symbols`, property effects, pin uuid blocks, instance paths, buses, text,
   images and unknown nodes are retained in `SchematicData::source` or on the
   owning component/sheet.
@@ -994,13 +1009,15 @@ find requirements, plans and historical records under `docs/`.
   0.5 mm, `Ctrl+R` rotates a footprint, `F` flips it between board sides and
   `Del` deletes it, all through the shared undo history. A second workspace
   opens/saves `.kicad_sch`, draws the supported schematic model on a pan/zoom
-  canvas, selects/deletes component placeholders and supported root-sheet objects
-  by UUID, edits existing Value/Footprint fields and places continuous wire chains,
-  junctions, no-connects and local/global labels with shared undo/redo. Wire clicks
-  add preview vertices, double-click/Enter commits one edit, Backspace removes a
-  vertex and Shift bypasses the grid; the No-Connect tool toggles existing markers.
-  Footprint placement from a library, schematic symbol graphics/placement,
-  component deletion, Reference editing and cross-probing are not implemented.
+  canvas (resolved symbol bodies/pins, parsed Reference/Value field placement,
+  read-only sheet-pin labels and zoom-scaled text), selects/deletes supported
+  root-sheet objects by UUID, edits existing Value/Footprint fields and places
+  continuous wire chains, junctions, no-connects and local/global labels with
+  shared undo/redo. Wire clicks add preview vertices, double-click/Enter commits
+  one edit, Backspace removes a vertex and Shift bypasses the grid; the
+  No-Connect tool toggles existing markers. Footprint placement from a library,
+  full symbol fidelity/placement, component deletion, Reference editing and
+  cross-probing are not implemented.
 - `kicad-parser` imports/exports the documented `.kicad_pcb` subset with
   semantic zones/fills/keepouts, copper arcs, board graphics and standard pad
   shapes, plus `.kicad_sch`, `.kicad_mod` and `.kicad_pro` interchange.
@@ -1074,8 +1091,8 @@ Add `docs/USER_GUIDE.md` covering:
 - Current limitations: the GUI supports 2D zoom/pan, grid/layer visibility,
   named-net track routing, schematic object placement and selection/nudge/rotate/
   flip/delete of existing board objects
-  but not footprint placement from a library, pad/via editing, schematic symbol
-  graphics or symbol/label placement; no Vulkan GPU backend (a headless
+  but not footprint placement from a library, pad/via editing, full schematic
+  symbol fidelity/placement or sheet-pin editing; no Vulkan GPU backend (a headless
   software renderer is available); `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/
   `.kicad_pro` file interchange with unknown-node preservation, recursive
   project bundles, semantic zones/arcs/graphics/keepouts, project DRC rules and

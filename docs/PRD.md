@@ -180,14 +180,15 @@ Appearance/Properties docks and status bars surround KiCad-palette canvases. The
 shell opens and saves `.kicad_pcb` boards, renders 2D/3D views with grid and
 copper-layer visibility controls, reports DRC with clickable location focus,
 and supports undoable named-net/click-to-route editing with DRC preflight. The
-schematic workspace opens and saves `.kicad_sch`, draws a light worksheet,
-selects/deletes supported root-sheet objects, edits existing Value/Footprint
-fields and places wires, junctions, no-connects and local/global labels through
-shared undo/redo. Continuous wire chains commit as one edit, Backspace removes
-preview vertices, Shift bypasses the grid and the No-Connect tool toggles markers.
-Footprint placement, real schematic symbol graphics/placement,
-cross-probing, manufacturing outputs and full KiCad project-file compatibility
-have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
+schematic workspace opens and saves `.kicad_sch`, draws a light worksheet with
+resolved symbol bodies/pins, placed Reference/Value fields, read-only child-sheet
+pin labels and zoom-scaled text, selects/deletes supported root-sheet objects,
+edits existing Value/Footprint fields and places wires, junctions, no-connects
+and local/global labels through shared undo/redo. Continuous wire chains commit
+as one edit, Backspace removes preview vertices, Shift bypasses the grid and the
+No-Connect tool toggles markers. Footprint placement, full schematic symbol
+fidelity and placement, editable sheet pins, cross-probing, manufacturing
+outputs and full KiCad project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper
 arcs, graphics, standard pad shapes and project DRC rules, reads and writes
 library tables, and copies project-local libraries through `project bundle`.
