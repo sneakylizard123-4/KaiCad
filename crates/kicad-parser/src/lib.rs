@@ -126,7 +126,7 @@ fn library_id(name: &str, symbols: &[Symbol]) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes())
 }
 
-fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseError> {
+pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseError> {
     let items =
         node.items().ok_or_else(|| ParseError::Syntax("symbol must be a list".to_string()))?;
     let name = items
@@ -139,27 +139,66 @@ fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseError> {
         Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("kicad-symbol|{library}|{name}").as_bytes());
 
     let mut pins = Vec::new();
-    collect_pins(node, id, &mut pins)?;
+    let mut graphics = Vec::new();
+    let mut pin_names_visible = true;
+    let mut pin_numbers_visible = true;
+    let mut pin_name_offset = core::symbol::DEFAULT_PIN_NAME_OFFSET;
+    collect_symbol_body(node, id, &mut pins, &mut graphics, &mut pin_names_visible, &mut pin_numbers_visible, &mut pin_name_offset)?;
 
     Ok(Symbol {
         id,
         name,
         pins,
         library: library.to_string(),
-        ..Symbol::default()
+        graphics,
+        pin_names_visible,
+        pin_numbers_visible,
+        pin_name_offset,
     })
 }
 
-/// Collect pin definitions, including those inside nested unit symbols.
-fn collect_pins(node: &SExpr, symbol_id: Uuid, pins: &mut Vec<Pin>) -> Result<(), ParseError> {
+/// Collect symbol graphics and pins, including nested unit/body-style symbols.
+fn collect_symbol_body(
+    node: &SExpr,
+    symbol_id: Uuid,
+    pins: &mut Vec<Pin>,
+    graphics: &mut Vec<core::symbol::SymbolGraphic>,
+    pin_names_visible: &mut bool,
+    pin_numbers_visible: &mut bool,
+    pin_name_offset: &mut f64,
+) -> Result<(), ParseError> {
     let Some(items) = node.items() else {
         return Ok(());
     };
 
     for item in items {
         match item.head() {
-            Some("pin") => pins.push(parse_pin(item, symbol_id)?),
-            Some("symbol") => collect_pins(item, symbol_id, pins)?,
+            Some("pin") => pins.push(parse_pin(item, symbol_id, pins.len())?),
+            Some("rectangle") => graphics.push(parse_symbol_rectangle(item)?),
+            Some("polyline") => graphics.push(parse_symbol_polyline(item)?),
+            Some("circle") => graphics.push(parse_symbol_circle(item)?),
+            Some("pin_names") => {
+                if item_has_flag(item, "hide") {
+                    *pin_names_visible = false;
+                }
+                if let Some(offset) = child_number(item, "offset") {
+                    *pin_name_offset = offset;
+                }
+            }
+            Some("pin_numbers") => {
+                if item_has_flag(item, "hide") {
+                    *pin_numbers_visible = false;
+                }
+            }
+            Some("symbol") => collect_symbol_body(
+                item,
+                symbol_id,
+                pins,
+                graphics,
+                pin_names_visible,
+                pin_numbers_visible,
+                pin_name_offset,
+            )?,
             _ => {}
         }
     }
@@ -167,12 +206,13 @@ fn collect_pins(node: &SExpr, symbol_id: Uuid, pins: &mut Vec<Pin>) -> Result<()
     Ok(())
 }
 
-fn parse_pin(node: &SExpr, symbol_id: Uuid) -> Result<Pin, ParseError> {
+fn parse_pin(node: &SExpr, symbol_id: Uuid, ordinal: usize) -> Result<Pin, ParseError> {
     let items = node.items().ok_or_else(|| ParseError::Syntax("pin must be a list".to_string()))?;
     let electrical = items
         .get(1)
         .and_then(SExpr::atom)
         .ok_or_else(|| ParseError::Syntax("pin is missing its electrical type".to_string()))?;
+    let graphic_style = items.get(2).and_then(SExpr::atom).unwrap_or("line");
     let number = node
         .child("number")
         .and_then(|items| items.get(1))
@@ -185,9 +225,34 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid) -> Result<Pin, ParseError> {
         .and_then(SExpr::atom)
         .unwrap_or_default()
         .to_string();
+    let length = node
+        .child("length")
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(core::symbol::DEFAULT_PIN_LENGTH);
+    let unit = child_u32(node, "unit").unwrap_or(1);
+    let body_style = child_u32(node, "convert").unwrap_or(1);
+    let visible = !item_has_flag(node, "hide");
+    let graphic = match graphic_style {
+        "line" => core::symbol::PinGraphic::Line,
+        "inverted" | "inverted_clock" | "clock" | "input_low" | "output_low" | "edge_clock_high"
+        | "clock_low" => {
+            // KiCad has more decorations; keep the electrical pin and mark unsupported
+            // decoration for non-line/inverted basics except common inverted mapping.
+            if graphic_style == "inverted" {
+                core::symbol::PinGraphic::Inverted
+            } else {
+                core::symbol::PinGraphic::Unsupported(graphic_style.to_string())
+            }
+        }
+        other => core::symbol::PinGraphic::Unsupported(other.to_string()),
+    };
 
-    let id =
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("kicad-pin|{symbol_id}|{number}").as_bytes());
+    let id = Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        format!("kicad-pin|{symbol_id}|{number}|{ordinal}").as_bytes(),
+    );
 
     Ok(Pin {
         id,
@@ -196,8 +261,118 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid) -> Result<Pin, ParseError> {
         electrical_type: pin_type(electrical),
         position: pin_position(node)?,
         direction: pin_direction(electrical),
-        ..Pin::default()
+        length,
+        unit,
+        body_style,
+        graphic,
+        visible,
+        source_ordinal: ordinal,
     })
+}
+
+fn parse_symbol_rectangle(node: &SExpr) -> Result<core::symbol::SymbolGraphic, ParseError> {
+    let start = parse_xy_child(node, "start")?;
+    let end = parse_xy_child(node, "end")?;
+    let style = parse_graphic_style(node);
+    Ok(core::symbol::SymbolGraphic::Rectangle { start, end, style })
+}
+
+fn parse_symbol_circle(node: &SExpr) -> Result<core::symbol::SymbolGraphic, ParseError> {
+    let center = parse_xy_child(node, "center")?;
+    let radius = node
+        .child("radius")
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<f64>().ok())
+        .ok_or_else(|| ParseError::Syntax("circle is missing radius".to_string()))?;
+    let style = parse_graphic_style(node);
+    Ok(core::symbol::SymbolGraphic::Circle { center, radius, style })
+}
+
+fn parse_symbol_polyline(node: &SExpr) -> Result<core::symbol::SymbolGraphic, ParseError> {
+    let pts = node
+        .child("pts")
+        .ok_or_else(|| ParseError::Syntax("polyline is missing pts".to_string()))?;
+    let mut points = Vec::new();
+    for point in pts.iter().skip(1) {
+        if point.head() != Some("xy") {
+            continue;
+        }
+        let values = point.items().unwrap_or_default();
+        points.push(core::Point::new(
+            parse_number_at(values, 1, "polyline x")?,
+            parse_number_at(values, 2, "polyline y")?,
+        ));
+    }
+    let style = parse_graphic_style(node);
+    Ok(core::symbol::SymbolGraphic::Polyline { points, style })
+}
+
+fn parse_graphic_style(node: &SExpr) -> core::symbol::SymbolGraphicStyle {
+    let stroke_width = node
+        .child("stroke")
+        .and_then(|stroke| child_list(stroke, "width"))
+        .and_then(|width| width.get(1))
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(core::symbol::DEFAULT_SYMBOL_STROKE_WIDTH);
+    let fill = node
+        .child("fill")
+        .and_then(|fill| child_list(fill, "type"))
+        .and_then(|kind| kind.get(1))
+        .and_then(SExpr::atom)
+        .map(|kind| match kind {
+            "outline" => core::symbol::SymbolFill::Outline,
+            "background" => core::symbol::SymbolFill::Background,
+            _ => core::symbol::SymbolFill::None,
+        })
+        .unwrap_or(core::symbol::SymbolFill::None);
+    core::symbol::SymbolGraphicStyle {
+        unit: child_u32(node, "unit").unwrap_or(1),
+        body_style: child_u32(node, "convert").unwrap_or(1),
+        stroke_width,
+        fill,
+    }
+}
+
+fn parse_xy_child(node: &SExpr, name: &str) -> Result<core::Point, ParseError> {
+    let child = node
+        .child(name)
+        .ok_or_else(|| ParseError::Syntax(format!("{name} is missing")))?;
+    Ok(core::Point::new(parse_number_at(child, 1, name)?, parse_number_at(child, 2, name)?))
+}
+
+fn item_has_flag(node: &SExpr, flag: &str) -> bool {
+    node.items().is_some_and(|items| items.iter().any(|item| item.atom() == Some(flag)))
+}
+
+fn child_u32(node: &SExpr, name: &str) -> Option<u32> {
+    node.child(name)?.get(1)?.atom()?.parse::<u32>().ok()
+}
+
+fn child_number(node: &SExpr, name: &str) -> Option<f64> {
+    node.child(name)?.get(1)?.atom()?.parse::<f64>().ok()
+}
+
+fn child_list<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> {
+    items.iter().find_map(|item| {
+        let items = item.items()?;
+        (items.first()?.atom()? == name).then_some(items)
+    })
+}
+
+fn parse_number_at(items: &[SExpr], index: usize, field: &str) -> Result<f64, ParseError> {
+    let value = items
+        .get(index)
+        .and_then(SExpr::atom)
+        .ok_or_else(|| ParseError::Syntax(format!("{field} is missing")))?;
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| ParseError::Syntax(format!("invalid {field} '{value}'")))?;
+    if !parsed.is_finite() {
+        return Err(ParseError::Unsupported(format!("{field} must be finite")));
+    }
+    Ok(parsed)
 }
 
 /// Parse a pin's `(at x y angle)` position in KiCad symbol space.

@@ -1,6 +1,6 @@
 //! KiCad drawing-sheet and millimetre-based schematic canvas primitives.
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke};
 
 use crate::schematic::{
     SCHEMATIC_PAGE_HEIGHT, SCHEMATIC_PAGE_WIDTH, SchematicTransform, WIRE_GRID,
@@ -27,7 +27,7 @@ pub(crate) struct WorksheetInfo<'a> {
 
 pub(crate) fn point(transform: &SchematicTransform, x: f64, y: f64) -> Pos2 {
     let [x, y] = transform.schematic_to_screen(x, y);
-    Pos2::new(x, y)
+    Pos2::new(x as f32, y as f32)
 }
 
 pub(crate) fn mm(transform: &SchematicTransform, value: f64) -> f32 {
@@ -58,15 +58,17 @@ pub(crate) fn draw_grid(
     if pitch_px < 10.0 {
         return;
     }
-    let left = transform.screen_to_schematic(viewport.left(), viewport.top());
-    let right = transform.screen_to_schematic(viewport.right(), viewport.bottom());
-    let start_x = (left[0] / WIRE_GRID).floor() * WIRE_GRID;
-    let start_y = (left[1] / WIRE_GRID).floor() * WIRE_GRID;
+    let left = transform.screen_to_schematic(viewport.left() as f64, viewport.top() as f64);
+    let right = transform.screen_to_schematic(viewport.right() as f64, viewport.bottom() as f64);
+    let (min_x, max_x) = (left[0].min(right[0]), left[0].max(right[0]));
+    let (min_y, max_y) = (left[1].min(right[1]), left[1].max(right[1]));
+    let start_x = (min_x / WIRE_GRID).floor() * WIRE_GRID;
+    let start_y = (min_y / WIRE_GRID).floor() * WIRE_GRID;
     let mut painted = 0_usize;
     let mut x = start_x;
-    while x <= right[0] && painted < 4_000 {
+    while x <= max_x && painted < 4_000 {
         let mut y = start_y;
-        while y <= right[1] && painted < 4_000 {
+        while y <= max_y && painted < 4_000 {
             painter.circle_filled(point(transform, x, y), 0.7, theme::schematic::GRID);
             painted += 1;
             y += WIRE_GRID;
@@ -192,8 +194,8 @@ fn draw_title_block(
     line([26.0, 8.5], [26.0, 2.0]);
 
     let font = text_size(transform, 1.5);
-    let text = |x: f64, y: f64, value: String, rich: RichText| {
-        painter.text(at(x, y), Align2::LEFT_BOTTOM, rich.text(value), font.clone(), color);
+    let text = |x: f64, y: f64, value: String, _rich: RichText| {
+        painter.text(at(x, y), Align2::LEFT_BOTTOM, value, font.clone(), color);
     };
     text(87.0, 6.9, format!("Date: {}", info.date), RichText::new(""));
     text(109.0, 4.1, "KaiCad 0.1".to_string(), RichText::new(""));
@@ -224,14 +226,14 @@ mod tests {
 
     #[test]
     fn default_a4_worksheet_renders_without_a_native_window() {
-        let data = SchematicData::new("canvas-test");
-        let transform = SchematicTransform::for_view(&data, 900.0, 650.0, None).expect("transform");
+        let data = SchematicData { sheets: vec![core::sheet::Sheet { id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"canvas-test"), name: "Root".to_string(), ..Default::default() }], ..Default::default() };
+        let transform = SchematicTransform::for_view(&data, 900.0, 650.0, renderer::BoardView::default()).expect("transform");
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let painter = ui.painter();
                 draw_worksheet(
-                    painter,
+                    &painter,
                     &transform,
                     WorksheetInfo {
                         title: "Demo",

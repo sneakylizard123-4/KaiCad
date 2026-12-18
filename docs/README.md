@@ -31,6 +31,8 @@ known limitations are documented explicitly in each guide.
 - [Editor parity implementation plan](EDITOR_PARITY_PLAN.md) — proposed
   vertical-slice sequence, dependencies and acceptance gates for closing the
   schematic/PCB editing and project-workflow gaps.
+- [Schematic editor porting roadmap](SCHEMATIC_EDITOR_ROADMAP.md) — schematic-only
+  porting sequence, milestones, fixture validation targets and acceptance gates.
 - [Next agent prompt](NEXT_AGENT_PROMPT.md) — the active Week 16 foundation
   release-readiness brief.
 

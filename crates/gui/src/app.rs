@@ -19,6 +19,7 @@ use crate::editor::{
 };
 use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
+use crate::schematic_ui::{SchematicAction, SchematicAssets, SchematicIcon};
 use crate::schematic::{
     NoConnectClick, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSelection, SchematicTool,
     SchematicTransform, WIRE_GRID, WireClick,
@@ -71,7 +72,6 @@ pub enum StudioTool {
 /// Top-level document shown in Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioMode {
-    Board,
     Schematic,
 }
 
@@ -962,6 +962,7 @@ pub struct StudioApp {
     recent_projects: RecentProjects,
     recent_projects_path: Option<PathBuf>,
     launcher_assets: LauncherAssets,
+    schematic_assets: SchematicAssets,
     launcher_notice: Notice,
     layer_visibility: LayerVisibility,
     grid: GridSetting,
@@ -994,7 +995,7 @@ impl StudioApp {
         configure_style(ctx);
         let mut app = Self {
             state: StudioState::new_demo(),
-            mode: StudioMode::Board,
+            mode: StudioMode::Schematic,
             schematic: Some(SchematicDocument::demo()),
             schematic_path_input: String::new(),
             schematic_notice: Notice::info(
@@ -1014,6 +1015,7 @@ impl StudioApp {
             recent_projects: RecentProjects::default(),
             recent_projects_path: None,
             launcher_assets: LauncherAssets::load(ctx),
+            schematic_assets: SchematicAssets::load(ctx),
             launcher_notice: Notice::info(""),
             layer_visibility: LayerVisibility::default(),
             grid: GridSetting::default(),
@@ -1028,7 +1030,12 @@ impl StudioApp {
             if is_schematic_path(&path) {
                 app.open_schematic(path);
             } else {
-                app.open_board(path);
+                app.schematic_notice = Notice::error(format!(
+                    "PCB editor is not available in this build. Open a .kicad_sch file instead: {}",
+                    path.display()
+                ));
+                app.launcher_visible = true;
+                app.editor_started = false;
             }
         }
         app
@@ -1147,7 +1154,6 @@ impl StudioApp {
             }
             LauncherAction::Redraw => ctx.request_repaint(),
             LauncherAction::Launch(LauncherTool::Schematic) => self.new_schematic(),
-            LauncherAction::Launch(LauncherTool::Pcb) => self.new_board(),
             LauncherAction::Launch(tool) => {
                 self.launcher_notice =
                     Notice::info(format!("{} is not implemented in KaiCad.", tool.title()));
@@ -1160,32 +1166,19 @@ impl StudioApp {
     }
 
     fn new_board(&mut self) {
-        self.state.reset_blank();
-        self.sync_board_workspace();
-        self.path_input.clear();
-        self.mode = StudioMode::Board;
+        self.schematic_notice = Notice::error("PCB editor is not available in this build. Use the schematic editor.");
+        self.mode = StudioMode::Schematic;
         self.launch_editor();
     }
 
     fn new_demo_board(&mut self) {
-        self.state.reset_demo();
-        self.sync_board_workspace();
-        self.path_input.clear();
-        self.mode = StudioMode::Board;
-        self.launch_editor();
+        self.new_board();
     }
 
-    fn open_board(&mut self, path: PathBuf) {
-        self.path_input = path.display().to_string();
-        let opened = self.state.open_path(&path).is_ok();
-        self.mode = StudioMode::Board;
-        if opened {
-            self.sync_board_workspace();
-            self.recent_documents.remember(LauncherDocumentKind::Board, &path);
-            self.launch_editor();
-        } else if !self.launcher_visible {
-            self.editor_started = true;
-        }
+    fn open_board(&mut self, _path: PathBuf) {
+        self.schematic_notice = Notice::error("PCB editor is not available in this build. Open a .kicad_sch schematic instead.");
+        self.mode = StudioMode::Schematic;
+        self.launcher_visible = true;
     }
 
     fn new_schematic(&mut self) {
@@ -1438,21 +1431,6 @@ impl StudioApp {
             }
         }
 
-        if self.mode == StudioMode::Board
-            && !typing
-            && self.file_dialog.is_none()
-            && ctx.input(|input| input.key_pressed(egui::Key::R) && !input.modifiers.command)
-        {
-            let tool = if self.state.tool() == StudioTool::Route {
-                StudioTool::Inspect
-            } else if self.state.view() == ViewMode::TwoD {
-                StudioTool::Route
-            } else {
-                self.state.set_status("Switch to the 2D view to route tracks.", NoticeKind::Error);
-                self.state.tool()
-            };
-            self.state.set_tool(tool);
-        }
 
         if self.mode == StudioMode::Schematic && !typing && self.file_dialog.is_none() {
             let (select, wire, junction, no_connect, local_label, global_label, delete) = ctx
@@ -1509,54 +1487,6 @@ impl StudioApp {
             }
         }
 
-        if self.mode == StudioMode::Board
-            && !typing
-            && self.file_dialog.is_none()
-            && self.state.tool() == StudioTool::Inspect
-        {
-            let (delete, rotate, flip) = ctx.input(|input| {
-                (
-                    input.key_pressed(egui::Key::Delete),
-                    input.key_pressed(egui::Key::R) && input.modifiers.command,
-                    input.key_pressed(egui::Key::F),
-                )
-            });
-            if delete {
-                self.state.delete_selection();
-            }
-            if rotate {
-                self.state.rotate_selection(1);
-            }
-            if flip {
-                self.state.flip_selection();
-            }
-
-            let (left, right, up, down) = ctx.input(|input| {
-                (
-                    input.key_pressed(egui::Key::ArrowLeft),
-                    input.key_pressed(egui::Key::ArrowRight),
-                    input.key_pressed(egui::Key::ArrowUp),
-                    input.key_pressed(egui::Key::ArrowDown),
-                )
-            });
-            let mut dx = 0.0;
-            let mut dy = 0.0;
-            if left {
-                dx -= MOVE_GRID;
-            }
-            if right {
-                dx += MOVE_GRID;
-            }
-            if up {
-                dy += MOVE_GRID;
-            }
-            if down {
-                dy -= MOVE_GRID;
-            }
-            if dx != 0.0 || dy != 0.0 {
-                self.state.nudge_selection(dx, dy);
-            }
-        }
 
         if !typing && self.file_dialog.is_none() {
             let (zoom_in, zoom_out, fit) = ctx.input(|input| {
@@ -1581,12 +1511,6 @@ impl StudioApp {
             }
         }
 
-        if self.mode == StudioMode::Board
-            && !typing
-            && ctx.input(|input| input.key_pressed(egui::Key::F5))
-        {
-            self.state.run_drc_checks();
-        }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.file_dialog.is_some() {
                 self.file_dialog = None;
@@ -1609,12 +1533,6 @@ impl StudioApp {
                 }
                 self.clear_schematic_property_editor();
                 self.schematic_notice = Notice::info("Schematic selection cleared.");
-            } else if self.mode == StudioMode::Board
-                && self.state.editor().pending_start().is_some()
-            {
-                self.state.cancel_route();
-            } else if self.mode == StudioMode::Board && self.state.selection().is_some() {
-                self.state.clear_selection();
             }
         }
 
@@ -1866,25 +1784,6 @@ impl StudioApp {
         egui::TopBottomPanel::top("kaicad-menu").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("New board").clicked() {
-                        self.new_board();
-                    }
-                    if ui.button("New demo board").clicked() {
-                        self.new_demo_board();
-                    }
-                    if ui.button("Open board…").clicked() {
-                        self.open_dialog();
-                    }
-                    if ui
-                        .add_enabled(self.state.path().is_some(), egui::Button::new("Save board"))
-                        .clicked()
-                    {
-                        self.save_current();
-                    }
-                    if ui.button("Save board as…").clicked() {
-                        self.open_save_dialog();
-                    }
-                    ui.separator();
                     if ui.button("New schematic").clicked() {
                         self.new_schematic();
                     }
@@ -2007,53 +1906,15 @@ impl StudioApp {
                     }
                 });
                 ui.menu_button("View", |ui| {
-                    if ui
-                        .selectable_label(self.mode == StudioMode::Board, "Board document")
-                        .clicked()
-                    {
-                        self.mode = StudioMode::Board;
-                    }
-                    let has_schematic = self.schematic.is_some();
-                    ui.add_enabled_ui(has_schematic, |ui| {
-                        if ui
-                            .selectable_label(
-                                self.mode == StudioMode::Schematic,
-                                "Schematic document",
-                            )
-                            .clicked()
-                        {
-                            self.mode = StudioMode::Schematic;
-                        }
-                    });
+                    ui.label(RichText::new("Schematic editor").strong());
                     ui.separator();
-                    let board_mode = self.mode == StudioMode::Board;
-                    ui.add_enabled_ui(board_mode, |ui| {
-                        if ui
-                            .selectable_label(self.state.view() == ViewMode::TwoD, "2D top view")
-                            .clicked()
-                        {
-                            self.state.set_view(ViewMode::TwoD);
-                        }
-                        if ui
-                            .selectable_label(
-                                self.state.view() == ViewMode::ThreeD,
-                                "3D perspective",
-                            )
-                            .clicked()
-                        {
-                            self.state.set_view(ViewMode::ThreeD);
-                        }
-                    });
-                    ui.separator();
-                    let zoomable =
-                        self.mode == StudioMode::Schematic || self.state.view() == ViewMode::TwoD;
-                    if ui.add_enabled(zoomable, egui::Button::new("Zoom in (+)")).clicked() {
+                    if ui.button("Zoom in (+)").clicked() {
                         self.zoom_active(ZOOM_STEP);
                     }
-                    if ui.add_enabled(zoomable, egui::Button::new("Zoom out (-)")).clicked() {
+                    if ui.button("Zoom out (-)").clicked() {
                         self.zoom_active(1.0 / ZOOM_STEP);
                     }
-                    if ui.add_enabled(zoomable, egui::Button::new("Fit (0)")).clicked() {
+                    if ui.button("Fit (0)").clicked() {
                         self.fit_active();
                     }
                 });
@@ -2087,9 +1948,7 @@ impl StudioApp {
                         self.show_dock = true;
                     }
                     if ui.button("Clear selection").clicked() {
-                        if self.mode == StudioMode::Board {
-                            self.state.clear_selection();
-                        } else if let Some(document) = self.schematic.as_mut() {
+                        if let Some(document) = self.schematic.as_mut() {
                             document.clear_selection();
                         }
                     }
@@ -2156,146 +2015,124 @@ impl StudioApp {
     }
 
     fn editor_toolbar(&mut self, ctx: &egui::Context) {
+        self.schematic_top_toolbar(ctx);
+    }
+
+    fn schematic_action_enabled(&self, action: SchematicAction) -> bool {
+        let meta = action.metadata();
+        if !meta.supported { return false; }
+        let (can_undo, can_redo, pending) = self.schematic.as_ref().map(|d| (d.can_undo(), d.can_redo(), d.pending_points().len())).unwrap_or((false,false,0));
+        match action {
+            SchematicAction::Undo => can_undo || pending > 1,
+            SchematicAction::Redo => can_redo,
+            SchematicAction::Save => true,
+            SchematicAction::New | SchematicAction::Open | SchematicAction::ZoomIn | SchematicAction::ZoomOut | SchematicAction::ZoomToFit | SchematicAction::ZoomToAllObjects | SchematicAction::ShowGrid | SchematicAction::Mils | SchematicAction::Millimeters | SchematicAction::DrawWires | SchematicAction::PlaceJunctions | SchematicAction::PlaceNoConnectFlags | SchematicAction::PlaceNetLabels | SchematicAction::PlaceGlobalLabels | SchematicAction::RectangleSelection | SchematicAction::Properties | SchematicAction::EditValue | SchematicAction::Finish | SchematicAction::Refresh => true,
+            _ => meta.supported,
+        }
+    }
+
+    fn schematic_action_selected(&self, action: SchematicAction) -> bool {
+        let tool = self.schematic.as_ref().map(SchematicDocument::tool).unwrap_or(SchematicTool::Select);
+        match action {
+            SchematicAction::ShowGrid => self.grid.visible,
+            SchematicAction::Properties => self.show_dock,
+            SchematicAction::RectangleSelection => tool == SchematicTool::Select,
+            SchematicAction::DrawWires => tool == SchematicTool::Wire,
+            SchematicAction::PlaceJunctions => tool == SchematicTool::Junction,
+            SchematicAction::PlaceNoConnectFlags => tool == SchematicTool::NoConnect,
+            SchematicAction::PlaceNetLabels => tool == SchematicTool::LocalLabel,
+            SchematicAction::PlaceGlobalLabels => tool == SchematicTool::GlobalLabel,
+            SchematicAction::Millimeters => self.units == Units::Millimetres,
+            SchematicAction::Mils => self.units == Units::Mils,
+            _ => false,
+        }
+    }
+
+    fn run_schematic_action(&mut self, action: SchematicAction) {
+        match action {
+            SchematicAction::New => self.new_schematic(),
+            SchematicAction::Open => self.open_schematic_dialog(),
+            SchematicAction::Save => self.save_schematic_current(),
+            SchematicAction::Undo => {
+                let pending = self.schematic.as_ref().map_or(0, |d| d.pending_points().len());
+                if pending > 1 { self.undo_schematic_wire_point(); } else { self.undo_schematic(); }
+            }
+            SchematicAction::Redo => self.redo_schematic(),
+            SchematicAction::Refresh => self.schematic_notice = Notice::info("Schematic refreshed."),
+            SchematicAction::ZoomIn => self.zoom_active(SCHEMATIC_ZOOM_STEP),
+            SchematicAction::ZoomOut => self.zoom_active(1.0 / SCHEMATIC_ZOOM_STEP),
+            SchematicAction::ZoomToFit | SchematicAction::ZoomToAllObjects => self.fit_active(),
+            SchematicAction::ShowGrid => self.grid.visible = !self.grid.visible,
+            SchematicAction::Millimeters => self.units = Units::Millimetres,
+            SchematicAction::Mils => self.units = Units::Mils,
+            SchematicAction::RectangleSelection => self.set_schematic_tool(SchematicTool::Select),
+            SchematicAction::DrawWires => self.set_schematic_tool(SchematicTool::Wire),
+            SchematicAction::PlaceJunctions => self.set_schematic_tool(SchematicTool::Junction),
+            SchematicAction::PlaceNoConnectFlags => self.set_schematic_tool(SchematicTool::NoConnect),
+            SchematicAction::PlaceNetLabels => self.set_schematic_tool(SchematicTool::LocalLabel),
+            SchematicAction::PlaceGlobalLabels => self.set_schematic_tool(SchematicTool::GlobalLabel),
+            SchematicAction::Properties => { self.show_dock = !self.show_dock; self.dock_tab = DockTab::Properties; }
+            SchematicAction::EditValue => {
+                if self.schematic.as_ref().and_then(SchematicDocument::selected_component).is_some() {
+                    self.schematic_notice = Notice::info("Edit Value/Footprint in Properties.");
+                    self.show_dock = true; self.dock_tab = DockTab::Properties;
+                } else {
+                    self.schematic_notice = Notice::error("Select a component to edit its value.");
+                }
+            }
+            SchematicAction::Finish => {
+                if self.schematic.as_ref().is_some_and(|d| d.pending_points().len() > 0) { self.finish_schematic_wire(); }
+            }
+            SchematicAction::SwitchToPcbEditor => {
+                self.schematic_notice = Notice::error("PCB editor is not available in this build (schematic-only port).");
+            }
+            _ => {
+                self.schematic_notice = Notice::info(format!("{} is not implemented in KaiCad yet.", action.metadata().label));
+            }
+        }
+    }
+
+    fn schematic_top_toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("kicad-main-toolbar").frame(theme::toolbar_frame()).show(
             ctx,
             |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if icons::button(ui, icons::Icon::Home, "Project manager").clicked() {
                         self.show_launcher();
                     }
-                    if icons::button(ui, icons::Icon::NewProject, "New document").clicked() {
-                        if self.mode == StudioMode::Schematic {
-                            self.new_schematic();
-                        } else {
-                            self.new_board();
-                        }
-                    }
-                    if icons::button(ui, icons::Icon::OpenProject, "Open… (Ctrl+O)").clicked() {
-                        if self.mode == StudioMode::Schematic {
-                            self.open_schematic_dialog();
-                        } else {
-                            self.open_dialog();
-                        }
-                    }
-                    if icons::button(ui, icons::Icon::Save, "Save (Ctrl+S)").clicked() {
-                        if self.mode == StudioMode::Schematic {
-                            self.save_schematic_current();
-                        } else {
-                            self.save_current();
-                        }
-                    }
                     ui.separator();
-                    let (can_undo, can_redo, pending_wire_vertices) =
-                        if self.mode == StudioMode::Schematic {
-                            (
-                                self.schematic.as_ref().is_some_and(SchematicDocument::can_undo),
-                                self.schematic.as_ref().is_some_and(SchematicDocument::can_redo),
-                                self.schematic
-                                    .as_ref()
-                                    .map_or(0, |document| document.pending_points().len()),
-                            )
-                        } else {
-                            (self.state.editor().can_undo(), self.state.editor().can_redo(), 0)
-                        };
-                    if ui
-                        .add_enabled(
-                            can_undo || pending_wire_vertices > 1,
-                            icons::IconButton::new(icons::Icon::Undo, "Undo (Ctrl+Z)"),
-                        )
-                        .clicked()
-                    {
-                        if pending_wire_vertices > 1 {
-                            self.undo_schematic_wire_point();
-                        } else if self.mode == StudioMode::Schematic {
-                            self.undo_schematic();
-                        } else {
-                            self.state.undo_edit();
+                    for entry in crate::schematic_ui::TOP_TOOLBAR {
+                        match *entry {
+                            crate::schematic_ui::ToolbarEntry::Action(action) => {
+                                let enabled = self.schematic_action_enabled(action);
+                                let selected = self.schematic_action_selected(action);
+                                if self.schematic_assets.action_button(ui, action, enabled, selected).clicked() {
+                                    self.run_schematic_action(action);
+                                }
+                            }
+                            crate::schematic_ui::ToolbarEntry::Separator => { ui.separator(); }
+                            crate::schematic_ui::ToolbarEntry::Group(group) => {
+                                for action in group.actions {
+                                    let enabled = self.schematic_action_enabled(*action);
+                                    let selected = self.schematic_action_selected(*action);
+                                    if self.schematic_assets.action_button(ui, *action, enabled, selected).clicked() {
+                                        self.run_schematic_action(*action);
+                                    }
+                                }
+                            }
+                            crate::schematic_ui::ToolbarEntry::Control(control) => {
+                                let _ = ui.add_enabled(false, egui::Button::new(control.label()).small());
+                            }
                         }
-                    }
-                    if ui
-                        .add_enabled(
-                            can_redo,
-                            icons::IconButton::new(icons::Icon::Redo, "Redo (Ctrl+Y)"),
-                        )
-                        .clicked()
-                    {
-                        if self.mode == StudioMode::Schematic {
-                            self.redo_schematic();
-                        } else {
-                            self.state.redo_edit();
-                        }
-                    }
-                    ui.separator();
-                    if icons::button(ui, icons::Icon::ZoomOut, "Zoom out (-)").clicked() {
-                        self.zoom_active(1.0 / ZOOM_STEP);
-                    }
-                    if icons::button(ui, icons::Icon::ZoomIn, "Zoom in (+)").clicked() {
-                        self.zoom_active(ZOOM_STEP);
-                    }
-                    if icons::button(ui, icons::Icon::ZoomFit, "Fit page (0)").clicked() {
-                        self.fit_active();
-                    }
-                    if icons::selectable_button(
-                        ui,
-                        icons::Icon::Grid,
-                        "Show canvas grid",
-                        self.grid.visible,
-                    )
-                    .clicked()
-                    {
-                        self.grid.visible = !self.grid.visible;
-                    }
-                    ui.separator();
-                    if self.mode == StudioMode::Board
-                        && icons::button(ui, icons::Icon::Drc, "Run design rules checker (F5)")
-                            .clicked()
-                    {
-                        self.state.run_drc_checks();
-                        self.dock_tab = DockTab::Properties;
-                        self.show_dock = true;
-                    }
-                    if icons::selectable_button(
-                        ui,
-                        icons::Icon::Properties,
-                        "Show/hide right-hand dock",
-                        self.show_dock,
-                    )
-                    .clicked()
-                    {
-                        self.show_dock = !self.show_dock;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let name = if self.mode == StudioMode::Schematic {
-                            self.schematic
-                                .as_ref()
-                                .and_then(SchematicDocument::path)
-                                .and_then(Path::file_name)
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "Untitled schematic".to_string())
-                        } else {
-                            self.state.display_name().to_string()
-                        };
+                        let name = self.schematic
+                            .as_ref()
+                            .and_then(SchematicDocument::path)
+                            .and_then(Path::file_name)
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Untitled schematic".to_string());
                         ui.label(RichText::new(name).color(theme::TEXT_MUTED).small());
-                        if icons::selectable_button(
-                            ui,
-                            icons::Icon::Schematic,
-                            "Schematic editor",
-                            self.mode == StudioMode::Schematic,
-                        )
-                        .clicked()
-                        {
-                            self.mode = StudioMode::Schematic;
-                        }
-                        if icons::selectable_button(
-                            ui,
-                            icons::Icon::Board,
-                            "PCB editor",
-                            self.mode == StudioMode::Board,
-                        )
-                        .clicked()
-                        {
-                            self.mode = StudioMode::Board;
-                        }
                     });
                 });
             },
@@ -2630,95 +2467,31 @@ impl StudioApp {
     fn left_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("kicad-tool-palette")
             .resizable(false)
-            .exact_width(34.0)
+            .exact_width(40.0)
             .frame(theme::toolbar_frame())
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(2.0);
-                    if self.mode == StudioMode::Schematic {
-                        let active = self
-                            .schematic
-                            .as_ref()
-                            .map(SchematicDocument::tool)
-                            .unwrap_or(SchematicTool::Select);
-                        for (tool, icon, tooltip) in [
-                            (SchematicTool::Select, icons::Icon::Cursor, "Select (V)"),
-                            (SchematicTool::Wire, icons::Icon::Wire, "Draw wires (W)"),
-                            (SchematicTool::Junction, icons::Icon::Junction, "Place junction (J)"),
-                            (
-                                SchematicTool::NoConnect,
-                                icons::Icon::NoConnect,
-                                "Place no-connect flag (Q)",
-                            ),
-                            (
-                                SchematicTool::LocalLabel,
-                                icons::Icon::Label,
-                                "Place local label (L)",
-                            ),
-                            (
-                                SchematicTool::GlobalLabel,
-                                icons::Icon::GlobalLabel,
-                                "Place global label (G)",
-                            ),
-                        ] {
-                            if icons::selectable_button(ui, icon, tooltip, active == tool).clicked()
-                            {
-                                self.set_schematic_tool(tool);
+                    for entry in crate::schematic_ui::LEFT_TOOLBAR {
+                        match *entry {
+                            crate::schematic_ui::ToolbarEntry::Action(action) => {
+                                let enabled = self.schematic_action_enabled(action);
+                                let selected = self.schematic_action_selected(action);
+                                if self.schematic_assets.action_button(ui, action, enabled, selected).clicked() {
+                                    self.run_schematic_action(action);
+                                }
                             }
-                        }
-                    } else {
-                        if icons::selectable_button(
-                            ui,
-                            icons::Icon::Cursor,
-                            "Select (Esc)",
-                            self.state.tool() == StudioTool::Inspect,
-                        )
-                        .clicked()
-                        {
-                            self.state.set_tool(StudioTool::Inspect);
-                        }
-                        if icons::selectable_button(
-                            ui,
-                            icons::Icon::Tracks,
-                            "Route tracks (R)",
-                            self.state.tool() == StudioTool::Route,
-                        )
-                        .clicked()
-                        {
-                            self.state.set_view(ViewMode::TwoD);
-                            self.state.set_tool(StudioTool::Route);
-                        }
-                        ui.separator();
-                        if icons::button(
-                            ui,
-                            icons::Icon::RotateLeft,
-                            "Rotate selection counter-clockwise",
-                        )
-                        .clicked()
-                        {
-                            self.state.rotate_selection(-1);
-                        }
-                        if icons::button(ui, icons::Icon::RotateRight, "Rotate selection clockwise")
-                            .clicked()
-                        {
-                            self.state.rotate_selection(1);
-                        }
-                        if icons::button(ui, icons::Icon::Flip, "Flip selected footprint (F)")
-                            .clicked()
-                        {
-                            self.state.flip_selection();
-                        }
-                        if icons::button(ui, icons::Icon::Delete, "Delete selection (Delete)")
-                            .clicked()
-                        {
-                            self.state.delete_selection();
-                        }
-                    }
-                    ui.separator();
-                    if icons::button(ui, icons::Icon::Ruler, "Cycle grid pitch").clicked() {
-                        self.grid.next();
-                        if self.mode == StudioMode::Board {
-                            self.state.set_route_grid(self.grid.pitch_mm);
+                            crate::schematic_ui::ToolbarEntry::Separator => { ui.separator(); }
+                            crate::schematic_ui::ToolbarEntry::Group(group) => {
+                                for action in group.actions {
+                                    let enabled = self.schematic_action_enabled(*action);
+                                    let selected = self.schematic_action_selected(*action);
+                                    if self.schematic_assets.action_button(ui, *action, enabled, selected).clicked() {
+                                        self.run_schematic_action(*action);
+                                    }
+                                }
+                            }
+                            crate::schematic_ui::ToolbarEntry::Control(_) => {}
                         }
                     }
                 });
@@ -3406,6 +3179,39 @@ impl StudioApp {
     }
 
     fn right_panel(&mut self, ctx: &egui::Context) {
+        // Native right toolbar (schematic tools)
+        egui::SidePanel::right("kicad-right-toolbar")
+            .resizable(false)
+            .exact_width(40.0)
+            .frame(theme::toolbar_frame())
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(2.0);
+                    for entry in crate::schematic_ui::RIGHT_TOOLBAR {
+                        match *entry {
+                            crate::schematic_ui::ToolbarEntry::Action(action) => {
+                                let enabled = self.schematic_action_enabled(action);
+                                let selected = self.schematic_action_selected(action);
+                                if self.schematic_assets.action_button(ui, action, enabled, selected).clicked() {
+                                    self.run_schematic_action(action);
+                                }
+                            }
+                            crate::schematic_ui::ToolbarEntry::Separator => { ui.separator(); }
+                            crate::schematic_ui::ToolbarEntry::Group(group) => {
+                                for action in group.actions {
+                                    let enabled = self.schematic_action_enabled(*action);
+                                    let selected = self.schematic_action_selected(*action);
+                                    if self.schematic_assets.action_button(ui, *action, enabled, selected).clicked() {
+                                        self.run_schematic_action(*action);
+                                    }
+                                }
+                            }
+                            crate::schematic_ui::ToolbarEntry::Control(_) => {}
+                        }
+                    }
+                });
+            });
+
         if !self.show_dock {
             return;
         }
@@ -3422,21 +3228,11 @@ impl StudioApp {
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     match self.dock_tab {
-                        DockTab::Appearance => {
-                            if self.mode == StudioMode::Schematic {
-                                self.schematic_appearance(ui);
-                            } else {
-                                self.board_appearance(ui);
-                            }
-                        }
+                        DockTab::Appearance => self.schematic_appearance(ui),
                         DockTab::Properties => {
-                            if self.mode == StudioMode::Schematic {
-                                self.schematic_inspector(ui);
-                                ui.separator();
-                                self.schematic_components(ui);
-                            } else {
-                                self.board_properties(ui);
-                            }
+                            self.schematic_inspector(ui);
+                            ui.separator();
+                            self.schematic_components(ui);
                         }
                     }
                     ui.add_space(12.0);
@@ -3621,215 +3417,7 @@ impl StudioApp {
     }
 
     fn central_panel(&mut self, ctx: &egui::Context) {
-        if self.mode == StudioMode::Schematic {
-            self.schematic_canvas(ctx);
-            return;
-        }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let available = ui.available_size();
-            if available.x < 2.0 || available.y < 2.0 {
-                return;
-            }
-
-            let view = self.state.view();
-            let revision = self.state.revision();
-            let mut board_view = self.state.board_view();
-            board_view.visible_layers =
-                self.layer_visibility.visible_layers(self.state.design().copper_layer_ids());
-            let texture = self.viewport.prepare(
-                ctx,
-                self.state.design(),
-                view,
-                revision,
-                board_view.clone(),
-                [available.x, available.y],
-            );
-            let [pixel_width, pixel_height] =
-                viewport_size([available.x, available.y], ctx.pixels_per_point());
-            let initial_transform = if view == ViewMode::TwoD {
-                BoardTransform::for_view(self.state.design(), pixel_width, pixel_height, board_view)
-                    .ok()
-            } else {
-                None
-            };
-            let error = self.viewport.error().map(str::to_owned);
-
-            let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
-            let response = if self.state.tool() == StudioTool::Route && view == ViewMode::TwoD {
-                response.on_hover_cursor(egui::CursorIcon::Crosshair)
-            } else if view == ViewMode::TwoD {
-                response.on_hover_cursor(egui::CursorIcon::Grab)
-            } else {
-                response
-            };
-
-            if view == ViewMode::TwoD {
-                let pan_drag = response.dragged_by(egui::PointerButton::Middle)
-                    || (self.state.tool() == StudioTool::Inspect
-                        && response.dragged_by(egui::PointerButton::Primary));
-                if pan_drag {
-                    let delta = ui.input(|input| input.pointer.delta());
-                    if let Some(transform) = initial_transform {
-                        let board_dx = -(delta.x as f64) * pixel_width as f64
-                            / rect.width().max(1.0) as f64
-                            / transform.scale();
-                        let board_dy = delta.y as f64 * pixel_height as f64
-                            / rect.height().max(1.0) as f64
-                            / transform.scale();
-                        if board_dx != 0.0 || board_dy != 0.0 {
-                            self.state.pan_by_board(board_dx, board_dy);
-                        }
-                    }
-                }
-
-                if response.hovered() {
-                    let (scroll, pinch) =
-                        ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
-                    let factor = if (pinch - 1.0).abs() > 1e-4 {
-                        pinch as f64
-                    } else if scroll.abs() > 0.01 {
-                        (scroll as f64 * 0.002).exp()
-                    } else {
-                        1.0
-                    };
-                    if factor != 1.0 {
-                        if let Some(pointer) = response.hover_pos() {
-                            let local = pointer - rect.min;
-                            let pixel = [
-                                local.x as f64 / rect.width().max(1.0) as f64 * pixel_width as f64,
-                                local.y as f64 / rect.height().max(1.0) as f64
-                                    * pixel_height as f64,
-                            ];
-                            self.state.zoom_at(factor, pixel, [pixel_width, pixel_height]);
-                        }
-                    }
-                }
-            }
-
-            let transform = if view == ViewMode::TwoD {
-                BoardTransform::for_view(
-                    self.state.design(),
-                    pixel_width,
-                    pixel_height,
-                    self.state.board_view(),
-                )
-                .ok()
-            } else {
-                None
-            };
-
-            if let Some(texture_id) = texture {
-                ui.painter().image(
-                    texture_id,
-                    rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            } else {
-                ui.painter().rect_filled(rect, 0.0, theme::pcb::BACKGROUND);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    error.unwrap_or_else(|| "Waiting for a viewport…".to_string()),
-                    egui::FontId::proportional(14.0),
-                    ERROR_COLOR,
-                );
-            }
-
-            self.pointer_mm = None;
-            if let (Some(transform), Some(pointer)) = (transform, response.hover_pos()) {
-                let local = pointer - rect.min;
-                let x = local.x as f64 / rect.width().max(1.0) as f64 * pixel_width as f64;
-                let y = local.y as f64 / rect.height().max(1.0) as f64 * pixel_height as f64;
-                let [board_x, board_y] = transform.pixel_to_board(x, y);
-                self.pointer_mm = Some(Point::new(board_x, board_y));
-            }
-            if let Some(transform) = transform {
-                if self.grid.visible {
-                    draw_board_grid(
-                        ui,
-                        rect,
-                        transform,
-                        [pixel_width, pixel_height],
-                        self.grid.pitch_mm,
-                    );
-                }
-                draw_drc_markers(
-                    ui,
-                    rect,
-                    transform,
-                    [pixel_width, pixel_height],
-                    self.state.report(),
-                );
-            }
-
-            if response.clicked() {
-                if self.state.tool() == StudioTool::Route {
-                    if view != ViewMode::TwoD {
-                        self.state.set_status(
-                            "Switch to the 2D view to route tracks.",
-                            NoticeKind::Error,
-                        );
-                    } else if let (Some(transform), Some(pointer)) =
-                        (transform, response.interact_pointer_pos())
-                    {
-                        let local = pointer - rect.min;
-                        let x = local.x as f64 / rect.width().max(1.0) as f64 * pixel_width as f64;
-                        let y =
-                            local.y as f64 / rect.height().max(1.0) as f64 * pixel_height as f64;
-                        let [board_x, board_y] = transform.pixel_to_board(x, y);
-                        let _ = self.state.route_at(Point::new(board_x, board_y));
-                    }
-                } else if view == ViewMode::TwoD {
-                    if let (Some(transform), Some(pointer)) =
-                        (transform, response.interact_pointer_pos())
-                    {
-                        let local = pointer - rect.min;
-                        let x = local.x as f64 / rect.width().max(1.0) as f64 * pixel_width as f64;
-                        let y =
-                            local.y as f64 / rect.height().max(1.0) as f64 * pixel_height as f64;
-                        let [board_x, board_y] = transform.pixel_to_board(x, y);
-                        let tolerance = (6.0 / transform.scale()).clamp(0.05, 2.0);
-                        self.state.select_at(Point::new(board_x, board_y), tolerance);
-                    }
-                }
-            }
-
-            if view == ViewMode::TwoD {
-                if let Some(selection) = self.state.selection() {
-                    if let Some(transform) = transform {
-                        draw_selection_overlay(
-                            ui,
-                            rect,
-                            transform,
-                            [pixel_width, pixel_height],
-                            self.state.design(),
-                            selection,
-                        );
-                    }
-                }
-                if let (Some(start), Some(transform)) =
-                    (self.state.editor().pending_start(), transform)
-                {
-                    let [x, y] = transform.board_to_pixel(start.x, start.y);
-                    let screen = rect.min
-                        + egui::vec2(
-                            x as f32 / pixel_width as f32 * rect.width(),
-                            y as f32 / pixel_height as f32 * rect.height(),
-                        );
-                    let stroke = egui::Stroke::new(1.5_f32, ACCENT);
-                    ui.painter().circle_stroke(screen, 6.0, stroke);
-                    ui.painter().line_segment(
-                        [screen - egui::vec2(9.0, 0.0), screen + egui::vec2(9.0, 0.0)],
-                        stroke,
-                    );
-                    ui.painter().line_segment(
-                        [screen - egui::vec2(0.0, 9.0), screen + egui::vec2(0.0, 9.0)],
-                        stroke,
-                    );
-                }
-            }
-        });
+        self.schematic_canvas(ctx);
     }
 
     fn schematic_canvas(&mut self, ctx: &egui::Context) {
@@ -4322,6 +3910,144 @@ fn draw_drc_markers(
     }
 }
 
+
+fn resolve_schematic_symbol<'a>(data: &'a core::project::SchematicData, component: &core::component::Component) -> Option<&'a core::Symbol> {
+    let key = component.cache_lib_id();
+    data.symbols.iter().find(|s| s.name == key || s.name == component.library_id)
+}
+
+fn symbol_graphic_applies(style: &core::symbol::SymbolGraphicStyle, component: &core::component::Component) -> bool {
+    (style.unit == 0 || component.placement.unit == 0 || style.unit == component.placement.unit)
+        && (style.body_style == 0
+            || component.placement.body_style == 0
+            || style.body_style == component.placement.body_style)
+}
+
+fn symbol_pin_applies(pin: &core::Pin, component: &core::component::Component) -> bool {
+    (pin.unit == 0 || component.placement.unit == 0 || pin.unit == component.placement.unit)
+        && (pin.body_style == 0
+            || component.placement.body_style == 0
+            || pin.body_style == component.placement.body_style)
+}
+
+fn schematic_symbol_bounds(component: &core::component::Component, symbol: &core::Symbol) -> Option<[f64; 4]> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut push = |p: Point| {
+        if let Some(tp) = component.placement.transform_library_point(p) {
+            min_x = min_x.min(tp.x); min_y = min_y.min(tp.y);
+            max_x = max_x.max(tp.x); max_y = max_y.max(tp.y);
+        }
+    };
+    let mut saw = false;
+    for g in &symbol.graphics {
+        if !symbol_graphic_applies(g.style(), component) { continue; }
+        saw = true;
+        match g {
+            core::symbol::SymbolGraphic::Rectangle { start, end, .. } => { push(*start); push(*end); push(Point::new(start.x, end.y)); push(Point::new(end.x, start.y)); }
+            core::symbol::SymbolGraphic::Circle { center, radius, .. } => { push(Point::new(center.x - *radius, center.y - *radius)); push(Point::new(center.x + *radius, center.y + *radius)); }
+            core::symbol::SymbolGraphic::Polyline { points, .. } => { for p in points { push(*p); } }
+        }
+    }
+    for pin in &symbol.pins {
+        if !symbol_pin_applies(pin, component) { continue; }
+        if let Some(c) = component.placement.pin_connection(pin) { saw = true; push(c); }
+        if let Some(r) = component.placement.pin_root(pin) { saw = true; push(r); }
+    }
+    if !saw || !min_x.is_finite() { return None; }
+    Some([min_x, min_y, max_x, max_y])
+}
+
+fn draw_symbol_component(
+    painter: &egui::Painter,
+    transform: &SchematicTransform,
+    component: &core::component::Component,
+    symbol: &core::Symbol,
+    selected: bool,
+    selection_color: Color32,
+) {
+    let map = |p: Point| {
+        let [x, y] = transform.schematic_to_screen(p.x, p.y);
+        egui::pos2(x as f32, y as f32)
+    };
+    let stroke_color = if selected { selection_color } else { theme::schematic::COMPONENT_OUTLINE };
+    for g in &symbol.graphics {
+        if !symbol_graphic_applies(g.style(), component) { continue; }
+        let stroke = egui::Stroke::new(((g.style().stroke_width.max(0.1) * transform.scale()) as f32 * 0.25_f32).clamp(0.8_f32, 2.0_f32), stroke_color);
+        match g {
+            core::symbol::SymbolGraphic::Rectangle { start, end, style } => {
+                let p1 = component.placement.transform_library_point(*start);
+                let p2 = component.placement.transform_library_point(*end);
+                if let (Some(p1), Some(p2)) = (p1, p2) {
+                    let rect = egui::Rect::from_two_pos(map(p1), map(p2));
+                    let fill = match style.fill {
+                        core::symbol::SymbolFill::Background => Color32::from_rgba_unmultiplied(255,255,194, 120),
+                        core::symbol::SymbolFill::Outline => Color32::from_rgba_unmultiplied(132,0,0,40),
+                        core::symbol::SymbolFill::None => Color32::TRANSPARENT,
+                    };
+                    if fill != Color32::TRANSPARENT { painter.rect_filled(rect, 0.0, fill); }
+                    painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+                }
+            }
+            core::symbol::SymbolGraphic::Polyline { points, .. } => {
+                let pts: Vec<egui::Pos2> = points.iter().filter_map(|p| component.placement.transform_library_point(*p).map(map)).collect();
+                for seg in pts.windows(2) { painter.line_segment([seg[0], seg[1]], stroke); }
+            }
+            core::symbol::SymbolGraphic::Circle { center, radius, style } => {
+                if let Some(c) = component.placement.transform_library_point(*center) {
+                    let r = (*radius as f64 * transform.scale()).abs() as f32;
+                    let fill = match style.fill {
+                        core::symbol::SymbolFill::Background => Color32::from_rgba_unmultiplied(255,255,194, 120),
+                        core::symbol::SymbolFill::Outline => Color32::from_rgba_unmultiplied(132,0,0,40),
+                        core::symbol::SymbolFill::None => Color32::TRANSPARENT,
+                    };
+                    if fill != Color32::TRANSPARENT { painter.circle_filled(map(c), r, fill); }
+                    painter.circle_stroke(map(c), r, stroke);
+                }
+            }
+        }
+    }
+
+    // pins
+    for pin in &symbol.pins {
+        if !symbol_pin_applies(pin, component) || !pin.visible { continue; }
+        let (Some(conn), Some(root)) = (component.placement.pin_connection(pin), component.placement.pin_root(pin)) else { continue; };
+        let pconn = map(conn);
+        let proot = map(root);
+        painter.line_segment([pconn, proot], egui::Stroke::new(1.0_f32, if selected { selection_color } else { theme::schematic::PIN }));
+        painter.circle_filled(pconn, 1.8_f32, theme::schematic::JUNCTION);
+        if !pin.number.is_empty() && symbol.pin_numbers_visible {
+            let mid = egui::pos2((pconn.x + proot.x)/2.0, (pconn.y + proot.y)/2.0 - 3.0);
+            painter.text(mid, egui::Align2::CENTER_BOTTOM, &pin.number, egui::FontId::proportional(8.0), theme::schematic::PIN_NUMBER);
+        }
+        if !pin.name.is_empty() && pin.name != "~" && symbol.pin_names_visible {
+            // place name near root, slightly offset toward inside based on pin angle after transform approximation
+            let dx = proot.x - pconn.x;
+            let dy = proot.y - pconn.y;
+            let (align, pos) = if dx.abs() > dy.abs() {
+                if dx > 0.0 { (egui::Align2::LEFT_CENTER, egui::pos2(proot.x + 3.0, proot.y)) } else { (egui::Align2::RIGHT_CENTER, egui::pos2(proot.x - 3.0, proot.y)) }
+            } else if dy > 0.0 { (egui::Align2::CENTER_TOP, egui::pos2(proot.x, proot.y + 3.0)) } else { (egui::Align2::CENTER_BOTTOM, egui::pos2(proot.x, proot.y - 3.0)) };
+            painter.text(pos, align, &pin.name, egui::FontId::proportional(8.0), theme::schematic::PIN_NAME);
+        }
+    }
+
+    // reference/value labels (keep simple, placed around symbol bounds)
+    let bounds = schematic_symbol_bounds(component, symbol);
+    let anchor = bounds.map(|b| (Point::new((b[0]+b[2])/2.0, b[1]), Point::new((b[0]+b[2])/2.0, b[3])) );
+    let ref_text = component.reference_designator.clone();
+    let value_text = component.properties.iter().find(|p| p.name=="Value").map(|p| p.value.clone()).unwrap_or_default();
+    if let Some((top, bottom)) = anchor {
+        painter.text(map(Point::new(top.x, top.y - 1.0)), egui::Align2::CENTER_BOTTOM, ref_text, egui::FontId::proportional(11.0), theme::schematic::REFERENCE);
+        if !value_text.is_empty() {
+            painter.text(map(Point::new(bottom.x, bottom.y + 1.0)), egui::Align2::CENTER_TOP, value_text, egui::FontId::proportional(10.0), theme::schematic::VALUE);
+        }
+    } else {
+        let p = map(component.placement.position);
+        painter.text(p, egui::Align2::CENTER_CENTER, ref_text, egui::FontId::proportional(11.0), theme::schematic::REFERENCE);
+    }
+}
 fn draw_schematic(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -4339,77 +4065,24 @@ fn draw_schematic(
     let selection_color = Color32::from_rgb(255, 215, 90);
 
     painter.rect_filled(rect, 0.0, theme::schematic::BACKGROUND);
-    if grid_visible {
-        let [ax, ay] = transform.screen_to_schematic(0.0, 0.0);
-        let [bx, by] = transform.screen_to_schematic(rect.width() as f64, rect.height() as f64);
-        let spacing = WIRE_GRID * transform.scale();
-        if spacing >= 5.0 {
-            let start_x = (ax.min(bx) / WIRE_GRID).floor() as i64;
-            let end_x = (ax.max(bx) / WIRE_GRID).ceil() as i64;
-            let start_y = (ay.min(by) / WIRE_GRID).floor() as i64;
-            let end_y = (ay.max(by) / WIRE_GRID).ceil() as i64;
-            if end_x - start_x <= 300 && end_y - start_y <= 300 {
-                for ix in start_x..=end_x {
-                    for iy in start_y..=end_y {
-                        painter.circle_filled(
-                            map(ix as f64 * WIRE_GRID, iy as f64 * WIRE_GRID),
-                            0.65,
-                            theme::schematic::GRID,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let page = rect.shrink(9.0);
-    painter.rect_stroke(
-        page,
-        0.0,
-        egui::Stroke::new(1.0_f32, theme::schematic::WORKSHEET),
-        egui::StrokeKind::Inside,
-    );
-    let title_block = egui::Rect::from_min_max(
-        egui::pos2(page.right() - 205.0, page.bottom() - 58.0),
-        page.right_bottom(),
-    );
-    painter.rect_stroke(
-        title_block,
-        0.0,
-        egui::Stroke::new(1.0_f32, theme::schematic::WORKSHEET),
-        egui::StrokeKind::Inside,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(title_block.left(), title_block.top() + 20.0),
-            egui::pos2(title_block.right(), title_block.top() + 20.0),
-        ],
-        egui::Stroke::new(0.7_f32, theme::schematic::WORKSHEET),
-    );
+    crate::schematic_canvas::draw_grid(&painter, rect, &transform, grid_visible);
+
     let title = document
         .path()
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Untitled schematic".to_string());
-    painter.text(
-        title_block.left_top() + egui::vec2(5.0, 3.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        egui::FontId::proportional(11.0),
-        theme::schematic::WORKSHEET,
-    );
-    painter.text(
-        title_block.left_top() + egui::vec2(5.0, 25.0),
-        egui::Align2::LEFT_TOP,
-        "KaiCad Studio",
-        egui::FontId::proportional(9.0),
-        theme::schematic::WORKSHEET,
-    );
-    painter.text(
-        title_block.right_bottom() + egui::vec2(-5.0, -3.0),
-        egui::Align2::RIGHT_BOTTOM,
-        "Sheet: 1/1",
-        egui::FontId::proportional(9.0),
-        theme::schematic::WORKSHEET,
+    crate::schematic_canvas::draw_worksheet(
+        &painter,
+        &transform,
+        crate::schematic_canvas::WorksheetInfo {
+            title: &title,
+            file_name: document.path().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("untitled.kicad_sch"),
+            sheet_path: "/",
+            sheet: "1",
+            sheet_count: "1",
+            ..crate::schematic_canvas::WorksheetInfo::default()
+        },
     );
 
     let sheet_stroke = egui::Stroke::new(1.0_f32, theme::schematic::SHEET);
@@ -4440,50 +4113,37 @@ fn draw_schematic(
     }
 
     for component in &data.components {
-        let position = component.placement.position;
-        let top_left = map(
-            position.x - crate::schematic::COMPONENT_WIDTH / 2.0,
-            position.y + crate::schematic::COMPONENT_HEIGHT / 2.0,
-        );
-        let bottom_right = map(
-            position.x + crate::schematic::COMPONENT_WIDTH / 2.0,
-            position.y - crate::schematic::COMPONENT_HEIGHT / 2.0,
-        );
-        let body = egui::Rect::from_two_pos(top_left, bottom_right);
-        painter.rect_filled(body, 0.0, theme::schematic::COMPONENT_BODY);
         let selected = selection == Some(SchematicSelection::Component(component.id));
-        painter.rect_stroke(
-            body,
-            0.0,
-            egui::Stroke::new(
-                if selected { 2.5_f32 } else { 1.0_f32 },
-                if selected { selection_color } else { theme::schematic::COMPONENT_OUTLINE },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            body.center_top() + egui::vec2(0.0, 4.0),
-            egui::Align2::CENTER_TOP,
-            &component.reference_designator,
-            egui::FontId::proportional(13.0),
-            theme::schematic::REFERENCE,
-        );
-        if let Some(value) = component.properties.iter().find(|property| property.name == "Value") {
-            painter.text(
-                body.center_bottom() + egui::vec2(0.0, -4.0),
-                egui::Align2::CENTER_BOTTOM,
-                &value.value,
-                egui::FontId::proportional(12.0),
-                theme::schematic::VALUE,
+        let symbol = resolve_schematic_symbol(data, component);
+        if let Some(symbol) = symbol {
+            draw_symbol_component(&painter, &transform, component, symbol, selected, selection_color);
+        } else {
+            let position = component.placement.position;
+            let top_left = map(
+                position.x - crate::schematic::COMPONENT_WIDTH / 2.0,
+                position.y + crate::schematic::COMPONENT_HEIGHT / 2.0,
             );
+            let bottom_right = map(
+                position.x + crate::schematic::COMPONENT_WIDTH / 2.0,
+                position.y - crate::schematic::COMPONENT_HEIGHT / 2.0,
+            );
+            let body = egui::Rect::from_two_pos(top_left, bottom_right);
+            painter.rect_filled(body, 0.0, theme::schematic::COMPONENT_BODY);
+            painter.rect_stroke(
+                body,
+                0.0,
+                egui::Stroke::new(
+                    if selected { 2.5_f32 } else { 1.0_f32 },
+                    if selected { selection_color } else { theme::schematic::COMPONENT_OUTLINE },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(body.center_top() + egui::vec2(0.0, 4.0), egui::Align2::CENTER_TOP, &component.reference_designator, egui::FontId::proportional(13.0), theme::schematic::REFERENCE);
+            if let Some(value) = component.properties.iter().find(|property| property.name == "Value") {
+                painter.text(body.center_bottom() + egui::vec2(0.0, -4.0), egui::Align2::CENTER_BOTTOM, &value.value, egui::FontId::proportional(12.0), theme::schematic::VALUE);
+            }
+            painter.text(body.center(), egui::Align2::CENTER_CENTER, &component.library_id, egui::FontId::proportional(9.0), theme::schematic::FIELDS);
         }
-        painter.text(
-            body.center(),
-            egui::Align2::CENTER_CENTER,
-            &component.library_id,
-            egui::FontId::proportional(9.0),
-            theme::schematic::FIELDS,
-        );
     }
 
     if let Some(root) = document.root_sheet() {
@@ -4601,12 +4261,8 @@ mod tests {
         app.new_board();
         assert!(!app.launcher_visible);
         assert!(app.editor_started);
-        assert_eq!(app.mode, StudioMode::Board);
-        assert_eq!(app.state.display_name(), "Untitled board");
-        assert_eq!(app.state.path(), None);
-        assert!(app.state.design().footprints.is_empty());
-        assert!(app.state.design().tracks.is_empty());
-        assert!(app.state.report().is_valid());
+        assert_eq!(app.mode, StudioMode::Schematic);
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
 
         app.show_launcher();
         assert!(app.launcher_visible);
@@ -4614,40 +4270,33 @@ mod tests {
         assert!(!app.launcher_visible);
         assert_eq!(app.mode, StudioMode::Schematic);
         assert!(app.schematic.as_ref().expect("schematic").data().components.is_empty());
-
-        app.show_launcher();
-        app.new_demo_board();
-        assert_eq!(app.state.display_name(), "Demo board");
-        assert_eq!(app.mode, StudioMode::Board);
-        app.show_launcher();
-        app.launch_editor();
-        assert!(!app.launcher_visible);
     }
 
     #[test]
     fn direct_open_records_recents_and_a_failed_launcher_open_is_non_destructive() {
         let directory = temp_dir();
-        let path = directory.join("board.kicad_pcb");
-        save_design(&demo_design(), &path).expect("fixture saves");
+        let board_path = directory.join("board.kicad_pcb");
+        save_design(&demo_design(), &board_path).expect("fixture saves");
         let context = egui::Context::default();
-        let mut app = StudioApp::from_context(&context, Some(path.clone()));
-        assert!(!app.launcher_visible);
-        assert!(app.editor_started);
-        assert_eq!(app.recent_documents.entries().len(), 1);
-        assert_eq!(app.recent_documents.entries()[0].path, path);
-
-        app.open_board(path.clone());
-        assert_eq!(app.recent_documents.entries().len(), 1);
-        app.show_launcher();
-        app.open_schematic(directory.join("missing.kicad_sch"));
+        let mut app = StudioApp::from_context(&context, Some(board_path.clone()));
+        // PCB path is rejected in schematic-only mode.
         assert!(app.launcher_visible);
+        assert!(!app.editor_started);
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
+        assert_eq!(app.recent_documents.entries().len(), 0);
+
+        // A valid schematic path should open and be remembered.
+        let sch_path = directory.join("demo.kicad_sch");
+        let mut demo = SchematicDocument::demo();
+        demo.save_path(&sch_path).expect("demo schematic saves");
+        app.open_schematic(sch_path.clone());
+        assert_eq!(app.recent_documents.entries().len(), 1);
+        assert_eq!(app.recent_documents.entries()[0].path, sch_path);
+
+        // Failed schematic open should not add a recent entry.
+        app.open_schematic(directory.join("missing.kicad_sch"));
         assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
         assert_eq!(app.recent_documents.entries().len(), 1);
-
-        let saved_path = directory.join("renamed.kicad_pcb");
-        app.save_board(saved_path.clone());
-        assert_eq!(app.recent_documents.entries()[0].path, saved_path);
-        assert_eq!(app.recent_documents.entries().len(), 2);
 
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -5182,7 +4831,7 @@ mod tests {
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
         app.launch_editor();
-        for mode in [StudioMode::Board, StudioMode::Schematic] {
+        for mode in [StudioMode::Schematic] {
             app.mode = mode;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

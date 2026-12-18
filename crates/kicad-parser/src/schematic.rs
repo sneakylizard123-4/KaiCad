@@ -12,10 +12,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use core::component::{
-    Component, ComponentPlacement, ComponentProperty, ComponentPropertyPlacement,
+    Component, ComponentMirror, ComponentPin, ComponentPlacement, ComponentProperty,
+    ComponentPropertyPlacement,
 };
 use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire, WirePoint};
-use core::{Point, PreservedNode, SourceDocument};
+use core::{Point, PreservedNode, SourceDocument, Symbol};
 use uuid::Uuid;
 
 use super::{ParseError, SExpr, parse_document, write_quoted};
@@ -56,6 +57,7 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
         source.uuid.unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, input.as_bytes()));
     let mut root_sheet = Sheet { id: root_id, name: "Root".to_string(), ..Sheet::default() };
     let mut components = Vec::new();
+    let mut symbols = Vec::<Symbol>::new();
     let mut sheets = Vec::new();
     let mut component_index = 0usize;
 
@@ -79,8 +81,12 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
                 sheets.push(sheet);
             }
             Some("version" | "generator" | "uuid") => {}
+            Some("lib_symbols") => {
+                parse_lib_symbols(item, &mut symbols, &mut warnings);
+                source.preserved.push(preserved_node(item).expect("item has a head"));
+            }
             Some(
-                "lib_symbols" | "paper" | "title_block" | "sheet_instances" | "symbol_instances"
+                "paper" | "title_block" | "sheet_instances" | "symbol_instances"
                 | "embedded_fonts",
             ) => {
                 source.preserved.push(preserved_node(item).expect("item has a head"));
@@ -98,7 +104,7 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
     sheets.insert(0, root_sheet);
     let data = core::project::SchematicData {
         sheets,
-        symbols: Vec::<core::Symbol>::new(),
+        symbols,
         nets: Vec::new(),
         components,
         source: Some(source),
@@ -286,6 +292,28 @@ impl ProjectFile {
     }
 }
 
+fn parse_lib_symbols(node: &SExpr, symbols: &mut Vec<Symbol>, warnings: &mut Warnings) {
+    for item in node.items().unwrap_or_default().iter().skip(1) {
+        if item.head() != Some("symbol") {
+            continue;
+        }
+        match super::parse_symbol(item, "") {
+            Ok(mut symbol) => {
+                // Embedded schematic lib_symbols are keyed by lib_id string; keep name as-is.
+                if symbol.name.is_empty() {
+                    warnings.note("embedded lib_symbol missing name".to_string());
+                }
+                // Library field is not meaningful for embedded cache.
+                symbol.library.clear();
+                symbols.push(symbol);
+            }
+            Err(error) => {
+                warnings.note(format!("could not parse embedded lib_symbol: {error}"));
+            }
+        }
+    }
+}
+
 fn parse_component(
     node: &SExpr,
     index: usize,
@@ -301,6 +329,17 @@ fn parse_component(
         .and_then(SExpr::atom)
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1);
+    let body_style = node
+        .child("convert")
+        .and_then(|value| value.get(1))
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1);
+    let mirror = node.child("mirror").and_then(|mirror| match mirror.get(1).and_then(SExpr::atom) {
+        Some("x") => Some(ComponentMirror::X),
+        Some("y") => Some(ComponentMirror::Y),
+        _ => None,
+    });
     let uuid = parse_uuid(node);
     let properties = parse_properties(node);
     let reference = properties
@@ -313,6 +352,25 @@ fn parse_component(
         .find(|property| property.name == "Footprint")
         .map(|property| property.value.clone())
         .unwrap_or_default();
+    let lib_name = child_atom(node, "lib_name").unwrap_or_default();
+    let mut pins = Vec::new();
+    for child in items.iter().skip(1) {
+        if child.head() == Some("pin") {
+            let number = child.items().and_then(|items| items.get(1)).and_then(SExpr::atom).unwrap_or_default().to_string();
+            let pin_uuid = child
+                .child("uuid")
+                .and_then(|uuid| uuid.get(1))
+                .and_then(SExpr::atom)
+                .and_then(|value| Uuid::parse_str(value).ok());
+            let alternate = child
+                .child("alternate")
+                .and_then(|alternate| alternate.get(1))
+                .and_then(SExpr::atom)
+                .unwrap_or_default()
+                .to_string();
+            pins.push(ComponentPin { number, uuid: pin_uuid, alternate });
+        }
+    }
     if lib_id.is_empty() {
         warnings.note(format!("component '{reference}' has no lib_id"));
     }
@@ -346,10 +404,10 @@ fn parse_component(
         symbol_id,
         footprint_id,
         properties,
-        placement: ComponentPlacement { position, rotation, unit, ..ComponentPlacement::default() },
+        placement: ComponentPlacement { position, rotation, unit, body_style, mirror },
         library_id: lib_id,
-        lib_name: String::new(),
-        pins: Vec::new(),
+        lib_name,
+        pins,
         property_placements,
         preserved,
     })

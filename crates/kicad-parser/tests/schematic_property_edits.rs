@@ -84,7 +84,8 @@ fn root_source(data: &core::SchematicData, head: &str) -> String {
 #[test]
 fn semantic_value_and_footprint_edits_merge_with_preserved_properties() {
     let imported = parse_schematic(FIXTURE).expect("fixture imports");
-    assert!(imported.data.symbols.is_empty());
+    // lib_symbols are now parsed into typed symbols for rendering; preserved source is still kept.
+    assert!(!imported.data.symbols.is_empty());
     assert!(imported.data.nets.is_empty());
 
     let original_order: Vec<String> = imported.data.components[0]

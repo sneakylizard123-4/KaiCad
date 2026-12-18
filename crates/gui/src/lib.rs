@@ -21,6 +21,8 @@ pub mod icons;
 mod launcher;
 mod launcher_ui;
 mod schematic;
+mod schematic_canvas;
+mod schematic_ui;
 pub mod theme;
 pub mod workspace;
 

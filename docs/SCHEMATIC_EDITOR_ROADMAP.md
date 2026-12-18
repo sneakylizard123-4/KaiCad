@@ -1,0 +1,164 @@
+# KaiCad Schematic Editor Porting Roadmap
+
+## Purpose
+
+This roadmap defines the next porting sequence for making KaiCad a usable KiCad-compatible **schematic editor** (schematic-only for now). It is grounded in the current codebase state on `main` and the read-only fixture projects under `/home/sneak/KicadProjects/` (primary reference: `mesh_hand`).
+
+This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema parity. PCB editor porting comes later.
+
+## Current baseline (already in code)
+
+- KiCad schematic import/export exists for a supported subset (`.kicad_sch`) with preserved unknown/source constructs.
+- Schematic document model has:
+  - root-sheet wire/junction/no-connect/label placement and deletion (undoable),
+  - component selection and existing `Value` / `Footprint` field edits (undoable),
+  - pan/zoom/fit canvas transform, fixed 1.27mm grid, wire preview chain with finish/backspace/cancel.
+- M2 groundwork started:
+  - `core` symbol/component model includes graphics/pins/units/body styles/mirror/placement transforms.
+  - `kicad-parser` parses embedded `lib_symbols` into `SchematicData.symbols` and parses placed-symbol fields (`lib_name`, pins, body_style/convert, mirror).
+  - GUI renders a first-pass symbol body/pins/labels (rect/polyline/circle + basic pin lines/names/numbers) and uses KiCad-style schematic toolbar shell assets/actions (unsupported actions remain visible but disabled).
+- Studio is being moved to schematic-only UX; PCB paths/actions should not open a PCB editor in this mode.
+
+## Constraints / rules
+
+- Preserve existing schematic behavior while porting (no regressions in open/save/undo/selection/wire/label/junction/no-connect flows).
+- Reuse `core`/`kicad-parser`/`schematic` semantics; avoid GUI-only geometry logic when model data exists.
+- Keep edits atomic and undoable; failed operations must not mutate document state.
+- Prefer real parsed symbol/pin geometry over placeholder bounds before claiming hit-test/movement parity.
+- Validate against real fixtures from `/home/sneak/KicadProjects/` (read-only), especially `mesh_hand/kicad/mesh_hand.kicad_sch`.
+- Every milestone must state whether it supports **new schematics**, **imported KiCad schematics**, or both.
+
+## Reference fixtures
+
+- Primary: `/home/sneak/KicadProjects/mesh_hand/kicad/mesh_hand.kicad_sch`
+  - root sheet contains wires, symbols, junctions, hierarchical sheets, no-connects.
+  - good for: symbol rendering, wire/junction/no-connect fidelity, sheet objects visibility.
+- Secondary: `/home/sneak/KicadProjects/sdr_display/power.kicad_sch` (larger symbol/pin variety), other `sdr_display` sheets.
+- Use fixtures as read-only validation inputs; add minimal reduced test fixtures in-repo for automated tests.
+
+## Milestones
+
+### M0 — Schematic-only shell hardening (in progress)
+
+**Goal:** KaiCad Studio behaves as a schematic editor only.
+
+**Scope**
+- Schematic-only startup/launcher/menu/file-open behavior (no PCB editor surface).
+- KiCad-style top/left/right schematic toolbars wired to supported actions only.
+- Unsupported actions visible but disabled with clear "not implemented" feedback (no fake edits).
+- Keep schematic canvas/status/dock workflows functional.
+
+**Acceptance**
+- Opening a `.kicad_pcb` path from launcher/CLI handoff shows a clear schematic-only error; no PCB editor opens.
+- Supported toolbar actions map to real schematic behavior (new/open/save/undo/redo/zoom/grid/tool select/place actions).
+- Existing GUI tests pass; add/adjust tests for schematic-only launcher/navigation behavior.
+
+**Status note:** largely landed; continue cleanup of dead board-only UI code paths as needed.
+
+### M1 — Real symbol fidelity + hit testing (next)
+
+**Goal:** Imported schematics render and select using actual symbol geometry/pins, not placeholder boxes.
+
+**Scope**
+- Expand symbol graphics parsing/rendering coverage used by fixtures (at least: rectangle/polyline/circle/arc/text basics needed by common libs; gracefully retain unsupported).
+- Render pin graphics/orientation/name/number with correct transforms (rotation/mirror/unit/body_style).
+- Replace placeholder component hit-testing with symbol-body/pin-aware bounds/hit tests in schematic space.
+- Selection highlight and property panel must work on real rendered symbol instances.
+- Ensure `mesh_hand` root sheet opens with visible symbols/pins/wires/junctions/labels/sheets.
+
+**Acceptance (imported)**
+- For `mesh_hand` and `sdr_display/power`, component bodies/pins are visible at default and non-default zoom/pan.
+- Clicking a rendered symbol selects the correct component; empty space clears selection.
+- No regression to wire/junction/no-connect/label placement/selection.
+- Parser/render tests cover representative symbol graphic + pin transform cases.
+
+### M2 — Core object editing parity (minimum usable editing)
+
+**Goal:** Daily schematic edits beyond placement.
+
+**Scope**
+- Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
+- Rotate/mirror component (X/Y) with correct pin/graphic transforms.
+- Delete selected component with safe handling of preserved KiCad instance/source records (or explicit guarded behavior if not safe yet).
+- Edit reference/value/footprint fields reliably; add visible field placement defaults (no full field editor required).
+- Copy/paste/duplicate (basic) for supported objects where IDs/remap are safe.
+
+**Acceptance (new + imported)**
+- Move/rotate/mirror/delete operations are atomic, undoable, and survive save/reopen.
+- Imported symbol instances retain library linkage/IDs needed for round-trip.
+- `mesh_hand` can be opened, a symbol moved/rotated, saved, reopened without losing unsupported constructs.
+
+### M3 — Connectivity-aware wiring
+
+**Goal:** Wire tool behaves like KiCad for practical capture.
+
+**Scope**
+- Endpoint snapping to pin endpoints/junctions/wire endpoints (not grid-only).
+- Auto-junction on T/connections where required; no-connect/junction interaction rules.
+- Wire drag/edit of existing segments (basic), orthogonal/45-degree mode support from toolbar state.
+- Net highlight / pin/wire connectivity inspection (read-only) using schematic connectivity engine.
+- Keep wire-chain commit semantics (single undo step) intact.
+
+**Acceptance**
+- Can connect pins with snapped endpoints and produce expected junctions.
+- Net highlight selects connected wires/pins/labels for a chosen net.
+- Connectivity result is consistent with imported `mesh_hand` geometry (no false disconnected pins for rendered cases).
+
+### M4 — Hierarchy and sheet navigation
+
+**Goal:** Work across real multi-sheet KiCad projects.
+
+**Scope**
+- Load/display sheet hierarchy (root + child sheets) from project/schematic references.
+- Navigate into/out of hierarchical sheets (breadcrumbs/history).
+- Render hierarchical sheet pins/labels; support placing/editing sheet pins/labels (minimum).
+- Cross-sheet label/global/power connectivity awareness.
+
+**Acceptance (imported)**
+- `mesh_hand` root sheet shows 6 child sheets; user can open/navigate them.
+- Sheet labels/pins/global labels are visible and connectivity-aware.
+- Save/reopen preserves hierarchy and child-sheet references.
+
+### M5 — Library/symbol workflows
+
+**Goal:** Place and manage symbols like a schematic editor.
+
+**Scope**
+- Symbol chooser/browser (project/global libs) and place-symbol tool.
+- Power symbol placement.
+- Symbol fields/properties dialog (basic), reference annotation helpers.
+- Symbol/library cache handling for imported and newly placed symbols.
+
+**Acceptance**
+- New schematic: place symbol, wire pins, annotate reference, save/reopen.
+- Imported schematic: add a new symbol from libs without breaking existing lib_symbols block.
+
+### M6 — ERC, find, and editor productivity
+
+**Goal:** Trustworthy editing loop.
+
+**Scope**
+- ERC UI action + markers panel/navigation (using/expanding existing schematic ERC engine).
+- Find/search (refs, values, nets, labels).
+- Properties panel parity improvements, selection filter, status/hotkey coverage for supported actions.
+- Plot/print/BOM/netlist export hooks (as supported by engines).
+
+**Acceptance**
+- ERC can run on `mesh_hand` and report navigable markers.
+- Find jumps to object and centers canvas.
+- No regression in save/reopen fidelity.
+
+## Suggested implementation order (practical)
+
+1. **M1 first** (symbol geometry + hit-testing) — required before trustworthy move/connect tool parity.
+2. **M2** (move/rotate/mirror/delete) — minimum usable editor.
+3. **M3** (snapping/connectivity) — real capture quality.
+4. **M4** (hierarchy) — required for real projects like `mesh_hand`.
+5. **M5/M6** as capability/UX expansion.
+
+## Verification checklist per change
+
+- `cargo check -p core -p kicad-parser -p gui`
+- relevant parser/gui tests (`cargo test -p kicad-parser`, `cargo test -p gui --lib`)
+- manual smoke (when possible): open `mesh_hand`, pan/zoom, select symbol, place wire/junction/label, undo/redo, save/reopen.
+- confirm no unsupported KiCad nodes are dropped in imported fixtures (round-trip/source-preservation tests).
