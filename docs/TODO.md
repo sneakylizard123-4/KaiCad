@@ -7,11 +7,18 @@ and the historical Phase 1 and Week 1 milestone records that previously lived in
 separate files. All workspace packages live under `crates/`; commands continue
 to use their unchanged Cargo package names.
 
-- [Completed work and upcoming tasks](#-done)
-- [Editor KiCad-parity implementation](#-editor-kicad-parity-implementation)
-- [Week 16 — Foundation release readiness](#-next--week-16-foundation-release-readiness)
-- [Full KiCad parity — post-beta program](#-full-kicad-parity--post-beta-program)
-- [Later milestones](#-later-milestones)
+- [Completed work](#-done)
+- [KiCad porting priorities](#-kicad-porting-priorities)
+  - [1. Launcher](#1-launcher-project-manager)
+  - [2. Schematic editor](#2-schematic-editor)
+  - [3. PCB editor](#3-pcb-editor)
+  - [4. Symbol editor](#4-symbol-editor)
+  - [5. Footprint editor](#5-footprint-editor)
+  - [6. Gerber viewer](#6-gerber-viewer)
+  - [7. Calculator tools](#7-calculator-tools)
+  - [8. Drawing sheet editor](#8-drawing-sheet-editor)
+  - [9. Plugins](#9-plugins)
+- [Foundation, release and non-porting work](#-foundation-release-and-non-porting-work)
 - [Housekeeping](#-housekeeping)
 - [Implementation plan](#implementation-plan)
 - [KiCad parity program](#kicad-parity-program)
@@ -255,28 +262,111 @@ to use their unchanged Cargo package names.
 - Ported New Project same-name folder and extension behavior, no-overwrite validation and bounded Open Project JSON validation; loaded project trees and connected schematic/board documents remain deferred
 - 7 new GUI tests covering assets, recents, project commands, shortcuts and folder/extension behavior; total tests: 465
 
-## 🚧 Editor KiCad-parity implementation
+## 🎯 KiCad porting priorities
 
-The proposed vertical-slice sequence is in
-[`EDITOR_PARITY_PLAN.md`](EDITOR_PARITY_PLAN.md). This is separate from the
-Week 16 foundation release-readiness brief; neither implies feature parity.
+KaiCad's active work is porting the KiCad tools in the priority order below.
+Finish earlier tools before starting later ones, except for shared plumbing
+(project model, library tables, file interchange) needed by the active tool.
+Gap inventories: [schematic comparison](SCHEMATIC_EDITOR_COMPARISON.md),
+[PCB comparison](PCB_EDITOR_COMPARISON.md),
+[editor parity plan](EDITOR_PARITY_PLAN.md) and
+[schematic porting roadmap](SCHEMATIC_EDITOR_ROADMAP.md).
 
-- [x] Audit schematic and PCB editor gaps against KiCad 10
-- [x] Record the editor-parity sequence, dependencies and acceptance gates
-- [x] M1: schematic component/wire selection, Value/Footprint editing and wire deletion with undo/redo and round-trip tests
-- [x] UI-1: KiCad 10 visual shell, schematic junction/no-connect/label placement, PCB grid/layers/named nets and DRC focus
-- [x] UI-2: KiCad-source-derived continuous wire chains, preview controls, Shift grid override and no-connect toggling
-- [x] UI-3: KiCad 10.99 Project Manager launcher, original assets, recent projects and New/Open Project validation
-- [ ] M2: real library-symbol graphics and pin geometry
-- [ ] M3: component placement, drawing and annotation basics
-- [ ] M4: geometry-derived connectivity and integrated ERC
-- [ ] PCB-1: standalone explicit-file footprint placement, board-local nets and stable footprint identity
-- [ ] M5: integrated projects, forward annotation, footprint placement and ratsnest
-- [ ] PCB-2: core PCB object and route editing
-- [ ] PCB-3: board shapes, zones and constrained copper
-- [ ] M7: manufacturing and project outputs
+### 1. Launcher (Project Manager)
 
-## 🚧 Next — Week 16: Foundation release readiness
+Current: KiCad 10.99 Project Manager shell with original launcher assets,
+New/Open Project validation and persistent recent projects. Other launcher rows
+stay disabled until their tool exists.
+
+- [x] Port launcher shell: six menu families, New/Open toolbar, Project Files pane, eight original-icon rows and status bar
+- [x] New Project folder/extension rules, no-overwrite validation and bounded Open Project JSON validation
+- [x] Persistent ten-entry `.kicad_pro` Open Recent/Clear Recent Projects history
+- [x] Preserve command-line document paths opening an editor directly
+- [ ] Load the opened project tree: root/child schematics, board, project settings and library tables (`ProjectBundle`, M5)
+- [ ] Open connected schematic/board documents from the launcher; dirty-document prompts on switch, close and exit
+- [ ] Native file picker, backup/autosave and persistent per-project display settings
+- [ ] Enable the remaining launcher rows as their tools land: schematic editor, PCB editor, symbol editor, footprint editor, Gerber viewer, calculator tools, drawing sheet editor, plugins
+
+### 2. Schematic editor
+
+Current: schematic-only Studio shell with KiCad schematic toolbar assets;
+root-sheet selection, Value/Footprint editing, placement/deletion of wires,
+junctions, no-connects and local/global labels, continuous wire chains and
+shared undo/redo; first-pass library symbol body/pin rendering and parsing.
+Unsupported toolbar actions are visible but disabled.
+
+- [ ] Real symbol fidelity and hit testing (roadmap M1): complete rectangle/polyline/circle/arc/text graphics coverage, pin orientation/name/number with rotation/mirror/unit/body-style transforms, body/pin-aware hit testing, validate on `mesh_hand` and `sdr_display`
+- [ ] Core object editing (roadmap M2 / parity M2–M3): move/drag, rotate/mirror, component deletion preserving KiCad instance/source records, Reference plus general field editing, basic copy/paste/duplicate
+- [ ] Symbol placement and annotation (parity M3): symbol chooser/browser from an explicit `.kicad_sym` or project library table, placement, power symbols, annotation preserving intentional references, undoable compound placement
+- [ ] Connectivity-aware wiring (roadmap M3 / parity M4): snap wire endpoints to pins, junctions and wire endpoints; automatic junctions; wire geometry drag/edit; configurable 45°/90° modes; net highlight and connectivity inspection
+- [ ] Geometry-derived connectivity and integrated ERC (parity M4): deterministic net identity from semantic anchors, pin-conflict and connectivity rules, ERC action/markers panel/navigation, severity and exclusions
+- [ ] Hierarchy and multi-sheet support (roadmap M4): recursive child-sheet loading, hierarchy navigator and breadcrumbs, hierarchical labels and sheet pins, cross-sheet global/power connectivity, sheet settings/title block
+- [ ] Buses, bus entries/members, directive labels, net/component classes and general drawing objects/text
+- [ ] Symbol Fields Table, find/search, general property dialogs, selection filters, configurable grid/snapping and keyboard workflow
+- [ ] Footprint assignment, forward/back annotation, cross-probing and ratsnest together with the PCB editor (parity M5)
+- [ ] Symbol library browser/manager and library synchronization (with the symbol editor)
+- [ ] Schematic outputs and advanced work: netlist export UI, configurable/variant-aware BOM, PDF/SVG/PS plotting and printing, SPICE simulation, legacy schematic importers, design blocks and variants
+
+### 3. PCB editor
+
+Current: standalone board open/save (`.kicad_pcb` and JSON), KiCad-palette 2D/3D
+software viewport with pan/zoom/fit, grid and copper-layer visibility, named
+board-local nets, click-to-route track editing with through vias, board-object
+selection/nudge/rotate/flip/delete with undo/redo, event-driven DRC with
+clickable locations, and `.kicad_pcb` subset interchange with source
+preservation.
+
+- [ ] Standalone board editing foundation (PCB-1): stable footprint UUID identity replacing vector indices, validated board-local nets with pad net assignment, explicit `.kicad_mod` file placement with preview/commit/cancel, shared placed-pad transform for rotated/back-side footprints, DRC preflight and undo for every edit
+- [ ] Core object and route editing (PCB-2): numeric footprint/pad/track/via properties, mouse-centric move/drag, multi-object selection and filters, clipboard/copy/paste/duplicate, align/distribute; expose track width/layer controls; live preview/commit/cancel routing, mitring, arc corners, layer/via switching and delete-and-reroute
+- [ ] Board shapes and constrained copper (PCB-3): arbitrary Edge.Cuts outline editing, board graphics/text/dimensions, zone editing with real copper pouring and DRC clearance, keepouts, net classes and custom rules, differential pairs, length/skew tuning, teardrops and special copper
+- [ ] Physical stackup editor and rich board setup: dielectric/material/thickness/finish data, complete non-copper/user-layer management, mask/paste expansion, zone/text/graphics defaults and custom fields
+- [ ] Inspection and DRC workflow: searchable/filterable DRC markers with suppression and severity editing, comprehensive connectivity/hole/mask/silk/courtyard/custom-rule checks, find/search, net inspector/stats, board statistics, interactive measurement, display presets, bottom-board view and keybindings/preferences
+- [ ] Integrated project linkage (M5): forward/back annotation, footprint placement from a chooser, netlist/ratsnest with live updates, cross-probing/net highlighting between schematic, PCB and 3D
+- [ ] Fabrication and project outputs (M7): validated Gerber, Excellon drill, drill map, BOM/pick-and-place/position files, IPC-2581/ODB++/GenCAD/IPC-D-356, PDF/SVG/PS/DXF plotting, printing, Specctra and mechanical CAD exports (STEP/STL/etc.), validated against independent KiCad CLI/tooling
+- [ ] 3D model-aware viewer and mechanical export, design variants, reusable design blocks/multichannel layout, custom-rule/plugin scripting and Vulkan-accelerated large-board rendering
+
+### 4. Symbol editor
+
+- [ ] Graphical symbol editor: create/edit bodies, graphics, pins, fields, units/body styles and derived symbols
+- [ ] Symbol validation UI, symbol library browser/manager, project/global library discovery and library synchronization
+- [ ] Read/write `.kicad_sym` while preserving unsupported source constructs
+- [ ] Integrate with the schematic symbol chooser and library tables
+
+### 5. Footprint editor
+
+- [ ] Graphical footprint editor: pads, pad stacks/custom shapes, graphics, text, fields, clearance overrides, 3D models and footprint wizards
+- [ ] Footprint library browser/manager, project/global library discovery and library consistency checker
+- [ ] Read/write `.kicad_mod` while preserving models, graphics and unsupported source constructs
+- [ ] Integrate with the PCB footprint chooser and placement workflow
+
+### 6. Gerber viewer
+
+- [ ] Load Gerber and Excellon drill files and render layers with color/visibility controls
+- [ ] Pan/zoom, layer management, object inspection and comparison with the board
+- [ ] Connect to the PCB fabrication output workflow
+
+### 7. Calculator tools
+
+- [ ] Port KiCad's PCB calculator suite (track width, via size, electrical spacing, impedance/transmission line, regulator, color code and related tools) onto deterministic shared calculation code
+- [ ] Calculator UI reachable from the launcher and relevant editors
+
+### 8. Drawing sheet editor
+
+- [ ] Edit drawing sheets: lines, rectangles, text, images and title-block fields
+- [ ] Read/write KiCad `.kicad_wks` while preserving unsupported source constructs
+- [ ] Preview and apply edited worksheets to schematic/PCB plotting and printing
+
+### 9. Plugins
+
+- [x] Plugin manifest validation, deterministic discovery, SQLite registry (schema v6), activation state, capability filters and CLI management (Weeks 12–15; no code execution)
+- [ ] Dynamic plugin loading, execution, sandboxing, signing and installation
+- [ ] Plugin manager UI in the launcher and plugin execution inside Studio
+- [ ] Scripting/Python compatibility, footprint wizards and custom design-rule scripting
+- [ ] Stabilize tool APIs so plugins can extend the ported editors
+
+## 🧱 Foundation, release and non-porting work
+
+### Week 16 release-readiness tasks (pending)
 
 See the [Week 16 brief](#week-16--foundation-release-readiness) below for the full brief.
 
@@ -286,68 +376,17 @@ See the [Week 16 brief](#week-16--foundation-release-readiness) below for the fu
 - [ ] Complete the release checklist and compatibility audit
 - [ ] Target: ≥465 tests, clippy/fmt/doc/link/release clean
 
-## 🚧 Full KiCad parity — post-beta program
+### Other milestones
 
-See the [KiCad parity program](#kicad-parity-program) below for the gap matrix, exit
-criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
-
-- [ ] Integrated project document owning schematic and PCB
-- [ ] Full schematic capture: real symbol placement, annotation, hierarchy and geometry-based connectivity
-- [x] `.kicad_pcb` supported-subset read/write, CLI conversion and unknown-construct preservation
-- [x] `.kicad_pro` / `.kicad_sch` / `.kicad_mod` file-level read/write and unknown-node preservation
-- [x] Semantic zones/arcs/graphics/DRC rules, library tables and a broad KiCad 9/10 corpus
-- [ ] Custom pad primitive semantics, dimensions and full-fidelity setup fields
-- [ ] Footprint placement/editing, zones, net classes, differential pairs and length matching
-- [ ] Gerber, drill, BOM and pick-and-place outputs
-- [ ] Symbol/footprint editors, scripting, collaboration transport and complete kAI
-
-## ⬜ Later milestones
-
-### Phase 1
-- ✅ Complete (Weeks 1–4, basic schematic engine)
-
-### Phase 2 — PCB core (Weeks 5–8)
-- ✅ Board outline, layers and stackup (Week 5)
-- ✅ Footprint library loading (Week 5)
-- ✅ Push-and-shove routing (Phase 2 completion)
-- ✅ Interactive routing (Phase 2 completion)
-- ✅ Deterministic DRC (Week 6)
-- ✅ Deterministic single-layer grid routing (Week 7)
-- ✅ Multi-layer routing with vias (Week 8)
-- ✅ Pad rotation, blind/buried vias (Phase 2 completion)
-- ✅ Push-and-shove and interactive routing (Phase 2 completion)
-- ✅ Basic 2D/3D software renderer (Phase 2 completion; Vulkan GPU backend deferred)
-
-### Custom GUI (post-Phase-2 increment)
-- ✅ Native `gui` crate and `kai-cad-gui` binary using eframe/egui
-- ✅ Document launcher with new/open/demo actions and session-only recent documents
-- ✅ Native `.kicad_pcb` open/save (JSON optional), demo board, 2D/3D software viewport, DRC and stackup/footprint inspection
-- ✅ Keyboard shortcuts, drag-and-drop opening and headless state tests
-- ✅ Click-to-route track editing with DRC preflight and undo/redo
-- ✅ 2D wheel zoom, drag panning and fit-to-board (`+`/`-`/`0`)
-- ✅ Schematic workspace with `.kicad_sch` open/save, pan/zoom, Select/Wire tools, component/wire selection, existing Value/Footprint editing, wire deletion and shared undo/redo
-- ✅ Board-object selection, nudging, footprint rotation/flipping and deletion
-- ⬜ Footprint placement from a library, pad/via editing and full transactional board editing
-- ⬜ Native file picker, selection/measurement tools and continuous DRC
-- ⬜ Schematic symbol graphics, symbol/label placement, annotation and cross-probing
-- [x] Decide GUI scope and slot it into the roadmap (editable PCB shell after Phase 2; full parity later)
-
-### Phase 3 — kAI & collaboration (Weeks 9–12)
-- ✅ Transactional kAI suggestion application (Week 9)
-- ✅ Permission-checked collaborative edits and version history (Week 10)
-- ✅ Multi-step edit history and redo branching (Week 11)
-- ✅ Plugin manifest registry and discovery (Week 12; execution deferred)
-- ⬜ Circuit optimization suggestion generation
-- ⬜ Project sharing and real-time sync transport
-- ✅ Plugin persistence, activation and CLI management (Weeks 13–15)
-- ⬜ Dynamic plugin loading and sandboxing
-
-### Phase 4 — Polish & release (Weeks 13–16)
-- ✅ SQLite plugin registry, activation state and CLI (Weeks 13–15; schema v6)
-- ⬜ Performance baselines
-- ⬜ User guides and API reference
-- ✅ KiCad 9/10 P2 file-interchange QA for the documented subset; P0/P1 semantic project compatibility remains deferred
-- ⬜ Beta release
+- [ ] Circuit optimization suggestion generation (kAI)
+- [ ] Project sharing and real-time sync transport
+- [x] Multi-step edit history, collaborative sessions and permission-checked transactional edits
+- [ ] Vulkan GPU backend for accelerated 2D/3D rendering
+- [ ] Performance baselines and large-design budgets
+- [ ] User guides, API reference and beta release
+- [ ] Accessibility, native file pickers and Linux/Windows/macOS packaging
+- [ ] Full KiCad file-format fidelity breadth: custom pad primitives, dimensions, setup fields, schematic library symbols and a broader third-party corpus
+- [x] Documented-subset `.kicad_pcb` / `.kicad_pro` / `.kicad_sch` / `.kicad_mod` interchange with unknown-construct preservation, semantic zones/arcs/graphics/DRC rules, library tables and the KiCad 9/10 template corpus
 
 ## 🏠 Housekeeping
 
