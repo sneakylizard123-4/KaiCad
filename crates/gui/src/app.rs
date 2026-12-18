@@ -3456,7 +3456,7 @@ impl StudioApp {
                 if let Some(transform) = transform {
                     if let Some(document) = self.schematic.as_mut() {
                         let dx = -(delta.x as f64) / transform.scale();
-                        let dy = delta.y as f64 / transform.scale();
+                        let dy = -(delta.y as f64) / transform.scale();
                         if dx != 0.0 || dy != 0.0 {
                             document.pan(dx, dy);
                         }
