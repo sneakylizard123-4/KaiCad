@@ -25,17 +25,25 @@ pub(crate) struct WorksheetInfo<'a> {
     pub(crate) sheet_count: &'a str,
 }
 
-pub(crate) fn point(transform: &SchematicTransform, x: f64, y: f64) -> Pos2 {
+pub(crate) fn point(transform: &SchematicTransform, origin: Pos2, x: f64, y: f64) -> Pos2 {
     let [x, y] = transform.schematic_to_screen(x, y);
-    Pos2::new(x as f32, y as f32)
+    Pos2::new(origin.x + x as f32, origin.y + y as f32)
 }
 
 pub(crate) fn mm(transform: &SchematicTransform, value: f64) -> f32 {
     (value * transform.scale()) as f32
 }
 
-pub(crate) fn rect(transform: &SchematicTransform, min: [f64; 2], max: [f64; 2]) -> Rect {
-    Rect::from_two_pos(point(transform, min[0], min[1]), point(transform, max[0], max[1]))
+pub(crate) fn rect(
+    transform: &SchematicTransform,
+    origin: Pos2,
+    min: [f64; 2],
+    max: [f64; 2],
+) -> Rect {
+    Rect::from_two_pos(
+        point(transform, origin, min[0], min[1]),
+        point(transform, origin, max[0], max[1]),
+    )
 }
 
 pub(crate) fn text_size(transform: &SchematicTransform, height_mm: f64) -> FontId {
@@ -55,8 +63,9 @@ pub(crate) fn draw_grid(
     if pitch_px < 10.0 {
         return;
     }
-    let left = transform.screen_to_schematic(viewport.left() as f64, viewport.top() as f64);
-    let right = transform.screen_to_schematic(viewport.right() as f64, viewport.bottom() as f64);
+    let origin = viewport.min;
+    let left = transform.screen_to_schematic(0.0, 0.0);
+    let right = transform.screen_to_schematic(viewport.width() as f64, viewport.height() as f64);
     let (min_x, max_x) = (left[0].min(right[0]), left[0].max(right[0]));
     let (min_y, max_y) = (left[1].min(right[1]), left[1].max(right[1]));
     let start_x = (min_x / WIRE_GRID).floor() * WIRE_GRID;
@@ -66,7 +75,7 @@ pub(crate) fn draw_grid(
     while x <= max_x && painted < 4_000 {
         let mut y = start_y;
         while y <= max_y && painted < 4_000 {
-            painter.circle_filled(point(transform, x, y), 0.7, theme::schematic::GRID);
+            painter.circle_filled(point(transform, origin, x, y), 0.7, theme::schematic::GRID);
             painted += 1;
             y += WIRE_GRID;
         }
@@ -77,6 +86,7 @@ pub(crate) fn draw_grid(
 /// Paint KiCad 10.99's built-in default A4 drawing sheet in page coordinates.
 pub(crate) fn draw_worksheet(
     painter: &egui::Painter,
+    origin: Pos2,
     transform: &SchematicTransform,
     info: WorksheetInfo<'_>,
 ) {
@@ -89,6 +99,7 @@ pub(crate) fn draw_worksheet(
         painter.rect_stroke(
             rect(
                 transform,
+                origin,
                 [inset, inset],
                 [SCHEMATIC_PAGE_WIDTH - inset, SCHEMATIC_PAGE_HEIGHT - inset],
             ),
@@ -98,12 +109,13 @@ pub(crate) fn draw_worksheet(
         );
     }
 
-    draw_coordinate_bands(painter, transform, color, right, bottom);
-    draw_title_block(painter, transform, info, color, stroke, right, bottom);
+    draw_coordinate_bands(painter, origin, transform, color, right, bottom);
+    draw_title_block(painter, origin, transform, info, color, stroke, right, bottom);
 }
 
 fn draw_coordinate_bands(
     painter: &egui::Painter,
+    origin: Pos2,
     transform: &SchematicTransform,
     color: Color32,
     right: f64,
@@ -120,7 +132,7 @@ fn draw_coordinate_bands(
                 (bottom, bottom - FRAME_REPEAT_MM),
             ] {
                 painter.line_segment(
-                    [point(transform, x, top), point(transform, x, bottom_y)],
+                    [point(transform, origin, x, top), point(transform, origin, x, bottom_y)],
                     Stroke::new(mm(transform, FRAME_LINE_MM).max(0.6), color),
                 );
             }
@@ -131,7 +143,7 @@ fn draw_coordinate_bands(
                 (right, right - FRAME_REPEAT_MM),
             ] {
                 painter.line_segment(
-                    [point(transform, left, y), point(transform, right_x, y)],
+                    [point(transform, origin, left, y), point(transform, origin, right_x, y)],
                     Stroke::new(mm(transform, FRAME_LINE_MM).max(0.6), color),
                 );
             }
@@ -141,7 +153,7 @@ fn draw_coordinate_bands(
         if label_x < right {
             for y in [FRAME_MARGIN_MM + 1.0, bottom - 1.0] {
                 painter.text(
-                    point(transform, label_x, y),
+                    point(transform, origin, label_x, y),
                     Align2::CENTER_CENTER,
                     (index + 1).to_string(),
                     font.clone(),
@@ -153,7 +165,7 @@ fn draw_coordinate_bands(
             let label = char::from_u32('A' as u32 + index).unwrap_or('?').to_string();
             for x in [FRAME_MARGIN_MM + 1.0, right - 1.0] {
                 painter.text(
-                    point(transform, x, label_y),
+                    point(transform, origin, x, label_y),
                     Align2::CENTER_CENTER,
                     label.clone(),
                     font.clone(),
@@ -167,6 +179,7 @@ fn draw_coordinate_bands(
 #[allow(clippy::too_many_arguments)]
 fn draw_title_block(
     painter: &egui::Painter,
+    origin: Pos2,
     transform: &SchematicTransform,
     info: WorksheetInfo<'_>,
     color: Color32,
@@ -174,7 +187,7 @@ fn draw_title_block(
     right: f64,
     bottom: f64,
 ) {
-    let at = |x: f64, y: f64| point(transform, right - x, bottom - y);
+    let at = |x: f64, y: f64| point(transform, origin, right - x, bottom - y);
     let line = |start: [f64; 2], end: [f64; 2]| {
         painter.line_segment([at(start[0], start[1]), at(end[0], end[1])], stroke);
     };
@@ -230,6 +243,7 @@ mod tests {
                 let painter = ui.painter();
                 draw_worksheet(
                     painter,
+                    ui.max_rect().min,
                     &transform,
                     WorksheetInfo {
                         title: "Demo",
@@ -241,7 +255,11 @@ mod tests {
                     },
                 );
                 draw_grid(painter, ui.max_rect(), &transform, true);
-                painter.circle_filled(point(&transform, 20.0, 20.0), 2.0, Color32::RED);
+                painter.circle_filled(
+                    point(&transform, ui.max_rect().min, 20.0, 20.0),
+                    2.0,
+                    Color32::RED,
+                );
             });
         });
         assert_eq!(Point::new(0.0, 0.0).x, 0.0);

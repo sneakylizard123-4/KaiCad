@@ -13,7 +13,7 @@ use std::path::Path;
 
 use core::component::{
     Component, ComponentMirror, ComponentPin, ComponentPlacement, ComponentProperty,
-    ComponentPropertyPlacement,
+    ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire, WirePoint};
 use core::{Point, PreservedNode, SourceDocument, Symbol};
@@ -418,6 +418,13 @@ fn parse_component(
     })
 }
 
+fn find_child_list<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> {
+    items.iter().find_map(|item| {
+        let child = item.items()?;
+        (child.first()?.atom()? == name).then_some(child)
+    })
+}
+
 fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
     node.items()
         .unwrap_or_default()
@@ -426,7 +433,31 @@ fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
         .filter_map(|item| {
             let name = item.items()?.get(1)?.atom()?.to_string();
             let (position, rotation) = parse_at(item).ok()?;
-            Some(ComponentPropertyPlacement { name, position, rotation })
+            let effects = item.child("effects").unwrap_or_default();
+            let font_size = find_child_list(effects, "font")
+                .and_then(|font| find_child_list(font, "size"))
+                .and_then(|size| size.get(1)?.atom()?.parse::<f64>().ok())
+                .filter(|size| size.is_finite() && *size > 0.0)
+                .unwrap_or(DEFAULT_PROPERTY_FONT_SIZE);
+            let mut placement = ComponentPropertyPlacement {
+                name,
+                position,
+                rotation,
+                font_size,
+                ..Default::default()
+            };
+            if let Some(justify) = find_child_list(effects, "justify") {
+                for token in justify.iter().skip(1).filter_map(SExpr::atom) {
+                    match token {
+                        "left" => placement.justify_left = true,
+                        "right" => placement.justify_right = true,
+                        "top" => placement.justify_top = true,
+                        "bottom" => placement.justify_bottom = true,
+                        _ => {}
+                    }
+                }
+            }
+            Some(placement)
         })
         .collect()
 }

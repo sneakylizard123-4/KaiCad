@@ -3,7 +3,7 @@
 ## Status and scope
 
 **Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4/UI-5 visual and interaction
-increments are implemented and verified (486 workspace tests). M2 is the next
+increments are implemented and verified (487 workspace tests). M2 is the next
 schematic increment; a bounded standalone PCB slice can proceed in parallel.
 This plan does not claim KiCad feature parity.
 
@@ -66,7 +66,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 486.
+the current verified workspace total is 487.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.

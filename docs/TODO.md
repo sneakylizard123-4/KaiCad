@@ -533,7 +533,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **486 passing tests**, clean `cargo clippy --workspace
+The workspace has **487 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [Week 1 tasks](#week-1--project-scaffolding-historical-record) for Week 1 evidence,
@@ -947,7 +947,7 @@ document fully before writing code.
 ### 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 486 passing, 0 failing
+- **Tests:** 487 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later

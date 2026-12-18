@@ -84,8 +84,15 @@ pub struct ComponentPin {
     pub alternate: String,
 }
 
-/// Absolute position and rotation of a named component property.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Default component field text height in schematic millimetres.
+pub const DEFAULT_PROPERTY_FONT_SIZE: f64 = 1.27;
+
+fn default_property_font_size() -> f64 {
+    DEFAULT_PROPERTY_FONT_SIZE
+}
+
+/// Absolute position, rotation and text style of a named component property.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComponentPropertyPlacement {
     /// Property name, matched to the corresponding preserved source occurrence.
     pub name: String,
@@ -93,6 +100,36 @@ pub struct ComponentPropertyPlacement {
     pub position: Point,
     /// Field rotation in degrees.
     pub rotation: f64,
+    /// Field text height in schematic millimetres.
+    #[serde(default = "default_property_font_size")]
+    pub font_size: f64,
+    /// Whether the field text is left-justified at its position.
+    #[serde(default)]
+    pub justify_left: bool,
+    /// Whether the field text is right-justified at its position.
+    #[serde(default)]
+    pub justify_right: bool,
+    /// Whether the field text is top-justified at its position.
+    #[serde(default)]
+    pub justify_top: bool,
+    /// Whether the field text is bottom-justified at its position.
+    #[serde(default)]
+    pub justify_bottom: bool,
+}
+
+impl Default for ComponentPropertyPlacement {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            position: Point::default(),
+            rotation: 0.0,
+            font_size: DEFAULT_PROPERTY_FONT_SIZE,
+            justify_left: false,
+            justify_right: false,
+            justify_top: false,
+            justify_bottom: false,
+        }
+    }
 }
 
 /// Position, rotation, unit and body style of a placed schematic component.
@@ -212,11 +249,13 @@ mod tests {
                     name: "Reference".to_string(),
                     position: Point::new(10.0, 20.0),
                     rotation: 90.0,
+                    ..Default::default()
                 },
                 ComponentPropertyPlacement {
                     name: "Value".to_string(),
                     position: Point::new(11.0, 18.0),
                     rotation: 0.0,
+                    ..Default::default()
                 },
             ],
             ..Component::default()

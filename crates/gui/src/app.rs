@@ -4615,6 +4615,7 @@ fn schematic_symbol_bounds(
 
 fn draw_symbol_component(
     painter: &egui::Painter,
+    origin: egui::Pos2,
     transform: &SchematicTransform,
     component: &core::component::Component,
     symbol: &core::Symbol,
@@ -4623,7 +4624,7 @@ fn draw_symbol_component(
 ) {
     let map = |p: Point| {
         let [x, y] = transform.schematic_to_screen(p.x, p.y);
-        egui::pos2(x as f32, y as f32)
+        egui::pos2(origin.x + x as f32, origin.y + y as f32)
     };
     let stroke_color = if selected { selection_color } else { theme::schematic::COMPONENT_OUTLINE };
     for g in &symbol.graphics {
@@ -4741,7 +4742,8 @@ fn draw_symbol_component(
         }
     }
 
-    // reference/value labels (keep simple, placed around symbol bounds)
+    // Reference/Value fields: use KiCad's absolute property placements when
+    // available, otherwise fall back to positions around the symbol bounds.
     let bounds = schematic_symbol_bounds(component, symbol);
     let anchor = bounds
         .map(|b| (Point::new((b[0] + b[2]) / 2.0, b[1]), Point::new((b[0] + b[2]) / 2.0, b[3])));
@@ -4752,15 +4754,61 @@ fn draw_symbol_component(
         .find(|p| p.name == "Value")
         .map(|p| p.value.clone())
         .unwrap_or_default();
-    if let Some((top, bottom)) = anchor {
-        painter.text(
-            map(Point::new(top.x, top.y - 1.0)),
-            egui::Align2::CENTER_BOTTOM,
-            ref_text,
-            egui::FontId::proportional(11.0),
-            theme::schematic::REFERENCE,
-        );
-        if !value_text.is_empty() {
+    let draw_placed = |name: &str, text: &str, color: Color32, base_size: f32| -> bool {
+        let Some(placement) = component.property_placements.iter().find(|p| p.name == name) else {
+            return false;
+        };
+        let align = egui::Align2([
+            if placement.justify_left {
+                egui::Align::Min
+            } else if placement.justify_right {
+                egui::Align::Max
+            } else {
+                egui::Align::Center
+            },
+            if placement.justify_top {
+                egui::Align::Min
+            } else if placement.justify_bottom {
+                egui::Align::Max
+            } else {
+                egui::Align::Center
+            },
+        ]);
+        let font_size = base_size
+            * (placement.font_size / core::component::DEFAULT_PROPERTY_FONT_SIZE).max(0.0) as f32;
+        let font = egui::FontId::proportional(font_size.max(1.0));
+        let galley = painter.layout_no_wrap(text.to_string(), font, color);
+        let angle = -placement.rotation.to_radians() as f32;
+        // with_angle_and_anchor rotates around the anchor inside the text box,
+        // so first place the box with the anchor at the field position.
+        let rect = align.anchor_size(map(placement.position), galley.size());
+        let shape = egui::epaint::TextShape::new(rect.min, galley, color)
+            .with_angle_and_anchor(angle, align);
+        painter.add(egui::Shape::Text(shape));
+        true
+    };
+    if !draw_placed("Reference", &ref_text, theme::schematic::REFERENCE, 11.0) {
+        if let Some((top, _)) = anchor {
+            painter.text(
+                map(Point::new(top.x, top.y - 1.0)),
+                egui::Align2::CENTER_BOTTOM,
+                ref_text,
+                egui::FontId::proportional(11.0),
+                theme::schematic::REFERENCE,
+            );
+        } else {
+            let p = map(component.placement.position);
+            painter.text(
+                p,
+                egui::Align2::CENTER_CENTER,
+                ref_text,
+                egui::FontId::proportional(11.0),
+                theme::schematic::REFERENCE,
+            );
+        }
+    }
+    if !value_text.is_empty() && !draw_placed("Value", &value_text, theme::schematic::VALUE, 10.0) {
+        if let Some((_, bottom)) = anchor {
             painter.text(
                 map(Point::new(bottom.x, bottom.y + 1.0)),
                 egui::Align2::CENTER_TOP,
@@ -4769,15 +4817,6 @@ fn draw_symbol_component(
                 theme::schematic::VALUE,
             );
         }
-    } else {
-        let p = map(component.placement.position);
-        painter.text(
-            p,
-            egui::Align2::CENTER_CENTER,
-            ref_text,
-            egui::FontId::proportional(11.0),
-            theme::schematic::REFERENCE,
-        );
     }
 }
 fn draw_schematic(
@@ -4806,6 +4845,7 @@ fn draw_schematic(
         .unwrap_or_else(|| "Untitled schematic".to_string());
     crate::schematic_canvas::draw_worksheet(
         &painter,
+        rect.min,
         &transform,
         crate::schematic_canvas::WorksheetInfo {
             title: &title,
@@ -4854,6 +4894,7 @@ fn draw_schematic(
         if let Some(symbol) = symbol {
             draw_symbol_component(
                 &painter,
+                rect.min,
                 &transform,
                 component,
                 symbol,
@@ -6075,6 +6116,182 @@ mod tests {
             app.central_panel(context);
         });
         assert!(!output.shapes.is_empty(), "schematic shell did not paint");
+    }
+
+    #[test]
+    fn schematic_symbols_wires_and_text_share_canvas_origin_across_zoom() {
+        fn visit_shape(
+            shape: &egui::Shape,
+            rects: &mut Vec<egui::Rect>,
+            segments: &mut Vec<[egui::Pos2; 2]>,
+            texts: &mut Vec<(egui::Pos2, f32, egui::Vec2, String)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect) => rects.push(rect.rect),
+                egui::Shape::LineSegment { points, .. } => segments.push(*points),
+                egui::Shape::Text(text) => texts.push((
+                    text.pos,
+                    text.angle,
+                    text.galley.size(),
+                    text.galley.text().to_string(),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit_shape(shape, rects, segments, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let data = core::project::SchematicData {
+            sheets: vec![core::sheet::Sheet {
+                id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"schematic-origin-root"),
+                name: "Root".to_string(),
+                wires: vec![core::sheet::Wire {
+                    points: vec![Point::new(40.0, 50.0), Point::new(50.0, 50.0)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            symbols: vec![core::Symbol {
+                name: "Device:R".to_string(),
+                graphics: vec![core::symbol::SymbolGraphic::Rectangle {
+                    start: Point::new(-1.0, -2.0),
+                    end: Point::new(1.0, 2.0),
+                    style: Default::default(),
+                }],
+                ..Default::default()
+            }],
+            components: vec![core::component::Component {
+                reference_designator: "R1".to_string(),
+                library_id: "Device:R".to_string(),
+                placement: core::component::ComponentPlacement {
+                    position: Point::new(50.0, 50.0),
+                    unit: 1,
+                    ..Default::default()
+                },
+                properties: vec![core::component::ComponentProperty {
+                    name: "Value".to_string(),
+                    value: "10k".to_string(),
+                }],
+                property_placements: vec![
+                    core::component::ComponentPropertyPlacement {
+                        name: "Reference".to_string(),
+                        position: Point::new(52.07, 48.26),
+                        rotation: 0.0,
+                        justify_left: true,
+                        ..Default::default()
+                    },
+                    core::component::ComponentPropertyPlacement {
+                        name: "Value".to_string(),
+                        position: Point::new(52.07, 50.8),
+                        rotation: 90.0,
+                        justify_left: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let document = SchematicDocument::from_data(data);
+        let origin = egui::Pos2::new(230.0, 40.0);
+        let size = [700.0, 500.0];
+        let rect = egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32));
+        let context = egui::Context::default();
+
+        for zoom in [1.0, 2.0] {
+            let transform = SchematicTransform::for_view(
+                document.data(),
+                size[0],
+                size[1],
+                BoardView { zoom, ..Default::default() },
+            )
+            .expect("transform");
+            let map = |point: Point| {
+                let [x, y] = transform.schematic_to_screen(point.x, point.y);
+                origin + egui::vec2(x as f32, y as f32)
+            };
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_schematic(ui, rect, transform, &document, false);
+                    });
+                },
+            );
+            let mut rects = Vec::new();
+            let mut segments = Vec::new();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                visit_shape(&clipped.shape, &mut rects, &mut segments, &mut texts);
+            }
+
+            let wire_start = map(Point::new(40.0, 50.0));
+            let component_origin = map(Point::new(50.0, 50.0));
+            assert!(
+                segments.iter().any(|[start, end]| {
+                    ((*start - wire_start).length() < 0.05
+                        && (*end - component_origin).length() < 0.05)
+                        || ((*end - wire_start).length() < 0.05
+                            && (*start - component_origin).length() < 0.05)
+                }),
+                "wire segment missing at the expected absolute screen position (zoom {zoom})"
+            );
+
+            let expected_symbol_rect =
+                egui::Rect::from_two_pos(map(Point::new(49.0, 48.0)), map(Point::new(51.0, 52.0)));
+            let symbol_rect = rects
+                .iter()
+                .find(|rect| {
+                    (rect.min - expected_symbol_rect.min).length() < 0.05
+                        && (rect.max - expected_symbol_rect.max).length() < 0.05
+                })
+                .unwrap_or_else(|| {
+                    panic!("symbol rectangle is not aligned with the canvas origin (zoom {zoom})")
+                });
+            assert!((symbol_rect.center() - component_origin).length() < 0.05);
+
+            let reference = texts
+                .iter()
+                .find(|(_, _, _, text)| text == "R1")
+                .unwrap_or_else(|| panic!("reference text missing (zoom {zoom})"));
+            let reference_pos =
+                map(Point::new(52.07, 48.26)) - egui::vec2(0.0, reference.2.y / 2.0);
+            assert!(
+                (reference.0 - reference_pos).length() < 0.05 && reference.1 == 0.0,
+                "reference text is not anchored at the KiCad field position (zoom {zoom})"
+            );
+            let value = texts
+                .iter()
+                .find(|(_, _, _, text)| text == "10k")
+                .unwrap_or_else(|| panic!("value text missing (zoom {zoom})"));
+            let value_anchor = map(Point::new(52.07, 50.8));
+            let rotated_offset =
+                egui::emath::Rot2::from_angle(value.1) * egui::vec2(0.0, value.2.y / 2.0);
+            assert!(
+                (value.0 + rotated_offset - value_anchor).length() < 0.05
+                    && (value.1 + std::f32::consts::FRAC_PI_2).abs() < 0.001,
+                "rotated value text is not anchored at the KiCad field position (zoom {zoom})"
+            );
+            let nearby_texts = texts
+                .iter()
+                .filter(|(pos, _, _, _)| {
+                    (*pos - component_origin).length() < 30.0 * transform.scale() as f32
+                })
+                .count();
+            assert!(
+                nearby_texts >= 2,
+                "symbol reference/value text is not aligned with the symbol (zoom {zoom})"
+            );
+        }
     }
 
     #[test]

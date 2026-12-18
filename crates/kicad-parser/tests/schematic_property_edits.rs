@@ -151,6 +151,12 @@ fn semantic_value_and_footprint_edits_merge_with_preserved_properties() {
     assert!(preserved_property(component, "Footprint").source.ends_with(&footprint_suffix));
     assert_eq!(preserved_property(component, "Reference").source, reference_source);
     assert_eq!(component.property_placements[0].position, Point::new(52.07, 48.26));
+    assert_eq!(component.property_placements[0].rotation, 0.0);
+    assert_eq!(component.property_placements[0].font_size, 1.27);
+    assert!(component.property_placements[0].justify_left);
+    assert!(!component.property_placements[0].justify_right);
+    assert!(!component.property_placements[0].justify_top);
+    assert!(!component.property_placements[0].justify_bottom);
     assert!(!reopened.data.symbols.is_empty());
     assert!(reopened.data.nets.is_empty());
 
