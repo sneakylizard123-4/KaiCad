@@ -15,7 +15,9 @@ use core::component::{
     Component, ComponentMirror, ComponentPin, ComponentPlacement, ComponentProperty,
     ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE,
 };
-use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire, WirePoint};
+use core::sheet::{
+    Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire, WirePoint,
+};
 use core::{Point, PreservedNode, SourceDocument, Symbol};
 use uuid::Uuid;
 
@@ -425,6 +427,27 @@ fn find_child_list<'a>(items: &'a [SExpr], name: &str) -> Option<&'a [SExpr]> {
     })
 }
 
+fn parse_text_effects(effects: &[SExpr]) -> (f64, [bool; 4]) {
+    let font_size = find_child_list(effects, "font")
+        .and_then(|font| find_child_list(font, "size"))
+        .and_then(|size| size.get(1)?.atom()?.parse::<f64>().ok())
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .unwrap_or(DEFAULT_PROPERTY_FONT_SIZE);
+    let mut justify = [false; 4];
+    if let Some(node) = find_child_list(effects, "justify") {
+        for token in node.iter().skip(1).filter_map(SExpr::atom) {
+            match token {
+                "left" => justify[0] = true,
+                "right" => justify[1] = true,
+                "top" => justify[2] = true,
+                "bottom" => justify[3] = true,
+                _ => {}
+            }
+        }
+    }
+    (font_size, justify)
+}
+
 fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
     node.items()
         .unwrap_or_default()
@@ -434,30 +457,17 @@ fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
             let name = item.items()?.get(1)?.atom()?.to_string();
             let (position, rotation) = parse_at(item).ok()?;
             let effects = item.child("effects").unwrap_or_default();
-            let font_size = find_child_list(effects, "font")
-                .and_then(|font| find_child_list(font, "size"))
-                .and_then(|size| size.get(1)?.atom()?.parse::<f64>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0)
-                .unwrap_or(DEFAULT_PROPERTY_FONT_SIZE);
-            let mut placement = ComponentPropertyPlacement {
+            let (font_size, justify) = parse_text_effects(effects);
+            Some(ComponentPropertyPlacement {
                 name,
                 position,
                 rotation,
                 font_size,
-                ..Default::default()
-            };
-            if let Some(justify) = find_child_list(effects, "justify") {
-                for token in justify.iter().skip(1).filter_map(SExpr::atom) {
-                    match token {
-                        "left" => placement.justify_left = true,
-                        "right" => placement.justify_right = true,
-                        "top" => placement.justify_top = true,
-                        "bottom" => placement.justify_bottom = true,
-                        _ => {}
-                    }
-                }
-            }
-            Some(placement)
+                justify_left: justify[0],
+                justify_right: justify[1],
+                justify_top: justify[2],
+                justify_bottom: justify[3],
+            })
         })
         .collect()
 }
@@ -588,6 +598,40 @@ fn parse_sheet(node: &SExpr, parent: Uuid) -> Result<Sheet, ParseError> {
             format!("kicad-schematic-sheet|{}|{}|{}", position.x, position.y, file_name).as_bytes(),
         )
     });
+    let mut pins = Vec::new();
+    for child in node.items().unwrap_or_default().iter().skip(1) {
+        if child.head() != Some("pin") {
+            continue;
+        }
+        let items = child.items().unwrap_or_default();
+        let pin_name = items.get(1).and_then(SExpr::atom).unwrap_or_default().to_string();
+        let electrical_type =
+            super::pin_type(items.get(2).and_then(SExpr::atom).unwrap_or_default());
+        let (pin_position, rotation) = parse_at(child)?;
+        let effects = child.child("effects").unwrap_or_default();
+        let (font_size, justify) = parse_text_effects(effects);
+        let ordinal = pins.len();
+        let pin_id = parse_uuid(child).unwrap_or_else(|| {
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!(
+                    "kicad-schematic-sheet-pin|{id}|{ordinal}|{pin_name}|{}|{}|{rotation}",
+                    pin_position.x, pin_position.y
+                )
+                .as_bytes(),
+            )
+        });
+        pins.push(SheetPin {
+            id: pin_id,
+            name: pin_name,
+            electrical_type,
+            position: pin_position,
+            rotation,
+            font_size,
+            justify_left: justify[0],
+            justify_right: justify[1],
+        });
+    }
     Ok(Sheet {
         id,
         name: if name.is_empty() { "Sheet".to_string() } else { name },
@@ -595,6 +639,7 @@ fn parse_sheet(node: &SExpr, parent: Uuid) -> Result<Sheet, ParseError> {
         file_name,
         position,
         size,
+        pins,
         preserved: preserved_children(node, &["at", "size", "uuid"]),
         ..Sheet::default()
     })
@@ -1012,6 +1057,9 @@ mod tests {
   (sheet (at 100 100) (size 20 10)
     (property "Sheetname" "Power" (at 100 100 0))
     (property "Sheetfile" "power.kicad_sch" (at 100 100 0))
+    (pin "EN" input (at 120 102.54 0)
+      (effects (font (size 1.27 1.27)) (justify right))
+      (uuid "00000000-0000-0000-0000-00000000000b"))
     (uuid "00000000-0000-0000-0000-000000000009"))
   (sheet_instances (path "/" (page "1")))
   (text "note" (at 0 0 0) (uuid "00000000-0000-0000-0000-00000000000a"))
@@ -1039,6 +1087,19 @@ mod tests {
         assert_eq!(component.placement.unit, 1);
         assert_eq!(data.sheets[1].name, "Power");
         assert_eq!(data.sheets[1].file_name, "power.kicad_sch");
+        let pin = &data.sheets[1].pins[0];
+        assert_eq!(data.sheets[1].pins.len(), 1);
+        assert_eq!(pin.name, "EN");
+        assert!(matches!(pin.electrical_type, core::symbol::PinType::Input));
+        assert_eq!(pin.position, core::Point::new(120.0, 102.54));
+        assert_eq!(pin.rotation, 0.0);
+        assert_eq!(pin.font_size, 1.27);
+        assert!(pin.justify_right);
+        assert!(!pin.justify_left);
+        assert_eq!(
+            pin.id,
+            uuid::Uuid::parse_str("00000000-0000-0000-0000-00000000000b").expect("pin uuid")
+        );
         assert!(imported.warnings.iter().any(|warning| warning.contains("text")));
     }
 
@@ -1055,6 +1116,8 @@ mod tests {
         let restored = parse_schematic(&document).expect("written schematic parses");
         assert_eq!(restored.data.components.len(), 1);
         assert_eq!(restored.data.sheets.len(), 2);
+        assert_eq!(restored.data.sheets[1].pins.len(), 1);
+        assert_eq!(restored.data.sheets[1].pins[0].name, "EN");
         assert_eq!(
             restored.data.components[0]
                 .properties

@@ -24,7 +24,9 @@ pub use net::{Net, NetClass};
 pub use pcb::{BoundingBox, LayerKind, PcbLayer, PcbOutline, Stackup};
 pub use project::{PcbData, Project, ProjectMetadata, SchematicData};
 pub use proposal::ChangeProposal;
-pub use sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire, WirePoint};
+pub use sheet::{
+    Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire, WirePoint,
+};
 pub use source::{PreservedNode, SourceDocument};
 pub use symbol::{Pin, PinDirection, PinPosition, PinType, Symbol};
 pub use symbol_library::{SymbolLibrary, SymbolLibrarySource};

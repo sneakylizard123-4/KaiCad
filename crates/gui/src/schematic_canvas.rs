@@ -46,8 +46,14 @@ pub(crate) fn rect(
     )
 }
 
+/// Convert a KiCad text height in millimetres to an egui font size.
+///
+/// KiCad measures text by glyph height, while egui font sizes use the em
+/// square. The default proportional font has a glyph height of about 0.7 em,
+/// so scale the schematic height to keep text proportional to the drawing.
 pub(crate) fn text_size(transform: &SchematicTransform, height_mm: f64) -> FontId {
-    FontId::proportional(mm(transform, height_mm).max(1.0))
+    const EM_PER_TEXT_HEIGHT: f64 = 1.4;
+    FontId::proportional(mm(transform, height_mm * EM_PER_TEXT_HEIGHT).max(1.0))
 }
 
 pub(crate) fn draw_grid(

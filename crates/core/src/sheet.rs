@@ -22,6 +22,9 @@ pub struct Sheet {
     /// Sheet-symbol size in schematic millimetres.
     #[serde(default)]
     pub size: crate::geometry::Point,
+    /// Hierarchical sheet pins drawn on this sheet symbol's border.
+    #[serde(default)]
+    pub pins: Vec<SheetPin>,
     /// Electrical junctions on this sheet.
     #[serde(default)]
     pub junctions: Vec<Junction>,
@@ -34,6 +37,51 @@ pub struct Sheet {
     /// Source document for a child sheet file, retained for bundle export.
     #[serde(default)]
     pub source: Option<crate::SourceDocument>,
+}
+
+fn default_sheet_pin_font_size() -> f64 {
+    1.27
+}
+
+/// A hierarchical sheet pin drawn on a child-sheet symbol border.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SheetPin {
+    /// Stable pin UUID from the source, or a deterministic fallback.
+    pub id: Uuid,
+    /// Pin label shown inside the sheet border.
+    pub name: String,
+    /// Electrical type of the pin.
+    #[serde(default)]
+    pub electrical_type: crate::symbol::PinType,
+    /// Connection point on the sheet border in schematic millimetres.
+    pub position: crate::geometry::Point,
+    /// Pin rotation in degrees: 0 right, 90 top, 180 left, 270 bottom.
+    #[serde(default)]
+    pub rotation: f64,
+    /// Pin label text height in schematic millimetres.
+    #[serde(default = "default_sheet_pin_font_size")]
+    pub font_size: f64,
+    /// Whether the pin label is left-justified at its anchor.
+    #[serde(default)]
+    pub justify_left: bool,
+    /// Whether the pin label is right-justified at its anchor.
+    #[serde(default)]
+    pub justify_right: bool,
+}
+
+impl Default for SheetPin {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            name: String::new(),
+            electrical_type: crate::symbol::PinType::Unspecified,
+            position: crate::geometry::Point::default(),
+            rotation: 0.0,
+            font_size: default_sheet_pin_font_size(),
+            justify_left: false,
+            justify_right: false,
+        }
+    }
 }
 
 /// An electrical junction where three or more wires meet.

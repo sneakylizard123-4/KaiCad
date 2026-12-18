@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use core::Point;
-use core::sheet::LabelType;
+use core::sheet::{LabelType, SheetPin};
+use core::symbol::PinType;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use pcb::{DrcReport, DrcSeverity, PcbDesign, run_drc};
 use renderer::{
@@ -4613,6 +4614,97 @@ fn schematic_symbol_bounds(
     Some([min_x, min_y, max_x, max_y])
 }
 
+/// Paint text with its KiCad anchor point placed at `anchor_pos` and rotated
+/// by `angle` radians clockwise around that anchor.
+fn draw_anchored_text(
+    painter: &egui::Painter,
+    anchor_pos: egui::Pos2,
+    align: egui::Align2,
+    angle: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_string(), font, color);
+    // with_angle_and_anchor rotates around the anchor inside the text box,
+    // so first place the box with the anchor at the requested point.
+    let rect = align.anchor_size(anchor_pos, galley.size());
+    let shape =
+        egui::epaint::TextShape::new(rect.min, galley, color).with_angle_and_anchor(angle, align);
+    painter.add(egui::Shape::Text(shape));
+}
+
+/// Default text height for schematic items that store no explicit font size.
+const SCHEMATIC_TEXT_SIZE_MM: f64 = 1.27;
+/// Gap in millimetres between a sheet pin marker and its label.
+const SHEET_PIN_LABEL_GAP_MM: f64 = 0.1905;
+
+fn draw_sheet_pin(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    transform: &SchematicTransform,
+    pin: &SheetPin,
+) {
+    let map = |point: Point| {
+        let [x, y] = transform.schematic_to_screen(point.x, point.y);
+        origin + egui::vec2(x as f32, y as f32)
+    };
+    let radians = pin.rotation.to_radians();
+    // KiCad sheet-pin rotation points out of the sheet:
+    // 0 right, 90 top, 180 left, 270 bottom.
+    let outward = (radians.cos(), -radians.sin());
+    let inward = (-outward.0, -outward.1);
+    let perpendicular = (-outward.1, outward.0);
+    let size = pin.font_size.max(0.1);
+    let half = size / 2.0;
+    let at = |along_in: f64, along_perp: f64| {
+        Point::new(
+            pin.position.x + inward.0 * along_in + perpendicular.0 * along_perp,
+            pin.position.y + inward.1 * along_in + perpendicular.1 * along_perp,
+        )
+    };
+    let points = match pin.electrical_type {
+        PinType::Input => {
+            vec![at(size, 0.0), at(half, half), at(0.0, half), at(0.0, -half), at(half, -half)]
+        }
+        PinType::Output => {
+            vec![at(0.0, 0.0), at(half, half), at(size, half), at(size, -half), at(half, -half)]
+        }
+        PinType::Bidirectional | PinType::TriState => {
+            vec![at(0.0, 0.0), at(half, half), at(size, 0.0), at(half, -half)]
+        }
+        _ => vec![at(0.0, -half), at(0.0, half), at(size, half), at(size, -half)],
+    };
+    let color = theme::schematic::SHEET_LABEL;
+    painter.add(egui::Shape::closed_line(
+        points.into_iter().map(map).collect(),
+        egui::Stroke::new(crate::schematic_canvas::mm(transform, 0.1524).max(1.0_f32), color),
+    ));
+
+    let pin_screen = map(pin.position);
+    let label_offset = crate::schematic_canvas::mm(transform, size + SHEET_PIN_LABEL_GAP_MM);
+    let anchor_pos = pin_screen + egui::vec2(inward.0 as f32, inward.1 as f32) * label_offset;
+    let horizontal = if pin.justify_left {
+        egui::Align::Min
+    } else if pin.justify_right {
+        egui::Align::Max
+    } else {
+        egui::Align::Center
+    };
+    let align = egui::Align2([horizontal, egui::Align::Center]);
+    let vertical = (pin.rotation - 90.0).abs() < 0.5 || (pin.rotation - 270.0).abs() < 0.5;
+    let angle = if vertical { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+    draw_anchored_text(
+        painter,
+        anchor_pos,
+        align,
+        angle,
+        &pin.name,
+        crate::schematic_canvas::text_size(transform, size),
+        color,
+    );
+}
+
 fn draw_symbol_component(
     painter: &egui::Painter,
     origin: egui::Pos2,
@@ -4688,6 +4780,8 @@ fn draw_symbol_component(
     }
 
     // pins
+    let pin_font = crate::schematic_canvas::text_size(transform, SCHEMATIC_TEXT_SIZE_MM);
+    let pin_text_offset = crate::schematic_canvas::mm(transform, 0.5);
     for pin in &symbol.pins {
         if !symbol_pin_applies(pin, component) || !pin.visible {
             continue;
@@ -4708,12 +4802,13 @@ fn draw_symbol_component(
         );
         painter.circle_filled(pconn, 1.8_f32, theme::schematic::JUNCTION);
         if !pin.number.is_empty() && symbol.pin_numbers_visible {
-            let mid = egui::pos2((pconn.x + proot.x) / 2.0, (pconn.y + proot.y) / 2.0 - 3.0);
+            let mid =
+                egui::pos2((pconn.x + proot.x) / 2.0, (pconn.y + proot.y) / 2.0 - pin_text_offset);
             painter.text(
                 mid,
                 egui::Align2::CENTER_BOTTOM,
                 &pin.number,
-                egui::FontId::proportional(8.0),
+                pin_font.clone(),
                 theme::schematic::PIN_NUMBER,
             );
         }
@@ -4723,22 +4818,16 @@ fn draw_symbol_component(
             let dy = proot.y - pconn.y;
             let (align, pos) = if dx.abs() > dy.abs() {
                 if dx > 0.0 {
-                    (egui::Align2::LEFT_CENTER, egui::pos2(proot.x + 3.0, proot.y))
+                    (egui::Align2::LEFT_CENTER, egui::pos2(proot.x + pin_text_offset, proot.y))
                 } else {
-                    (egui::Align2::RIGHT_CENTER, egui::pos2(proot.x - 3.0, proot.y))
+                    (egui::Align2::RIGHT_CENTER, egui::pos2(proot.x - pin_text_offset, proot.y))
                 }
             } else if dy > 0.0 {
-                (egui::Align2::CENTER_TOP, egui::pos2(proot.x, proot.y + 3.0))
+                (egui::Align2::CENTER_TOP, egui::pos2(proot.x, proot.y + pin_text_offset))
             } else {
-                (egui::Align2::CENTER_BOTTOM, egui::pos2(proot.x, proot.y - 3.0))
+                (egui::Align2::CENTER_BOTTOM, egui::pos2(proot.x, proot.y - pin_text_offset))
             };
-            painter.text(
-                pos,
-                align,
-                &pin.name,
-                egui::FontId::proportional(8.0),
-                theme::schematic::PIN_NAME,
-            );
+            painter.text(pos, align, &pin.name, pin_font.clone(), theme::schematic::PIN_NAME);
         }
     }
 
@@ -4754,7 +4843,7 @@ fn draw_symbol_component(
         .find(|p| p.name == "Value")
         .map(|p| p.value.clone())
         .unwrap_or_default();
-    let draw_placed = |name: &str, text: &str, color: Color32, base_size: f32| -> bool {
+    let draw_placed = |name: &str, text: &str, color: Color32| -> bool {
         let Some(placement) = component.property_placements.iter().find(|p| p.name == name) else {
             return false;
         };
@@ -4774,26 +4863,20 @@ fn draw_symbol_component(
                 egui::Align::Center
             },
         ]);
-        let font_size = base_size
-            * (placement.font_size / core::component::DEFAULT_PROPERTY_FONT_SIZE).max(0.0) as f32;
-        let font = egui::FontId::proportional(font_size.max(1.0));
-        let galley = painter.layout_no_wrap(text.to_string(), font, color);
+        let font = crate::schematic_canvas::text_size(transform, placement.font_size);
         let angle = -placement.rotation.to_radians() as f32;
-        // with_angle_and_anchor rotates around the anchor inside the text box,
-        // so first place the box with the anchor at the field position.
-        let rect = align.anchor_size(map(placement.position), galley.size());
-        let shape = egui::epaint::TextShape::new(rect.min, galley, color)
-            .with_angle_and_anchor(angle, align);
-        painter.add(egui::Shape::Text(shape));
+        draw_anchored_text(painter, map(placement.position), align, angle, text, font, color);
         true
     };
-    if !draw_placed("Reference", &ref_text, theme::schematic::REFERENCE, 11.0) {
+    let fallback_font =
+        crate::schematic_canvas::text_size(transform, core::component::DEFAULT_PROPERTY_FONT_SIZE);
+    if !draw_placed("Reference", &ref_text, theme::schematic::REFERENCE) {
         if let Some((top, _)) = anchor {
             painter.text(
                 map(Point::new(top.x, top.y - 1.0)),
                 egui::Align2::CENTER_BOTTOM,
                 ref_text,
-                egui::FontId::proportional(11.0),
+                fallback_font.clone(),
                 theme::schematic::REFERENCE,
             );
         } else {
@@ -4802,18 +4885,18 @@ fn draw_symbol_component(
                 p,
                 egui::Align2::CENTER_CENTER,
                 ref_text,
-                egui::FontId::proportional(11.0),
+                fallback_font.clone(),
                 theme::schematic::REFERENCE,
             );
         }
     }
-    if !value_text.is_empty() && !draw_placed("Value", &value_text, theme::schematic::VALUE, 10.0) {
+    if !value_text.is_empty() && !draw_placed("Value", &value_text, theme::schematic::VALUE) {
         if let Some((_, bottom)) = anchor {
             painter.text(
                 map(Point::new(bottom.x, bottom.y + 1.0)),
                 egui::Align2::CENTER_TOP,
                 value_text,
-                egui::FontId::proportional(10.0),
+                fallback_font,
                 theme::schematic::VALUE,
             );
         }
@@ -4862,6 +4945,8 @@ fn draw_schematic(
     );
 
     let sheet_stroke = egui::Stroke::new(1.0_f32, theme::schematic::SHEET);
+    let sheet_font = crate::schematic_canvas::text_size(&transform, SCHEMATIC_TEXT_SIZE_MM);
+    let sheet_margin = crate::schematic_canvas::mm(&transform, 0.635);
     for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
         let width = sheet.size.x.max(10.0);
         let height = sheet.size.y.max(7.5);
@@ -4871,20 +4956,23 @@ fn draw_schematic(
         painter.rect_filled(sheet_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 194, 80));
         painter.rect_stroke(sheet_rect, 0.0, sheet_stroke, egui::StrokeKind::Inside);
         painter.text(
-            sheet_rect.left_top() + egui::vec2(4.0, 4.0),
+            sheet_rect.left_top() + egui::vec2(sheet_margin, sheet_margin),
             egui::Align2::LEFT_TOP,
             &sheet.name,
-            egui::FontId::proportional(12.0),
+            sheet_font.clone(),
             theme::schematic::SHEET_NAME,
         );
         if !sheet.file_name.is_empty() {
             painter.text(
-                sheet_rect.left_bottom() + egui::vec2(4.0, -4.0),
+                sheet_rect.left_bottom() + egui::vec2(sheet_margin, -sheet_margin),
                 egui::Align2::LEFT_BOTTOM,
                 &sheet.file_name,
-                egui::FontId::proportional(10.0),
+                sheet_font.clone(),
                 theme::schematic::SHEET_FILENAME,
             );
+        }
+        for pin in &sheet.pins {
+            draw_sheet_pin(&painter, rect.min, &transform, pin);
         }
     }
 
@@ -4922,21 +5010,23 @@ fn draw_schematic(
                 ),
                 egui::StrokeKind::Inside,
             );
+            let body_font = crate::schematic_canvas::text_size(&transform, SCHEMATIC_TEXT_SIZE_MM);
+            let body_margin = crate::schematic_canvas::mm(&transform, 0.635);
             painter.text(
-                body.center_top() + egui::vec2(0.0, 4.0),
+                body.center_top() + egui::vec2(0.0, body_margin),
                 egui::Align2::CENTER_TOP,
                 &component.reference_designator,
-                egui::FontId::proportional(13.0),
+                body_font.clone(),
                 theme::schematic::REFERENCE,
             );
             if let Some(value) =
                 component.properties.iter().find(|property| property.name == "Value")
             {
                 painter.text(
-                    body.center_bottom() + egui::vec2(0.0, -4.0),
+                    body.center_bottom() + egui::vec2(0.0, -body_margin),
                     egui::Align2::CENTER_BOTTOM,
                     &value.value,
-                    egui::FontId::proportional(12.0),
+                    body_font.clone(),
                     theme::schematic::VALUE,
                 );
             }
@@ -4944,7 +5034,7 @@ fn draw_schematic(
                 body.center(),
                 egui::Align2::CENTER_CENTER,
                 &component.library_id,
-                egui::FontId::proportional(9.0),
+                crate::schematic_canvas::text_size(&transform, 0.9),
                 theme::schematic::FIELDS,
             );
         }
@@ -4992,6 +5082,8 @@ fn draw_schematic(
                 stroke,
             );
         }
+        let label_font = crate::schematic_canvas::text_size(&transform, SCHEMATIC_TEXT_SIZE_MM);
+        let label_offset = crate::schematic_canvas::mm(&transform, 0.635);
         for label in &root.labels {
             let color = match label.label_type {
                 LabelType::Local => theme::schematic::LABEL_LOCAL,
@@ -5004,10 +5096,10 @@ fn draw_schematic(
             }
             painter.circle_filled(center, 2.5, color);
             painter.text(
-                center + egui::vec2(4.0, -4.0),
+                center + egui::vec2(label_offset, -label_offset),
                 egui::Align2::LEFT_BOTTOM,
                 &label.name,
-                egui::FontId::proportional(13.0),
+                label_font.clone(),
                 color,
             );
         }
@@ -6144,16 +6236,57 @@ mod tests {
             }
         }
 
+        let root_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"schematic-origin-root");
         let data = core::project::SchematicData {
-            sheets: vec![core::sheet::Sheet {
-                id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"schematic-origin-root"),
-                name: "Root".to_string(),
-                wires: vec![core::sheet::Wire {
-                    points: vec![Point::new(40.0, 50.0), Point::new(50.0, 50.0)],
+            sheets: vec![
+                core::sheet::Sheet {
+                    id: root_id,
+                    name: "Root".to_string(),
+                    wires: vec![core::sheet::Wire {
+                        points: vec![Point::new(40.0, 50.0), Point::new(50.0, 50.0)],
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }],
+                },
+                core::sheet::Sheet {
+                    id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"schematic-origin-child"),
+                    name: "Child".to_string(),
+                    parent: Some(root_id),
+                    file_name: "child.kicad_sch".to_string(),
+                    position: Point::new(5.0, 5.0),
+                    size: Point::new(25.4, 25.4),
+                    pins: vec![
+                        SheetPin {
+                            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"sheet-pin-right"),
+                            name: "RIGHT_IN".to_string(),
+                            electrical_type: PinType::Input,
+                            position: Point::new(30.4, 15.0),
+                            rotation: 0.0,
+                            justify_right: true,
+                            ..Default::default()
+                        },
+                        SheetPin {
+                            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"sheet-pin-left"),
+                            name: "LEFT_OUT".to_string(),
+                            electrical_type: PinType::Output,
+                            position: Point::new(5.0, 15.0),
+                            rotation: 180.0,
+                            justify_left: true,
+                            ..Default::default()
+                        },
+                        SheetPin {
+                            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"sheet-pin-top"),
+                            name: "TOP_BID".to_string(),
+                            electrical_type: PinType::Bidirectional,
+                            position: Point::new(17.7, 5.0),
+                            rotation: 90.0,
+                            justify_right: true,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
             symbols: vec![core::Symbol {
                 name: "Device:R".to_string(),
                 graphics: vec![core::symbol::SymbolGraphic::Rectangle {
@@ -6200,6 +6333,8 @@ mod tests {
         let size = [700.0, 500.0];
         let rect = egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32));
         let context = egui::Context::default();
+        let mut reference_heights = Vec::new();
+        let mut sheet_pin_heights = Vec::new();
 
         for zoom in [1.0, 2.0] {
             let transform = SchematicTransform::for_view(
@@ -6291,7 +6426,56 @@ mod tests {
                 nearby_texts >= 2,
                 "symbol reference/value text is not aligned with the symbol (zoom {zoom})"
             );
+
+            let anchor_of = |entry: &(egui::Pos2, f32, egui::Vec2, String), align: egui::Align2| {
+                entry.0
+                    + egui::emath::Rot2::from_angle(entry.1)
+                        * align
+                            .pos_in_rect(&egui::Rect::from_min_size(egui::Pos2::ZERO, entry.2))
+                            .to_vec2()
+            };
+            let pin_extent = ((1.27 + SHEET_PIN_LABEL_GAP_MM) * transform.scale()) as f32;
+            let right = texts
+                .iter()
+                .find(|(_, _, _, text)| text == "RIGHT_IN")
+                .unwrap_or_else(|| panic!("right sheet pin label missing (zoom {zoom})"));
+            let right_anchor = map(Point::new(30.4, 15.0)) + egui::vec2(-pin_extent, 0.0);
+            assert!(
+                (anchor_of(right, egui::Align2::RIGHT_CENTER) - right_anchor).length() < 0.05
+                    && right.1 == 0.0,
+                "right sheet pin label is not anchored inside the sheet (zoom {zoom})"
+            );
+            let left = texts
+                .iter()
+                .find(|(_, _, _, text)| text == "LEFT_OUT")
+                .unwrap_or_else(|| panic!("left sheet pin label missing (zoom {zoom})"));
+            let left_anchor = map(Point::new(5.0, 15.0)) + egui::vec2(pin_extent, 0.0);
+            assert!(
+                (anchor_of(left, egui::Align2::LEFT_CENTER) - left_anchor).length() < 0.05
+                    && left.1 == 0.0,
+                "left sheet pin label is not anchored inside the sheet (zoom {zoom})"
+            );
+            let top = texts
+                .iter()
+                .find(|(_, _, _, text)| text == "TOP_BID")
+                .unwrap_or_else(|| panic!("top sheet pin label missing (zoom {zoom})"));
+            let top_anchor = map(Point::new(17.7, 5.0)) + egui::vec2(0.0, pin_extent);
+            assert!(
+                (anchor_of(top, egui::Align2::RIGHT_CENTER) - top_anchor).length() < 0.05
+                    && (top.1 + std::f32::consts::FRAC_PI_2).abs() < 0.001,
+                "top sheet pin label is not rotated along the sheet edge (zoom {zoom})"
+            );
+            reference_heights.push(reference.2.y);
+            sheet_pin_heights.push(right.2.y);
         }
+        assert!(
+            ((reference_heights[1] / reference_heights[0]) - 2.0).abs() < 0.35,
+            "reference text must scale with zoom like the schematic (heights {reference_heights:?})"
+        );
+        assert!(
+            ((sheet_pin_heights[1] / sheet_pin_heights[0]) - 2.0).abs() < 0.35,
+            "sheet pin labels must scale with zoom like the schematic (heights {sheet_pin_heights:?})"
+        );
     }
 
     #[test]
