@@ -16,6 +16,7 @@ use crate::document::{DocumentError, save_design};
 use crate::editor::{
     BoardSelection, NetEditError, RouteClick, RouteEditError, TrackEditor, footprint_board_bounds,
 };
+use crate::file_picker::{FilePicker, FilePickerRequest};
 use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
 use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
@@ -988,6 +989,8 @@ pub struct StudioApp {
     #[allow(dead_code)]
     viewport: Viewport,
     file_dialog: Option<FileDialog>,
+    file_picker: FilePicker,
+    picker_request: Option<FileMode>,
     show_about: bool,
     launcher_visible: bool,
     editor_started: bool,
@@ -1017,6 +1020,7 @@ impl StudioApp {
     /// Without a path, the launcher is shown before any editor.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let mut app = Self::from_context(&cc.egui_ctx, None);
+        app.file_picker = FilePicker::native();
         app.recent_projects_path = recent_projects_config_path();
         if let Some(path) = app.recent_projects_path.clone() {
             match RecentProjects::load(&path) {
@@ -1050,6 +1054,8 @@ impl StudioApp {
             path_input: String::new(),
             viewport: Viewport::new(),
             file_dialog: None,
+            file_picker: FilePicker::disabled(),
+            picker_request: None,
             show_about: false,
             launcher_visible: initial_path.is_none(),
             editor_started: false,
@@ -1135,24 +1141,19 @@ impl StudioApp {
     fn show_launcher(&mut self) {
         self.launcher_visible = true;
         self.file_dialog = None;
+        self.picker_request = None;
+    }
+
+    fn request_file_picker(&mut self, mode: FileMode) {
+        self.picker_request = Some(mode);
     }
 
     fn open_new_project_dialog(&mut self) {
-        self.file_dialog = Some(FileDialog {
-            mode: FileMode::NewProject,
-            path: "project.kicad_pro".to_string(),
-            focused: false,
-            create_project_folder: true,
-        });
+        self.request_file_picker(FileMode::NewProject);
     }
 
     fn open_project_dialog(&mut self) {
-        self.file_dialog = Some(FileDialog {
-            mode: FileMode::OpenProject,
-            path: String::new(),
-            focused: false,
-            create_project_folder: false,
-        });
+        self.request_file_picker(FileMode::OpenProject);
     }
 
     fn persist_recent_projects(&mut self) {
@@ -1254,6 +1255,7 @@ impl StudioApp {
         }
         self.launcher_visible = true;
         self.file_dialog = None;
+        self.picker_request = None;
         self.editor_started = false;
         let verb = if created { "Created" } else { "Opened" };
         let mut text = format!("{verb} {}; {summary}", path.display());
@@ -1312,6 +1314,7 @@ impl StudioApp {
         self.mode = StudioMode::Schematic;
         self.launcher_visible = true;
         self.file_dialog = None;
+        self.picker_request = None;
         self.pending_after_save = None;
         self.launcher_notice = Notice::info("Project closed.");
         self.schematic_notice = Notice::info("Project closed.");
@@ -1376,6 +1379,8 @@ impl StudioApp {
 
     fn quit_now(&mut self, ctx: &egui::Context) {
         self.dirty_prompt = None;
+        self.file_dialog = None;
+        self.picker_request = None;
         self.pending_after_save = None;
         self.close_approved = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1635,45 +1640,89 @@ impl StudioApp {
     }
 
     fn open_dialog(&mut self) {
-        self.file_dialog = Some(FileDialog {
-            mode: FileMode::OpenBoard,
-            path: self.suggested_path(),
-            focused: false,
-            create_project_folder: false,
-        });
+        self.request_file_picker(FileMode::OpenBoard);
     }
 
     fn open_save_dialog(&mut self) {
-        self.file_dialog = Some(FileDialog {
-            mode: FileMode::SaveBoard,
-            path: self.suggested_path(),
-            focused: false,
-            create_project_folder: false,
-        });
+        self.request_file_picker(FileMode::SaveBoard);
     }
 
     fn open_schematic_dialog(&mut self) {
-        self.file_dialog = Some(FileDialog {
-            mode: FileMode::OpenSchematic,
-            path: self.suggested_schematic_path(),
-            focused: false,
-            create_project_folder: false,
-        });
+        self.request_file_picker(FileMode::OpenSchematic);
     }
 
     fn open_save_schematic_dialog(&mut self) {
-        self.file_dialog = Some(FileDialog {
-            mode: FileMode::SaveSchematic,
-            path: self.suggested_schematic_path(),
-            focused: false,
-            create_project_folder: false,
-        });
+        self.request_file_picker(FileMode::SaveSchematic);
+    }
+
+    fn file_picker_request(&self, mode: FileMode) -> FilePickerRequest {
+        let (filter_name, extensions, save) = match mode {
+            FileMode::NewProject | FileMode::OpenProject => {
+                ("KiCad Project", vec!["kicad_pro".to_string()], mode == FileMode::NewProject)
+            }
+            FileMode::OpenSchematic | FileMode::SaveSchematic => {
+                ("KiCad Schematic", vec!["kicad_sch".to_string()], mode == FileMode::SaveSchematic)
+            }
+            FileMode::OpenBoard | FileMode::SaveBoard => (
+                "KiCad Board",
+                vec!["kicad_pcb".to_string(), "json".to_string()],
+                mode == FileMode::SaveBoard,
+            ),
+        };
+        let (directory, file_name) = match mode {
+            FileMode::NewProject => {
+                (std::env::current_dir().ok(), Some("project.kicad_pro".to_string()))
+            }
+            FileMode::OpenProject => (std::env::current_dir().ok(), None),
+            FileMode::OpenSchematic | FileMode::SaveSchematic => {
+                split_picker_path(&self.suggested_schematic_path())
+            }
+            FileMode::OpenBoard | FileMode::SaveBoard => split_picker_path(&self.suggested_path()),
+        };
+        FilePickerRequest {
+            title: mode.title().to_string(),
+            filter_name: filter_name.to_string(),
+            extensions,
+            directory,
+            file_name,
+            save,
+        }
+    }
+
+    fn process_file_picker_request(&mut self, ctx: &egui::Context) {
+        let Some(mode) = self.picker_request.take() else {
+            return;
+        };
+        if self.dirty_prompt.is_some() || self.file_dialog.is_some() {
+            return;
+        }
+        let request = self.file_picker_request(mode);
+        match self.file_picker.pick(&request) {
+            Some(path) => {
+                let dialog = FileDialog {
+                    mode,
+                    path: path.display().to_string(),
+                    focused: false,
+                    create_project_folder: mode == FileMode::NewProject,
+                };
+                self.apply_file_dialog(ctx, dialog);
+            }
+            None => {
+                if mode == FileMode::SaveSchematic {
+                    self.pending_after_save = None;
+                }
+            }
+        }
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.file_dialog.take() else {
             return;
         };
+        self.apply_file_dialog(ctx, dialog);
+    }
+
+    fn apply_file_dialog(&mut self, ctx: &egui::Context, dialog: FileDialog) {
         let pending = if dialog.mode == FileMode::SaveSchematic {
             self.pending_after_save.take()
         } else {
@@ -1734,6 +1783,8 @@ impl StudioApp {
                     if let Some(action) = pending {
                         self.perform_pending_action(ctx, action);
                     }
+                } else {
+                    self.pending_after_save = pending;
                 }
             }
         }
@@ -4295,8 +4346,10 @@ impl eframe::App for StudioApp {
                 self.dirty_prompt = Some(DirtyPrompt { action: PendingAction::Quit });
                 self.pending_after_save = None;
                 self.file_dialog = None;
+                self.picker_request = None;
             }
         }
+        self.process_file_picker_request(ctx);
         if self.launcher_visible {
             if self.file_dialog.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape))
             {
@@ -4318,6 +4371,9 @@ impl eframe::App for StudioApp {
             }
             if self.launcher_visible {
                 self.launcher_panel(ctx);
+                if self.picker_request.is_some() {
+                    ctx.request_repaint();
+                }
                 self.file_dialog_window(ctx);
                 self.dirty_prompt_window(ctx);
                 self.about_window(ctx);
@@ -4334,6 +4390,9 @@ impl eframe::App for StudioApp {
         self.file_dialog_window(ctx);
         self.dirty_prompt_window(ctx);
         self.about_window(ctx);
+        if self.picker_request.is_some() {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -4364,6 +4423,22 @@ fn is_project_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_pro"))
+}
+
+/// Split a suggested document path into the native dialog's starting folder
+/// and initial file name.
+fn split_picker_path(suggested: &str) -> (Option<PathBuf>, Option<String>) {
+    let path = Path::new(suggested);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty());
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    (directory, file_name)
 }
 
 /// Match KiCad's New Project path handling: preserve a non-project extension as
@@ -5305,7 +5380,7 @@ mod tests {
     }
 
     #[test]
-    fn untitled_dirty_schematic_saves_before_pending_switch() {
+    fn untitled_dirty_schematic_saves_through_native_picker_before_pending_switch() {
         let directory = temp_dir();
         std::fs::create_dir_all(&directory).expect("fixture directory");
         let target = directory.join("target.kicad_sch");
@@ -5324,18 +5399,28 @@ mod tests {
         app.resolve_dirty_prompt(&context, DirtyPromptChoice::Save);
         assert!(app.dirty_prompt.is_none());
         assert_eq!(app.pending_after_save, Some(PendingAction::OpenSchematic(target.clone())));
-        assert_eq!(
-            app.file_dialog.as_ref().map(|dialog| dialog.mode),
-            Some(FileMode::SaveSchematic)
-        );
+        assert_eq!(app.picker_request, Some(FileMode::SaveSchematic));
+        assert!(app.file_dialog.is_none());
 
-        app.file_dialog.as_mut().expect("save dialog").path.clear();
-        app.confirm_dialog(&context);
-        assert!(app.file_dialog.is_some());
-        assert_eq!(app.pending_after_save, Some(PendingAction::OpenSchematic(target.clone())));
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let request_log = std::rc::Rc::clone(&requests);
+        let save_path = saved.clone();
+        app.file_picker = FilePicker::fake(move |request| {
+            request_log.borrow_mut().push(request.clone());
+            Some(save_path.clone())
+        });
+        app.process_file_picker_request(&context);
+        assert!(app.picker_request.is_none());
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].title, "Save KiCad schematic as");
+        assert_eq!(requests[0].filter_name, "KiCad Schematic");
+        assert_eq!(requests[0].extensions, ["kicad_sch"]);
+        assert!(requests[0].save);
+        assert_eq!(requests[0].directory.as_deref(), std::env::current_dir().ok().as_deref());
+        assert_eq!(requests[0].file_name.as_deref(), Some("schematic.kicad_sch"));
+        drop(requests);
 
-        app.file_dialog.as_mut().expect("save dialog").path = saved.display().to_string();
-        app.confirm_dialog(&context);
         assert!(saved.is_file());
         assert!(app.file_dialog.is_none());
         assert!(app.pending_after_save.is_none());
@@ -5345,6 +5430,132 @@ mod tests {
         );
         assert!(!app.has_unsaved_changes());
         assert!(!app.launcher_visible);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn native_picker_cancel_keeps_dirty_untitled_document_without_pending_action() {
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("fixture directory");
+        let target = directory.join("target.kicad_sch");
+        SchematicDocument::empty().save_path(&target).expect("target schematic saves");
+
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_schematic();
+        make_dirty(&mut app);
+        app.open_schematic(target);
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Save);
+        assert_eq!(app.picker_request, Some(FileMode::SaveSchematic));
+        app.process_file_picker_request(&context);
+        assert!(app.picker_request.is_none());
+        assert!(app.pending_after_save.is_none());
+        assert!(app.dirty_prompt.is_none());
+        assert!(app.schematic.as_ref().and_then(SchematicDocument::path).is_none());
+        assert!(app.has_unsaved_changes());
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn native_picker_new_project_uses_kicad_folder_and_extension_rules() {
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("fixture directory");
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let request_log = std::rc::Rc::clone(&requests);
+        let chosen = directory.join("demo.backup");
+        app.file_picker = FilePicker::fake(move |request| {
+            request_log.borrow_mut().push(request.clone());
+            Some(chosen.clone())
+        });
+
+        app.perform_launcher_action(&context, LauncherAction::NewProject);
+        assert_eq!(app.picker_request, Some(FileMode::NewProject));
+        app.process_file_picker_request(&context);
+        {
+            let requests = requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].title, "New Project");
+            assert_eq!(requests[0].filter_name, "KiCad Project");
+            assert_eq!(requests[0].extensions, ["kicad_pro"]);
+            assert!(requests[0].save);
+            assert_eq!(requests[0].file_name.as_deref(), Some("project.kicad_pro"));
+        }
+        let created = directory.join("demo.backup/demo.backup.kicad_pro");
+        assert!(created.is_file());
+        assert!(directory.join("demo.backup/demo.backup.kicad_sch").is_file());
+        assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&created));
+        assert!(app.project_tree.is_some());
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn native_picker_opens_projects_and_schematics_with_mode_filters() {
+        let directory = temp_dir();
+        let (project, root, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let request_log = std::rc::Rc::clone(&requests);
+        let selections =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                Some(project.clone()),
+                Some(root.clone()),
+                None,
+            ])));
+        app.file_picker = FilePicker::fake(move |request| {
+            request_log.borrow_mut().push(request.clone());
+            selections.borrow_mut().pop_front().flatten()
+        });
+
+        app.perform_launcher_action(&context, LauncherAction::OpenProject);
+        assert_eq!(app.picker_request, Some(FileMode::OpenProject));
+        assert!(app.loaded_project.is_none());
+        app.process_file_picker_request(&context);
+        assert!(app.picker_request.is_none());
+        let loaded = app.loaded_project.as_ref().expect("project loaded via picker");
+        assert_eq!(loaded.project_path.as_deref(), Some(project.as_path()));
+        assert!(app.project_tree.is_some());
+        assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&project));
+        {
+            let requests = requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].title, "Open Project");
+            assert_eq!(requests[0].filter_name, "KiCad Project");
+            assert_eq!(requests[0].extensions, ["kicad_pro"]);
+            assert!(!requests[0].save);
+            assert!(requests[0].file_name.is_none());
+        }
+
+        app.schematic_path_input = root.display().to_string();
+        app.open_schematic_dialog();
+        app.process_file_picker_request(&context);
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(root.as_path()));
+        {
+            let requests = requests.borrow();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].title, "Open KiCad schematic");
+            assert_eq!(requests[1].filter_name, "KiCad Schematic");
+            assert_eq!(requests[1].extensions, ["kicad_sch"]);
+            assert!(!requests[1].save);
+            assert_eq!(requests[1].directory.as_deref(), Some(directory.as_path()));
+            assert_eq!(requests[1].file_name.as_deref(), Some("project.kicad_sch"));
+        }
+
+        app.launcher_visible = true;
+        let notice = app.launcher_notice.clone();
+        app.open_project_dialog();
+        app.process_file_picker_request(&context);
+        assert!(app.picker_request.is_none());
+        assert_eq!(app.launcher_notice.text, notice.text);
+        assert_eq!(app.launcher_notice.kind, notice.kind);
+        assert!(app.loaded_project.is_some());
+        assert_eq!(requests.borrow().len(), 3);
 
         let _ = std::fs::remove_dir_all(directory);
     }

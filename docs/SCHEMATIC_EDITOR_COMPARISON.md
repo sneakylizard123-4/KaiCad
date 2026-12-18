@@ -159,7 +159,7 @@ it is not a substitute for project-level annotation or cross-probing.
 | Studio import formats | **Partial** | Studio accepts only `.kicad_sch`. Legacy KiCad, Altium, EAGLE, LTspice, PADS Logic, CADSTAR, gEDA/Lepton and EasyEDA schematic import workflows are absent. |
 | Grid, snapping and units | **Partial** | A visible fixed 1.27 mm schematic grid, pan/zoom, pointer coordinates and mm/mil status units exist. Placement and wire preview/commit use the same snapped point. Configurable schematic pitch, connected-object/pin snapping, grid overrides and zoom-to-selection/page are missing. |
 | Preferences and shortcuts | **Missing** | No configurable themes, toolbars, mouse behavior, display options or hotkey editor. |
-| File browser and project settings | **Partial** | Direct paths can be entered, but no native file picker, project-level settings UI, persistent project workspace or autosave/recovery workflow exists. |
+| File browser and project settings | **Partial** | Native OS file dialogs and a launcher `ProjectBundle` Project Files tree exist, but no project-level settings UI, persistent project workspace or autosave/recovery workflow exists. |
 
 Reference areas in KiCad's manual include
 [symbol libraries and editing](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#symbols-and-symbol-libraries),

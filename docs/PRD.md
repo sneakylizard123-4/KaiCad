@@ -172,10 +172,10 @@ Project Manager when no path is supplied. It reproduces the left toolbar, eight
 original-icon entries, menu hierarchy and a Project Files tree populated from
 loaded `ProjectBundle` projects (project settings, root/child schematics, board
 and library tables), with only the schematic editor enabled. New/Open Project
-support upstream folder and extension rules plus persistent recent projects;
-connected schematic rows open in the schematic editor, dirty documents prompt
-Save/Discard/Cancel before switching, closing or quitting, and board rows report
-the schematic-only build. Compact dark menus, icon toolbars, left tool palettes,
+use native OS file dialogs, support upstream folder and extension rules and keep
+persistent recent projects; connected schematic rows open in the schematic
+editor, dirty documents prompt Save/Discard/Cancel before switching, closing or
+quitting, and board rows report the schematic-only build. Compact dark menus, icon toolbars, left tool palettes,
 Appearance/Properties docks and status bars surround KiCad-palette canvases. The
 shell opens and saves `.kicad_pcb` boards, renders 2D/3D views with grid and
 copper-layer visibility controls, reports DRC with clickable location focus,

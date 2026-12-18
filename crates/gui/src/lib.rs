@@ -17,6 +17,7 @@ mod app;
 mod demo;
 mod document;
 mod editor;
+mod file_picker;
 pub mod icons;
 mod launcher;
 mod launcher_ui;

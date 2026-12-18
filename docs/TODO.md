@@ -268,6 +268,13 @@ to use their unchanged Cargo package names.
 - Dirty schematics prompt Save/Discard/Cancel before switching, creating, opening or closing documents, closing the project, quitting or closing the window; untitled documents defer the pending action until Save As completes
 - 5 new GUI tests; total tests: 481
 
+### Native file dialogs — UI-5 complete
+- Added a `file_picker` abstraction backed by `rfd`: XDG desktop portal with zenity fallback on Linux, and native OS dialogs on Windows/macOS
+- New/Open Project and schematic/board open/save use native dialogs with mode titles, filters, starting directories and suggested file names; cancellation keeps current state
+- New Project keeps KiCad folder/extension rules and writes the project plus root `.kicad_sch` stub; cancelling an untitled Save As leaves the dirty document open and clears the pending action
+- Headless tests inject a fake picker so no display or native dialog is needed
+- 5 new GUI tests; total tests: 486
+
 ## 🎯 KiCad porting priorities
 
 KaiCad's active work is porting the KiCad tools in the priority order below.
@@ -281,9 +288,10 @@ Gap inventories: [schematic comparison](SCHEMATIC_EDITOR_COMPARISON.md),
 ### 1. Launcher (Project Manager)
 
 Current: KiCad 10.99 Project Manager shell with original launcher assets,
-New/Open Project validation, persistent recent projects, a `ProjectBundle`-backed
-Project Files tree, connected schematic opening and dirty-document prompts.
-Other launcher rows stay disabled until their tool exists.
+New/Open Project validation via native OS file dialogs, persistent recent
+projects, a `ProjectBundle`-backed Project Files tree, connected schematic
+opening and dirty-document prompts. Other launcher rows stay disabled until
+their tool exists.
 
 - [x] Port launcher shell: six menu families, New/Open toolbar, Project Files pane, eight original-icon rows and status bar
 - [x] New Project folder/extension rules, no-overwrite validation and bounded Open Project JSON validation
@@ -291,7 +299,8 @@ Other launcher rows stay disabled until their tool exists.
 - [x] Preserve command-line document paths opening an editor directly
 - [x] Load the opened project tree: root/child schematics, board, project settings and library tables (`ProjectBundle`, M5)
 - [x] Open connected schematic documents from the launcher and prompt on dirty documents before switch, close and exit (board rows report schematic-only build)
-- [ ] Native file picker, backup/autosave and persistent per-project display settings
+- [x] Native file picker for New/Open Project and schematic/board open/save
+- [ ] Backup/autosave and persistent per-project display settings
 - [ ] Enable the remaining launcher rows as their tools land: schematic editor, PCB editor, symbol editor, footprint editor, Gerber viewer, calculator tools, drawing sheet editor, plugins
 
 ### 2. Schematic editor
@@ -391,7 +400,7 @@ See the [Week 16 brief](#week-16--foundation-release-readiness) below for the fu
 - [ ] Vulkan GPU backend for accelerated 2D/3D rendering
 - [ ] Performance baselines and large-design budgets
 - [ ] User guides, API reference and beta release
-- [ ] Accessibility, native file pickers and Linux/Windows/macOS packaging
+- [ ] Accessibility, native dialog platform validation and Linux/Windows/macOS packaging
 - [ ] Full KiCad file-format fidelity breadth: custom pad primitives, dimensions, setup fields, schematic library symbols and a broader third-party corpus
 - [x] Documented-subset `.kicad_pcb` / `.kicad_pro` / `.kicad_sch` / `.kicad_mod` interchange with unknown-construct preservation, semantic zones/arcs/graphics/DRC rules, library tables and the KiCad 9/10 template corpus
 
@@ -524,7 +533,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **481 passing tests**, clean `cargo clippy --workspace
+The workspace has **486 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [Week 1 tasks](#week-1--project-scaffolding-historical-record) for Week 1 evidence,
@@ -672,7 +681,7 @@ claim of pixel-identical widgets or complete editing workflows.
 | **Manufacturing** | None | Gerber, Excellon drill, BOM, pick-and-place, 3D models and enclosure/manufacturing packages |
 | **Libraries** | KiCad `.kicad_sym` import; `.kicad_mod` import/export; KaiCad JSON footprint libraries; `sym-lib-table`/`fp-lib-table` parsing and rewriting | Symbol and footprint editors; global library discovery, versioned libraries and library management UI |
 | **Board compatibility** | `.kicad_pcb` subset import/export; semantic zones, keepouts, arcs, graphics, pad shapes and project DRC rules; unknown constructs retained and re-emitted; footprint rotation and side preserved; explicit warnings; `kai-cad pcb import|export` | Full-fidelity round trip for custom pad primitives, dimensions and every setup field; broader third-party project corpus |
-| **User interface** | Native Studio window with a ported KiCad 10.99 Project Manager launcher using original assets, eight editor/utility entries, New/Open Project and persistent recent projects (project-loaded tree not implemented); compact editor menus, code-drawn vector toolbars, left tool palettes, Appearance/Properties docks and coordinate/grid/zoom/units status bars; KiCad default PCB/schematic canvas palettes; board 2D/3D viewport, layer visibility, named-net creation, navigable DRC, track routing and object editing; schematic placement/selection/deletion and existing field editing with shared undo/redo; typed file paths | Unified project workspace; real schematic symbol editor and placement; footprint placement from a library; native file picker; copy/paste; preferences; complete editing commands and keyboard workflow |
+| **User interface** | Native Studio window with a ported KiCad 10.99 Project Manager launcher using original assets, eight editor/utility entries, New/Open Project, persistent recent projects, a `ProjectBundle`-backed Project Files tree, connected schematic opening, dirty-document prompts and native OS file dialogs; compact editor menus, code-drawn vector toolbars, left tool palettes, Appearance/Properties docks and coordinate/grid/zoom/units status bars; KiCad default PCB/schematic canvas palettes; board 2D/3D viewport, layer visibility, named-net creation, navigable DRC, track routing and object editing; schematic placement/selection/deletion and existing field editing with shared undo/redo | Unified project workspace; real schematic symbol editor and placement; footprint placement from a library; copy/paste; preferences; complete editing commands and keyboard workflow |
 | **Compatibility** | Export-only KiCad netlist; `.kicad_sym` import; `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` read/write; unknown-node preservation; five-fixture corpus; all 19 installed template boards and 19 project hierarchies with schematics validated through KiCad 10.0.6 | Full semantic `.kicad_sch` support, custom pad primitives, dimensions and a broader third-party project corpus |
 | **Ecosystem** | kAI suggestion validation; collaboration data structures; local plugin metadata registry | Model-backed kAI generation; network sync transport; plugin execution and sandboxing; Python/scripting compatibility; SPICE/simulation integration |
 | **Rendering** | Deterministic CPU 2D/3D rasterizer | Vulkan GPU backend and larger-scene performance work |
@@ -874,7 +883,7 @@ Exit criterion: a board can be fabricated from outputs generated by KaiCad.
 
 - Full undo coverage and crash recovery.
 - Performance budgets for large boards.
-- Accessibility, native file dialogs and platform packaging.
+- Accessibility, native dialog platform validation and platform packaging.
 - Linux, Windows and macOS testing.
 - Stable project schema and migration policy.
 
@@ -938,7 +947,7 @@ document fully before writing code.
 ### 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 481 passing, 0 failing
+- **Tests:** 486 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later

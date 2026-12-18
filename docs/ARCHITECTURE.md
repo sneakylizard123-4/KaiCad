@@ -24,7 +24,7 @@
 > shape-aware DRC, and a KiCad-style schematic workspace with selection, limited
 > field editing, wire/junction/no-connect/local/global-label placement and shared
 > undo/redo. The P2 KiCad
-> interoperability milestone is complete. The workspace has 481 passing tests.
+> interoperability milestone is complete. The workspace has 486 passing tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -489,7 +489,8 @@ plugin code is loaded or executed.
 ### `gui` — KaiCad Studio desktop shell
 
 Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
-`image` (PNG decoding only), and the external `eframe`/`egui` window stack. The crate has a library
+`image` (PNG decoding only), `rfd` (native file dialogs) and the external
+`eframe`/`egui` window stack. The crate has a library
 (`kaicad_gui`) and the `kai-cad-gui` binary. Modules:
 
 - `app` — `StudioApp` starts on the ported KiCad 10.99 Project Manager when no
@@ -498,8 +499,9 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   menu hierarchy, left toolbar, eight original-icon rows and a Project Files pane
   populated from `project_tree`. Schematic and PCB entries dispatch to the existing
   schematic editor; unavailable utilities remain disabled and board rows report
-  the schematic-only build. New/Open Project use typed paths and `ProjectBundle`
-  loading, with upstream folder/extension rules and persistent project recents.
+  the schematic-only build. New/Open Project and schematic/board open/save use
+  native OS file dialogs through `file_picker`, with upstream folder/extension
+  rules, `ProjectBundle` loading and persistent project recents.
   New Project writes a root `.kicad_sch` stub alongside the `.kicad_pro`.
   Connected schematic rows open in the schematic editor. Dirty schematics prompt
   Save/Discard/Cancel before switching, creating, opening or closing documents,
@@ -524,6 +526,11 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   up to ten `.kicad_pro` paths with deduplication, MRU ordering, Clear and JSON
   persistence under the KaiCad config directory. Recent history is independent
   of loading the selected project through `ProjectBundle` and `project_tree`.
+- `file_picker` — wraps native OS open/save dialogs through `rfd` (XDG desktop
+  portal with zenity fallback on Linux; system dialogs on Windows and macOS).
+  Builds mode-specific titles, filters, starting directories and suggested file
+  names. `FilePicker::native()` drives desktop dialogs while `disabled()` and
+  `fake()` keep headless tests deterministic; cancellation returns `None`.
 - `project_tree` — builds the Project Files rows from a loaded `ProjectBundle`:
   project settings, root and recursively nested child schematics (resolved
   relative to the root sheet), board, symbol/footprint library tables and import
@@ -569,7 +576,7 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 - `workspace` — headless grid presets, unit formatting and copper-layer
   visibility state shared by the GUI shell.
 
-Input and shortcuts: `Ctrl+O` opens the path dialog, `Ctrl+S` saves to the
+Input and shortcuts: `Ctrl+O` opens the native file picker, `Ctrl+S` saves to the
 current path or opens Save As, `Ctrl+Z`/`Ctrl+Y` undo and redo board or
 schematic edits, `R` toggles board Select/Route, `F5` runs DRC, `Esc` cancels a
 pending route/wire, leaves the current schematic tool or clears the selection,
@@ -582,10 +589,10 @@ double-click/Enter finishes the chain, Backspace removes a fixed vertex and Shif
 bypasses snapping. Double-click in another placement tool returns to Select.
 `Delete` removes a selected root-sheet wire, junction, no-connect or label.
 Shortcuts are ignored while a
-text field owns the keyboard. The shell offers a typed path rather than a
-native file picker and has no footprint/pad/via editing, schematic component
-deletion or Reference editing, real symbol/pin placement, connectivity or
-cross-probing. The window uses eframe/glow for presentation but the board image
+text field owns the keyboard. The shell uses native OS file dialogs for
+project, schematic and board open/save and has no footprint/pad/via editing,
+schematic component deletion or Reference editing, real symbol/pin placement,
+connectivity or cross-probing. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
 ### `kai-cad` — application binary
@@ -817,7 +824,7 @@ and shared undo/redo, plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 file interchange with semantic zones/arcs/graphics, library tables and opaque
 preservation, a five-file corpus and a 19-project template validation pass, CI
 (including a Markdown link check and coverage job), and documentation. The
-workspace has **481 passing tests**.
+workspace has **486 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

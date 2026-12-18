@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (481 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (486 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -86,9 +86,11 @@ AMD or MoltenVK) and verify with `vulkaninfo --summary`.
 ### Desktop GUI runtime
 
 The `gui` crate builds the native KaiCad Studio window with eframe and glow.
-Running it needs an X11 or Wayland session, an OpenGL-capable driver and
-`libxkbcommon` at runtime. It does not need a Vulkan loader. Unit tests,
-`cargo check`, and the headless renderer run without a display.
+Running it needs an X11 or Wayland session, an OpenGL-capable driver,
+`libxkbcommon` and an XDG desktop portal (or `zenity`) for native open/save
+dialogs on Linux; Windows and macOS use their system dialogs. It does not need
+a Vulkan loader. Unit tests, `cargo check`, and the headless renderer run
+without a display or native dialog.
 
 ## Toolchain
 
@@ -149,14 +151,14 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **481 tests**, all passing:
+`cargo test --workspace` currently runs **486 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 69 |
-| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 99 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 104 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
@@ -233,9 +235,11 @@ unavailable KiCad tools remain visibly disabled, and board rows report the
 schematic-only build.
 **File → Open Recent** stores up to ten `.kicad_pro` paths in
 `$XDG_CONFIG_HOME/kaicad/recent_projects.json` (or `~/.config/kaicad/`) and can
-be cleared. New Project uses a typed path, defaults to creating a same-named
-folder, appends `.kicad_pro` without discarding another extension, refuses to
-overwrite an existing file and writes a root `.kicad_sch` stub. Opening or
+be cleared. New/Open Project and schematic/board open/save use native OS file
+dialogs (`rfd`), with mode-specific titles, filters, starting directories and
+suggested file names. New Project defaults to creating a same-named folder,
+appends `.kicad_pro` without discarding another extension, refuses to overwrite
+an existing file and writes a root `.kicad_sch` stub. Opening or
 creating a project loads a `ProjectBundle` and lists the project settings, root
 and child schematics, board and library tables; connected schematic rows open in
 the schematic editor. Dirty schematics prompt Save/Discard/Cancel before
@@ -299,7 +303,7 @@ inside schematics or project-wide file navigation yet.
 
 | Input | Action |
 |-------|--------|
-| `Ctrl+O` | open the active document's path dialog |
+| `Ctrl+O` | open the active document's native file picker |
 | `Ctrl+S` | save the active document, or open Save As |
 | Mouse wheel | zoom the 2D board view or schematic at the pointer |
 | Middle-drag, or primary-drag in Select | pan the 2D view |
@@ -326,15 +330,15 @@ inside schematics or project-wide file navigation yet.
 | `Ctrl+Y` | redo the last board or schematic edit |
 | `F5` | run DRC |
 | `R` | toggle board Select / Route |
-| `Esc` | cancel a pending route/wire, leave a tool, clear the selection or close the file dialog |
+| `Esc` | cancel a pending route/wire, leave a tool or clear the selection |
 | Drop a file on the window | open that board |
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
 symbol graphics and real symbol/pin placement are not modeled; connectivity,
-hierarchical labels and cross-probing are not implemented; open/save paths are
-typed rather than chosen from a native file picker; the KiCad-style icons are
-drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and
+hierarchical labels and cross-probing are not implemented; native open/save
+dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
+dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and
 `.kicad_sch` are the native Studio formats, while board `.json` is optional. The board viewport is capped at 2048 pixels on its
 longest side. The window uses OpenGL through eframe; board pixels still come
 from the CPU renderer, and no Vulkan loader is required.

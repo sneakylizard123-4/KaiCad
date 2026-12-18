@@ -15,7 +15,7 @@ documentation, examples and a Criterion benchmark. It is **not yet a complete
 EDA tool**.
 
 ## Features
-- Rust port of the KiCad 10.99 Project Manager launcher with original CC-BY-SA-4.0 icons, eight editor/utility entries, New/Open Project workflows, persistent recent projects and a loaded Project Files tree (only Schematic Editor is currently available; board rows report the schematic-only build)
+- Rust port of the KiCad 10.99 Project Manager launcher with original CC-BY-SA-4.0 icons, eight editor/utility entries, New/Open Project workflows, persistent recent projects, a loaded Project Files tree and native OS file dialogs (only Schematic Editor is currently available; board rows report the schematic-only build)
 - Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
@@ -39,8 +39,9 @@ EDA tool**.
   - macOS: `brew install pkg-config openssl`
 
 The Studio GUI needs an X11 or Wayland desktop session, an OpenGL-capable
-driver and `libxkbcommon` at runtime. The headless renderer and all tests need
-no display or Vulkan loader.
+driver, `libxkbcommon` and an XDG desktop portal (or `zenity`) for native file
+dialogs at runtime. Windows and macOS use their system file dialogs. The
+headless renderer and all tests need no display or Vulkan loader.
 
 See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for the full setup guide.
 
@@ -53,7 +54,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (481 tests across the workspace)
+# Run tests (486 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -212,7 +213,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**481 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**486 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -225,7 +226,8 @@ The post-Phase-2 `gui` crate adds **KaiCad Studio**, a native eframe/egui
 shell. No-argument startup presents **KaiCad 0.1**, a Rust port of the KiCad
 10.99 Project Manager: left New/Open toolbar, eight original-icon entries, a
 Project Files pane populated from loaded `ProjectBundle` trees and File → Open
-Recent with persistent project history. New Project creates a minimal
+Recent with persistent project history. New/Open Project and schematic/board
+open/save use native OS file dialogs (`rfd`). New Project creates a minimal
 `.kicad_pro` plus a root `.kicad_sch` stub, defaulting to a same-named folder;
 Open Project loads the project's settings, root/child schematics, board and
 library tables. Connected schematic rows open in the schematic editor; board rows
@@ -259,8 +261,8 @@ rules now have semantic board models; `project bundle` recursively rewrites the
 hierarchy, library tables and `${KIPRJMOD}` libraries. Custom pad primitives,
 dimensions and some setup fields remain source-preserved.
 Schematic symbol graphics, real symbol/pin placement, connectivity,
-cross-probing, footprint placement from a library, pad editing and native file
-pickers remain unimplemented. The launcher uses unmodified KiCad assets under
+cross-probing, footprint placement from a library and pad editing remain
+unimplemented. The launcher uses unmodified KiCad assets under
 CC-BY-SA-4.0 with notices in `crates/gui/assets/launcher/`; editor icons remain
 code-drawn approximations, and placeholder symbol/body rendering means the
 editors are not pixel-identical KiCad frontends.
@@ -308,8 +310,9 @@ What each crate provides today:
   exact 2D board-to-pixel fit for viewport hit-testing. A Vulkan GPU backend is
   not implemented.
 - 🚧 **gui (KaiCad Studio)** — native eframe shell with headless-testable
-  `StudioState`, `SchematicDocument` and `ProjectTree`/`ProjectBundle` launcher
-  project loading, native `.kicad_pcb`/`.kicad_sch` open/save, dirty-document
+  `StudioState`, `SchematicDocument`, `ProjectTree`/`ProjectBundle` launcher
+  project loading, native OS file dialogs for project/schematic/board open and
+  save, native `.kicad_pcb`/`.kicad_sch` open/save, dirty-document
   Save/Discard/Cancel prompts, a software-rendered 2D/3D board viewport (capped at 2048 px per
   side), 2D wheel zoom, drag panning and fit-to-board, layer-stack and
   footprint inspection, DRC counts and violation details, status feedback,

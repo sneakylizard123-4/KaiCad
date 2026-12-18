@@ -2,8 +2,8 @@
 
 ## Status and scope
 
-**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4 visual and interaction
-increments are implemented and verified (481 workspace tests). M2 is the next
+**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4/UI-5 visual and interaction
+increments are implemented and verified (486 workspace tests). M2 is the next
 schematic increment; a bounded standalone PCB slice can proceed in parallel.
 This plan does not claim KiCad feature parity.
 
@@ -66,7 +66,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 481.
+the current verified workspace total is 486.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -229,6 +229,28 @@ Original PNGs were verified byte-for-byte against the KiCad source checkout.
 project tree and bundle loading, connected schematic/board/library activation,
 dirty-document prompts with save/discard/cancel, untitled deferred saves and
 headless rendering of the tree and prompt.
+
+### UI-5 — Native file pickers
+
+**Status: complete.**
+
+- Add a `file_picker` module using `rfd` for native OS open/save dialogs
+  (XDG desktop portal with zenity fallback on Linux; system dialogs on Windows
+  and macOS), with mode-specific titles, filters, starting directories and
+  suggested file names.
+- Route New/Open Project and board/schematic open/save through the native
+  picker; keep the typed path dialog as an internal fallback for empty-path
+  correction.
+- Cancelling leaves the current document untouched; cancelling an untitled
+  Save As from the dirty prompt clears the pending action and keeps the dirty
+  document open.
+- Keep headless testability through injectable fake/disabled pickers that do
+  not create a window.
+
+**Verified evidence:** 486 workspace tests pass. Two new picker unit tests and
+three new GUI flow tests cover fake selection/cancellation, New Project
+folder/extension rules, project/schematic opening and untitled deferred Save As
+through the native picker.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
