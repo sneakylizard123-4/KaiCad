@@ -24,7 +24,7 @@
 > shape-aware DRC, and a KiCad-style schematic workspace with selection, limited
 > field editing, wire/junction/no-connect/local/global-label placement and shared
 > undo/redo. The P2 KiCad
-> interoperability milestone is complete. The workspace has 465 passing tests.
+> interoperability milestone is complete. The workspace has 481 passing tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -493,14 +493,19 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 (`kaicad_gui`) and the `kai-cad-gui` binary. Modules:
 
 - `app` — `StudioApp` starts on the ported KiCad 10.99 Project Manager when no
-  document path is supplied and opens a supplied `.kicad_pcb`, `.json` or
-  `.kicad_sch` path directly. The launcher ports the upstream menu hierarchy,
-  left toolbar, empty Project Files pane and eight original-icon rows. Schematic
-  and PCB entries dispatch to the existing empty editors; unavailable utilities
-  remain disabled. New/Open Project use typed paths and `ProjectFile` persistence,
-  with upstream folder/extension rules and persistent project recents; they do
-  not yet activate a loaded project tree. The editor Home action returns without
-  discarding editor state. `StudioState` is the headless application model. It owns the
+  document path is supplied and opens a supplied `.kicad_pcb`, `.json`,
+  `.kicad_sch` or `.kicad_pro` path directly. The launcher ports the upstream
+  menu hierarchy, left toolbar, eight original-icon rows and a Project Files pane
+  populated from `project_tree`. Schematic and PCB entries dispatch to the existing
+  schematic editor; unavailable utilities remain disabled and board rows report
+  the schematic-only build. New/Open Project use typed paths and `ProjectBundle`
+  loading, with upstream folder/extension rules and persistent project recents.
+  New Project writes a root `.kicad_sch` stub alongside the `.kicad_pro`.
+  Connected schematic rows open in the schematic editor. Dirty schematics prompt
+  Save/Discard/Cancel before switching, creating, opening or closing documents,
+  closing the project, quitting or closing the window; untitled documents defer
+  the pending action until Save As completes. The editor Home action returns
+  without discarding editor state. `StudioState` is the headless application model. It owns the
   current `PcbDesign`, optional path, `ViewMode`, 2D `BoardView`, `DrcReport`,
   `TrackEditor`, active tool, dirty flag, status notice and a viewport revision.
   Zoom is clamped, panning is stored in board space, and opening or resetting a
@@ -517,8 +522,13 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 - `launcher` — `RecentDocuments` remains a session-only MRU list of at most eight
   opened/saved board or schematic documents. `RecentProjects` separately stores
   up to ten `.kicad_pro` paths with deduplication, MRU ordering, Clear and JSON
-  persistence under the KaiCad config directory. Project loading/activation is
-  not implied by this history.
+  persistence under the KaiCad config directory. Recent history is independent
+  of loading the selected project through `ProjectBundle` and `project_tree`.
+- `project_tree` — builds the Project Files rows from a loaded `ProjectBundle`:
+  project settings, root and recursively nested child schematics (resolved
+  relative to the root sheet), board, symbol/footprint library tables and import
+  warnings. Exposes entry kinds and relative depths so the launcher can open
+  connected schematics and report schematic-only board activation.
 - `launcher_ui` — owns the ported launcher metadata and embedded original KiCad
   24/48 px PNGs, decoded by `image` into egui textures. Asset provenance and the
   CC-BY-SA-4.0 license live in `crates/gui/assets/launcher/`; tests validate the
@@ -807,7 +817,7 @@ and shared undo/redo, plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 file interchange with semantic zones/arcs/graphics, library tables and opaque
 preservation, a five-file corpus and a 19-project template validation pass, CI
 (including a Markdown link check and coverage job), and documentation. The
-workspace has **465 passing tests**.
+workspace has **481 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

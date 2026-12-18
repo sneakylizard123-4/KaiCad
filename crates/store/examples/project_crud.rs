@@ -21,6 +21,7 @@ fn main() {
         name: "DEMO".to_string(),
         pins: Vec::new(),
         library: "demo-lib".to_string(),
+        ..Default::default()
     });
 
     store.create_project(&project).expect("create project");

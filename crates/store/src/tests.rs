@@ -77,6 +77,7 @@ fn fixture_project_with_namespace(namespace: &str) -> core::Project {
             },
         ],
         library: "fixture-lib".to_string(),
+        ..Default::default()
     });
 
     project.schematic.components.push(core::Component {
@@ -121,6 +122,7 @@ fn fixture_symbol_library(namespace: &str, name: &str) -> core::SymbolLibrary {
                 ..core::Pin::default()
             }],
             library: name.to_string(),
+            ..Default::default()
         }],
     }
 }

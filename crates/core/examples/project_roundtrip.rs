@@ -25,12 +25,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         electrical_type: PinType::Passive,
         position: PinPosition::default(),
         direction: PinDirection::In,
+        ..Default::default()
     };
     let symbol = Symbol {
         id: Uuid::new_v4(),
         name: "R".to_string(),
         pins: vec![pin],
         library: "Device".to_string(),
+        ..Default::default()
     };
 
     // Connect the symbol pin to a power net.

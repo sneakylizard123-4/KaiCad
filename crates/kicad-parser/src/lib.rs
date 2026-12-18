@@ -143,7 +143,15 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
     let mut pin_names_visible = true;
     let mut pin_numbers_visible = true;
     let mut pin_name_offset = core::symbol::DEFAULT_PIN_NAME_OFFSET;
-    collect_symbol_body(node, id, &mut pins, &mut graphics, &mut pin_names_visible, &mut pin_numbers_visible, &mut pin_name_offset)?;
+    collect_symbol_body(
+        node,
+        id,
+        &mut pins,
+        &mut graphics,
+        &mut pin_names_visible,
+        &mut pin_numbers_visible,
+        &mut pin_name_offset,
+    )?;
 
     Ok(Symbol {
         id,
@@ -236,8 +244,8 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid, ordinal: usize) -> Result<Pin, Parse
     let visible = !item_has_flag(node, "hide");
     let graphic = match graphic_style {
         "line" => core::symbol::PinGraphic::Line,
-        "inverted" | "inverted_clock" | "clock" | "input_low" | "output_low" | "edge_clock_high"
-        | "clock_low" => {
+        "inverted" | "inverted_clock" | "clock" | "input_low" | "output_low"
+        | "edge_clock_high" | "clock_low" => {
             // KiCad has more decorations; keep the electrical pin and mark unsupported
             // decoration for non-line/inverted basics except common inverted mapping.
             if graphic_style == "inverted" {
@@ -336,9 +344,7 @@ fn parse_graphic_style(node: &SExpr) -> core::symbol::SymbolGraphicStyle {
 }
 
 fn parse_xy_child(node: &SExpr, name: &str) -> Result<core::Point, ParseError> {
-    let child = node
-        .child(name)
-        .ok_or_else(|| ParseError::Syntax(format!("{name} is missing")))?;
+    let child = node.child(name).ok_or_else(|| ParseError::Syntax(format!("{name} is missing")))?;
     Ok(core::Point::new(parse_number_at(child, 1, name)?, parse_number_at(child, 2, name)?))
 }
 

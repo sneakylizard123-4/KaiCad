@@ -2,8 +2,8 @@
 
 ## Status and scope
 
-**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3 visual and interaction
-increments are implemented and verified (465 workspace tests). M2 is the next
+**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4 visual and interaction
+increments are implemented and verified (481 workspace tests). M2 is the next
 schematic increment; a bounded standalone PCB slice can proceed in parallel.
 This plan does not claim KiCad feature parity.
 
@@ -66,7 +66,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 465.
+the current verified workspace total is 481.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -210,6 +210,25 @@ project workspace or change either editor.
 launcher metadata/assets, recent-project persistence, create/open validation,
 shortcut actions, folder/extension rules and a populated headless launcher.
 Original PNGs were verified byte-for-byte against the KiCad source checkout.
+
+### UI-4 — Launcher project tree and dirty-document prompts
+
+**Status: complete for schematic-only launcher project loading.**
+
+- Load opened and created projects through `ProjectBundle` and populate the
+  Project Files pane with project settings, root/child schematics, the board and
+  library tables; New Project writes a root `.kicad_sch` stub.
+- Open connected schematic rows in the schematic editor. Board rows report that
+  the PCB editor is unavailable in this schematic-only build; library-table rows
+  report their loaded library counts.
+- Prompt Save/Discard/Cancel for dirty schematics before switching, creating,
+  opening or closing documents, closing the project, quitting or closing the
+  window. Untitled documents defer the pending action until Save As completes.
+
+**Verified evidence:** 481 workspace tests pass. Five new GUI tests cover the
+project tree and bundle loading, connected schematic/board/library activation,
+dirty-document prompts with save/discard/cancel, untitled deferred saves and
+headless rendering of the tree and prompt.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 

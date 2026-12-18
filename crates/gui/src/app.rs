@@ -14,16 +14,16 @@ use uuid::Uuid;
 use crate::demo::{blank_design, demo_design};
 use crate::document::{DocumentError, save_design};
 use crate::editor::{
-    BoardSelection, MOVE_GRID, NetEditError, RouteClick, RouteEditError, TrackEditor,
-    footprint_board_bounds,
+    BoardSelection, NetEditError, RouteClick, RouteEditError, TrackEditor, footprint_board_bounds,
 };
 use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
-use crate::schematic_ui::{SchematicAction, SchematicAssets, SchematicIcon};
+use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
 use crate::schematic::{
     NoConnectClick, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSelection, SchematicTool,
     SchematicTransform, WIRE_GRID, WireClick,
 };
+use crate::schematic_ui::{SchematicAction, SchematicAssets};
 use crate::workspace::{GridSetting, LayerVisibility, Units};
 use crate::{icons, theme};
 
@@ -32,10 +32,13 @@ pub const MAX_VIEWPORT_SIDE: u32 = 2048;
 const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 32.0;
 const ZOOM_STEP: f64 = 1.25;
+#[allow(dead_code)]
 const MAX_LISTED_VIOLATIONS: usize = 100;
 const ACCENT: Color32 = theme::ACCENT;
 const ERROR_COLOR: Color32 = theme::ERROR;
+#[allow(dead_code)]
 const WARNING_COLOR: Color32 = theme::WARNING;
+#[allow(dead_code)]
 const OK_COLOR: Color32 = theme::SUCCESS;
 
 /// Whether a status message is informational or reports a failure.
@@ -707,6 +710,7 @@ fn short_id(id: Uuid) -> String {
     id.to_string().chars().take(8).collect()
 }
 
+#[allow(dead_code)]
 fn draw_selection_overlay(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -797,6 +801,7 @@ pub fn viewport_size(available: [f32; 2], pixels_per_point: f32) -> [u32; 2] {
     [pixel_width.round().max(1.0) as u32, pixel_height.round().max(1.0) as u32]
 }
 
+#[allow(dead_code)]
 fn color_image(framebuffer: &Framebuffer) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied(
         [framebuffer.width() as usize, framebuffer.height() as usize],
@@ -813,12 +818,14 @@ struct RenderKey {
     board_view: BoardView,
 }
 
+#[allow(dead_code)]
 struct Viewport {
     texture: Option<TextureHandle>,
     key: Option<RenderKey>,
     error: Option<String>,
 }
 
+#[allow(dead_code)]
 impl Viewport {
     fn new() -> Self {
         Self { texture: None, key: None, error: None }
@@ -871,6 +878,7 @@ impl Viewport {
     }
 }
 
+#[allow(dead_code)]
 fn rasterize(
     design: &PcbDesign,
     view: ViewMode,
@@ -935,10 +943,34 @@ enum LauncherAction {
     OpenProject,
     OpenRecent(PathBuf),
     ClearRecentProjects,
+    CloseProject,
+    OpenTreeEntry(PathBuf, ProjectTreeEntryKind),
     Redraw,
     Launch(LauncherTool),
     ShowAbout,
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingAction {
+    NewSchematic,
+    OpenSchematic(PathBuf),
+    OpenProject(PathBuf),
+    CreateProject(PathBuf),
+    CloseProject,
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+struct DirtyPrompt {
+    action: PendingAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirtyPromptChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 /// Native KaiCad Studio window.
@@ -953,6 +985,7 @@ pub struct StudioApp {
     schematic_footprint_input: String,
     schematic_label_input: String,
     path_input: String,
+    #[allow(dead_code)]
     viewport: Viewport,
     file_dialog: Option<FileDialog>,
     show_about: bool,
@@ -961,12 +994,18 @@ pub struct StudioApp {
     recent_documents: RecentDocuments,
     recent_projects: RecentProjects,
     recent_projects_path: Option<PathBuf>,
+    loaded_project: Option<kicad_parser::ProjectBundle>,
+    project_tree: Option<ProjectTree>,
+    dirty_prompt: Option<DirtyPrompt>,
+    pending_after_save: Option<PendingAction>,
+    close_approved: bool,
     launcher_assets: LauncherAssets,
     schematic_assets: SchematicAssets,
     launcher_notice: Notice,
     layer_visibility: LayerVisibility,
     grid: GridSetting,
     units: Units,
+    #[allow(dead_code)]
     new_net_input: String,
     dock_tab: DockTab,
     show_dock: bool,
@@ -977,7 +1016,7 @@ impl StudioApp {
     /// Create the app, optionally opening a board or schematic supplied on the command line.
     /// Without a path, the launcher is shown before any editor.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let mut app = Self::from_context(&cc.egui_ctx, initial_path);
+        let mut app = Self::from_context(&cc.egui_ctx, None);
         app.recent_projects_path = recent_projects_config_path();
         if let Some(path) = app.recent_projects_path.clone() {
             match RecentProjects::load(&path) {
@@ -987,6 +1026,9 @@ impl StudioApp {
                         Notice::error(format!("Could not load recent projects: {error}"));
                 }
             }
+        }
+        if let Some(path) = initial_path {
+            app.open_initial_path(path);
         }
         app
     }
@@ -1014,6 +1056,11 @@ impl StudioApp {
             recent_documents: RecentDocuments::default(),
             recent_projects: RecentProjects::default(),
             recent_projects_path: None,
+            loaded_project: None,
+            project_tree: None,
+            dirty_prompt: None,
+            pending_after_save: None,
+            close_approved: false,
             launcher_assets: LauncherAssets::load(ctx),
             schematic_assets: SchematicAssets::load(ctx),
             launcher_notice: Notice::info(""),
@@ -1027,18 +1074,52 @@ impl StudioApp {
         };
         app.sync_board_workspace();
         if let Some(path) = initial_path {
-            if is_schematic_path(&path) {
-                app.open_schematic(path);
-            } else {
-                app.schematic_notice = Notice::error(format!(
-                    "PCB editor is not available in this build. Open a .kicad_sch file instead: {}",
-                    path.display()
-                ));
-                app.launcher_visible = true;
-                app.editor_started = false;
-            }
+            app.open_initial_path(path);
         }
         app
+    }
+
+    fn open_initial_path(&mut self, path: PathBuf) {
+        if is_schematic_path(&path) {
+            self.open_schematic(path);
+        } else if is_project_path(&path) {
+            self.open_project(path);
+        } else {
+            let message = format!(
+                "PCB editor is not available in this build. Open a .kicad_sch or .kicad_pro file instead: {}",
+                path.display()
+            );
+            self.report_error(message);
+            self.launcher_visible = true;
+            self.editor_started = false;
+        }
+    }
+
+    fn report_error(&mut self, message: impl Into<String>) {
+        let notice = Notice::error(message);
+        self.schematic_notice = notice.clone();
+        self.launcher_notice = notice;
+    }
+
+    fn report_schematic_info(&mut self, message: impl Into<String>) {
+        let notice = Notice::info(message);
+        if self.launcher_visible {
+            self.launcher_notice = notice.clone();
+        }
+        self.schematic_notice = notice;
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.schematic.as_ref().is_some_and(SchematicDocument::dirty)
+    }
+
+    fn active_schematic_name(&self) -> String {
+        self.schematic
+            .as_ref()
+            .and_then(SchematicDocument::path)
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled schematic".to_string())
     }
 
     fn launch_editor(&mut self) {
@@ -1099,6 +1180,23 @@ impl StudioApp {
                 Notice::error(format!("Project already exists: {}", path.display()));
             return;
         }
+        if self.has_unsaved_changes() {
+            self.dirty_prompt = Some(DirtyPrompt { action: PendingAction::CreateProject(path) });
+            return;
+        }
+        self.create_project_now(path);
+    }
+
+    fn create_project_now(&mut self, path: PathBuf) {
+        if !is_project_path(&path) {
+            self.launcher_notice = Notice::error("Project files must use the .kicad_pro extension");
+            return;
+        }
+        if path.exists() {
+            self.launcher_notice =
+                Notice::error(format!("Project already exists: {}", path.display()));
+            return;
+        }
         let filename = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1109,18 +1207,62 @@ impl StudioApp {
         .to_string();
         let result =
             kicad_parser::ProjectFile::parse(&source).and_then(|project| project.save(&path));
-        match result {
-            Ok(()) => {
-                self.launcher_notice = Notice::info(format!(
-                    "Created {}. Project-loaded workflows are not implemented yet.",
-                    path.display()
+        if let Err(error) = result {
+            self.launcher_notice = Notice::error(error.to_string());
+            return;
+        }
+        let root_path = path.with_extension("kicad_sch");
+        if !root_path.exists() {
+            let mut stub = SchematicDocument::empty();
+            if let Err(error) = stub.save_path(&root_path) {
+                self.launcher_notice = Notice::error(format!(
+                    "Could not create root schematic {}: {error}",
+                    root_path.display()
                 ));
-                self.remember_project(&path);
+                return;
             }
+        }
+        match kicad_parser::ProjectBundle::load(&path) {
+            Ok(bundle) => self.activate_project_bundle(bundle, &path, true),
             Err(error) => {
                 self.launcher_notice = Notice::error(error.to_string());
             }
         }
+    }
+
+    fn activate_project_bundle(
+        &mut self,
+        bundle: kicad_parser::ProjectBundle,
+        path: &Path,
+        created: bool,
+    ) {
+        let tree = ProjectTree::from_bundle(&bundle);
+        let summary = tree.summary();
+        let warnings = tree.warnings.len();
+        let same_project = self
+            .loaded_project
+            .as_ref()
+            .and_then(|loaded| loaded.project_path.as_deref())
+            .is_some_and(|loaded| same_file_path(loaded, path));
+        self.loaded_project = Some(bundle);
+        self.project_tree = Some(tree);
+        if !same_project {
+            self.schematic = Some(SchematicDocument::empty());
+            self.schematic_path_input.clear();
+            self.clear_schematic_property_editor();
+            self.mode = StudioMode::Schematic;
+        }
+        self.launcher_visible = true;
+        self.file_dialog = None;
+        self.editor_started = false;
+        let verb = if created { "Created" } else { "Opened" };
+        let mut text = format!("{verb} {}; {summary}", path.display());
+        if warnings > 0 {
+            text.push_str(&format!("; {warnings} warning(s)"));
+        }
+        self.launcher_notice = Notice::info(text.clone());
+        self.schematic_notice = Notice::info(text);
+        self.remember_project(path);
     }
 
     fn open_project(&mut self, path: PathBuf) {
@@ -1128,18 +1270,51 @@ impl StudioApp {
             self.launcher_notice = Notice::error("Project files must use the .kicad_pro extension");
             return;
         }
-        match kicad_parser::ProjectFile::load(&path) {
-            Ok(_) => {
-                self.launcher_notice = Notice::info(format!(
-                    "Opened {}. Project-loaded workflows are not implemented yet.",
-                    path.display()
-                ));
-                self.remember_project(&path);
+        let same_project = self
+            .loaded_project
+            .as_ref()
+            .and_then(|loaded| loaded.project_path.as_deref())
+            .is_some_and(|loaded| same_file_path(loaded, &path));
+        if !same_project && self.has_unsaved_changes() {
+            match kicad_parser::ProjectBundle::load(&path) {
+                Ok(_) => {
+                    self.dirty_prompt =
+                        Some(DirtyPrompt { action: PendingAction::OpenProject(path) });
+                }
+                Err(error) => self.report_error(error.to_string()),
             }
-            Err(error) => {
-                self.launcher_notice = Notice::error(error.to_string());
-            }
+            return;
         }
+        self.open_project_now(path);
+    }
+
+    fn open_project_now(&mut self, path: PathBuf) {
+        match kicad_parser::ProjectBundle::load(&path) {
+            Ok(bundle) => self.activate_project_bundle(bundle, &path, false),
+            Err(error) => self.report_error(error.to_string()),
+        }
+    }
+
+    fn close_project(&mut self) {
+        if self.has_unsaved_changes() {
+            self.dirty_prompt = Some(DirtyPrompt { action: PendingAction::CloseProject });
+        } else {
+            self.close_project_now();
+        }
+    }
+
+    fn close_project_now(&mut self) {
+        self.loaded_project = None;
+        self.project_tree = None;
+        self.schematic = Some(SchematicDocument::empty());
+        self.schematic_path_input.clear();
+        self.clear_schematic_property_editor();
+        self.mode = StudioMode::Schematic;
+        self.launcher_visible = true;
+        self.file_dialog = None;
+        self.pending_after_save = None;
+        self.launcher_notice = Notice::info("Project closed.");
+        self.schematic_notice = Notice::info("Project closed.");
     }
 
     fn perform_launcher_action(&mut self, ctx: &egui::Context, action: LauncherAction) {
@@ -1147,51 +1322,213 @@ impl StudioApp {
             LauncherAction::NewProject => self.open_new_project_dialog(),
             LauncherAction::OpenProject => self.open_project_dialog(),
             LauncherAction::OpenRecent(path) => self.open_project(path),
+            LauncherAction::CloseProject => self.close_project(),
+            LauncherAction::OpenTreeEntry(path, kind) => match kind {
+                ProjectTreeEntryKind::Schematic => self.open_schematic(path),
+                ProjectTreeEntryKind::Board => self.open_board(path),
+                ProjectTreeEntryKind::SymbolLibraryTable
+                | ProjectTreeEntryKind::FootprintLibraryTable => {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.launcher_notice = Notice::info(format!(
+                        "Loaded library table {name}. Library table editing is not implemented in KaiCad."
+                    ));
+                }
+                ProjectTreeEntryKind::Project => {}
+            },
             LauncherAction::ClearRecentProjects => {
                 self.recent_projects.clear();
                 self.launcher_notice = Notice::info("Recent projects cleared.");
                 self.persist_recent_projects();
             }
             LauncherAction::Redraw => ctx.request_repaint(),
-            LauncherAction::Launch(LauncherTool::Schematic) => self.new_schematic(),
+            LauncherAction::Launch(LauncherTool::Schematic) => {
+                if let Some(root) =
+                    self.project_tree.as_ref().map(|tree| tree.root_schematic_path.clone())
+                {
+                    self.open_schematic(root);
+                } else {
+                    self.new_schematic();
+                }
+            }
             LauncherAction::Launch(tool) => {
-                self.launcher_notice =
-                    Notice::info(format!("{} is not implemented in KaiCad.", tool.title()));
+                let message = if tool == LauncherTool::Pcb {
+                    "PCB editor is not available in this build (schematic-only port).".to_string()
+                } else {
+                    format!("{} is not implemented in KaiCad.", tool.title())
+                };
+                self.launcher_notice = Notice::info(message);
             }
             LauncherAction::ShowAbout => self.show_about = true,
-            LauncherAction::Quit => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            LauncherAction::Quit => self.request_quit(ctx),
+        }
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.has_unsaved_changes() {
+            self.dirty_prompt = Some(DirtyPrompt { action: PendingAction::Quit });
+        } else {
+            self.quit_now(ctx);
+        }
+    }
+
+    fn quit_now(&mut self, ctx: &egui::Context) {
+        self.dirty_prompt = None;
+        self.pending_after_save = None;
+        self.close_approved = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn perform_pending_action(&mut self, ctx: &egui::Context, action: PendingAction) {
+        match action {
+            PendingAction::NewSchematic => self.new_schematic_now(),
+            PendingAction::OpenSchematic(path) => self.open_schematic_now(path),
+            PendingAction::OpenProject(path) => self.open_project_now(path),
+            PendingAction::CreateProject(path) => self.create_project_now(path),
+            PendingAction::CloseProject => self.close_project_now(),
+            PendingAction::Quit => self.quit_now(ctx),
+        }
+    }
+
+    fn resolve_dirty_prompt(&mut self, ctx: &egui::Context, choice: DirtyPromptChoice) {
+        let Some(prompt) = self.dirty_prompt.take() else {
+            return;
+        };
+        match choice {
+            DirtyPromptChoice::Cancel => {}
+            DirtyPromptChoice::Discard => self.perform_pending_action(ctx, prompt.action),
+            DirtyPromptChoice::Save => {
+                if !self.has_unsaved_changes() {
+                    self.perform_pending_action(ctx, prompt.action);
+                    return;
+                }
+                let path = self
+                    .schematic
+                    .as_ref()
+                    .and_then(SchematicDocument::path)
+                    .map(Path::to_path_buf);
+                match path {
+                    Some(path) => {
+                        if self.save_schematic_to(path) {
+                            self.perform_pending_action(ctx, prompt.action);
+                        } else {
+                            self.dirty_prompt = Some(DirtyPrompt { action: prompt.action });
+                        }
+                    }
+                    None => {
+                        self.pending_after_save = Some(prompt.action);
+                        self.open_save_schematic_dialog();
+                    }
+                }
             }
         }
     }
 
+    fn dirty_prompt_window(&mut self, ctx: &egui::Context) {
+        if self.dirty_prompt.is_none() {
+            return;
+        }
+        let name = self.active_schematic_name();
+        let response = egui::Modal::new(egui::Id::new("kaicad-unsaved-changes")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Unsaved changes");
+            ui.add_space(4.0);
+            ui.label(format!("The schematic \"{name}\" has unsaved changes."));
+            ui.label("Save your changes before continuing?");
+            ui.add_space(8.0);
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(DirtyPromptChoice::Save);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(DirtyPromptChoice::Discard);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(DirtyPromptChoice::Cancel);
+                }
+            });
+            choice
+        });
+        let choice =
+            response.inner.or_else(|| response.should_close().then_some(DirtyPromptChoice::Cancel));
+        if let Some(choice) = choice {
+            self.resolve_dirty_prompt(ctx, choice);
+        }
+    }
+
+    #[allow(dead_code)]
     fn new_board(&mut self) {
-        self.schematic_notice = Notice::error("PCB editor is not available in this build. Use the schematic editor.");
+        self.report_error("PCB editor is not available in this build. Use the schematic editor.");
         self.mode = StudioMode::Schematic;
         self.launch_editor();
     }
 
+    #[allow(dead_code)]
     fn new_demo_board(&mut self) {
         self.new_board();
     }
 
-    fn open_board(&mut self, _path: PathBuf) {
-        self.schematic_notice = Notice::error("PCB editor is not available in this build. Open a .kicad_sch schematic instead.");
+    fn open_board(&mut self, path: PathBuf) {
+        let message = format!(
+            "PCB editor is not available in this build (schematic-only port). Open a .kicad_sch schematic instead: {}",
+            path.display()
+        );
+        self.report_error(message);
         self.mode = StudioMode::Schematic;
         self.launcher_visible = true;
     }
 
     fn new_schematic(&mut self) {
+        if self.has_unsaved_changes() {
+            self.dirty_prompt = Some(DirtyPrompt { action: PendingAction::NewSchematic });
+            return;
+        }
+        self.new_schematic_now();
+    }
+
+    fn new_schematic_now(&mut self) {
         self.schematic = Some(SchematicDocument::empty());
         self.schematic_path_input.clear();
         self.clear_schematic_property_editor();
         self.mode = StudioMode::Schematic;
         self.schematic_notice =
             Notice::info("New schematic created. Choose Wire and click points to draw a chain.");
+        if self.launcher_visible {
+            self.launcher_notice = self.schematic_notice.clone();
+        }
         self.launch_editor();
     }
 
     fn open_schematic(&mut self, path: PathBuf) {
+        let already_open = self
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::path)
+            .is_some_and(|current| same_file_path(current, &path));
+        if already_open {
+            self.schematic_path_input = path.display().to_string();
+            self.mode = StudioMode::Schematic;
+            self.report_schematic_info(format!("Switched to open schematic {}", path.display()));
+            self.launch_editor();
+            return;
+        }
+        if self.has_unsaved_changes() {
+            match crate::document::load_schematic(&path) {
+                Ok(_) => {
+                    self.dirty_prompt =
+                        Some(DirtyPrompt { action: PendingAction::OpenSchematic(path) });
+                }
+                Err(error) => self.report_error(error.to_string()),
+            }
+            return;
+        }
+        self.open_schematic_now(path);
+    }
+
+    fn open_schematic_now(&mut self, path: PathBuf) {
         self.schematic_path_input = path.display().to_string();
         self.mode = StudioMode::Schematic;
         let mut document = self.schematic.take().unwrap_or_else(SchematicDocument::empty);
@@ -1205,14 +1542,14 @@ impl StudioApp {
                 if preserved > 0 {
                     text.push_str(&format!("; {preserved} schematic construct(s) preserved"));
                 }
-                self.schematic_notice = Notice::info(text);
+                self.report_schematic_info(text);
                 self.recent_documents.remember(LauncherDocumentKind::Schematic, &path);
                 self.launch_editor();
             }
             Err(error) => {
                 self.schematic = Some(document);
                 self.mode = StudioMode::Schematic;
-                self.schematic_notice = Notice::error(error.to_string());
+                self.report_error(error.to_string());
                 if !self.launcher_visible {
                     self.editor_started = true;
                 }
@@ -1220,18 +1557,25 @@ impl StudioApp {
         }
     }
 
-    fn save_schematic_to(&mut self, path: PathBuf) {
-        let Some(document) = self.schematic.as_mut() else {
-            return;
+    fn save_schematic_to(&mut self, path: PathBuf) -> bool {
+        let result = match self.schematic.as_mut() {
+            Some(document) => document.save_path(&path),
+            None => return false,
         };
-        match document.save_path(&path) {
+        match result {
             Ok(()) => {
                 self.schematic_path_input = path.display().to_string();
-                self.schematic_notice = Notice::info(format!("Saved {}", path.display()));
+                let notice = Notice::info(format!("Saved {}", path.display()));
+                if self.launcher_visible {
+                    self.launcher_notice = notice.clone();
+                }
+                self.schematic_notice = notice;
                 self.recent_documents.remember(LauncherDocumentKind::Schematic, &path);
+                true
             }
             Err(error) => {
-                self.schematic_notice = Notice::error(error.to_string());
+                self.report_error(error.to_string());
+                false
             }
         }
     }
@@ -1240,7 +1584,9 @@ impl StudioApp {
         let path =
             self.schematic.as_ref().and_then(|document| document.path()).map(Path::to_path_buf);
         match path {
-            Some(path) => self.save_schematic_to(path),
+            Some(path) => {
+                self.save_schematic_to(path);
+            }
             None => self.open_save_schematic_dialog(),
         }
     }
@@ -1324,9 +1670,14 @@ impl StudioApp {
         });
     }
 
-    fn confirm_dialog(&mut self) {
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.file_dialog.take() else {
             return;
+        };
+        let pending = if dialog.mode == FileMode::SaveSchematic {
+            self.pending_after_save.take()
+        } else {
+            None
         };
         let mut path = PathBuf::from(dialog.path.trim());
         if path.as_os_str().is_empty() {
@@ -1334,9 +1685,15 @@ impl StudioApp {
                 FileMode::NewProject | FileMode::OpenProject => {
                     self.launcher_notice = Notice::error("Enter a project path first.");
                 }
-                FileMode::OpenSchematic | FileMode::SaveSchematic => {
+                FileMode::OpenSchematic => {
                     self.mode = StudioMode::Schematic;
-                    self.schematic_notice = Notice::error("Enter a schematic path first.");
+                    self.report_error("Enter a schematic path first.");
+                }
+                FileMode::SaveSchematic => {
+                    self.mode = StudioMode::Schematic;
+                    self.pending_after_save = pending;
+                    self.report_error("Enter a schematic path first.");
+                    self.file_dialog = Some(dialog);
                 }
                 FileMode::OpenBoard | FileMode::SaveBoard => {
                     self.state.set_status("Enter a board path first.", NoticeKind::Error);
@@ -1372,11 +1729,20 @@ impl StudioApp {
             FileMode::OpenBoard => self.open_board(path),
             FileMode::SaveBoard => self.save_board(path),
             FileMode::OpenSchematic => self.open_schematic(path),
-            FileMode::SaveSchematic => self.save_schematic_to(path),
+            FileMode::SaveSchematic => {
+                if self.save_schematic_to(path) {
+                    if let Some(action) = pending {
+                        self.perform_pending_action(ctx, action);
+                    }
+                }
+            }
         }
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
+        if self.dirty_prompt.is_some() {
+            return;
+        }
         let typing = ctx.wants_keyboard_input();
         let (save, open) = ctx.input_mut(|input| {
             (
@@ -1430,7 +1796,6 @@ impl StudioApp {
                 self.state.redo_edit();
             }
         }
-
 
         if self.mode == StudioMode::Schematic && !typing && self.file_dialog.is_none() {
             let (select, wire, junction, no_connect, local_label, global_label, delete) = ctx
@@ -1487,7 +1852,6 @@ impl StudioApp {
             }
         }
 
-
         if !typing && self.file_dialog.is_none() {
             let (zoom_in, zoom_out, fit) = ctx.input(|input| {
                 (
@@ -1514,6 +1878,7 @@ impl StudioApp {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.file_dialog.is_some() {
                 self.file_dialog = None;
+                self.pending_after_save = None;
             } else if self.mode == StudioMode::Schematic
                 && self.schematic.as_ref().is_some_and(|doc| doc.pending_start().is_some())
             {
@@ -1541,6 +1906,8 @@ impl StudioApp {
         if let Some(path) = dropped {
             if is_schematic_path(&path) {
                 self.open_schematic(path);
+            } else if is_project_path(&path) {
+                self.open_project(path);
             } else {
                 self.open_board(path);
             }
@@ -1806,7 +2173,7 @@ impl StudioApp {
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.request_quit(ctx);
                     }
                 });
                 ui.menu_button("Edit", |ui| {
@@ -2020,19 +2387,44 @@ impl StudioApp {
 
     fn schematic_action_enabled(&self, action: SchematicAction) -> bool {
         let meta = action.metadata();
-        if !meta.supported { return false; }
-        let (can_undo, can_redo, pending) = self.schematic.as_ref().map(|d| (d.can_undo(), d.can_redo(), d.pending_points().len())).unwrap_or((false,false,0));
+        if !meta.supported {
+            return false;
+        }
+        let (can_undo, can_redo, pending) = self
+            .schematic
+            .as_ref()
+            .map(|d| (d.can_undo(), d.can_redo(), d.pending_points().len()))
+            .unwrap_or((false, false, 0));
         match action {
             SchematicAction::Undo => can_undo || pending > 1,
             SchematicAction::Redo => can_redo,
             SchematicAction::Save => true,
-            SchematicAction::New | SchematicAction::Open | SchematicAction::ZoomIn | SchematicAction::ZoomOut | SchematicAction::ZoomToFit | SchematicAction::ZoomToAllObjects | SchematicAction::ShowGrid | SchematicAction::Mils | SchematicAction::Millimeters | SchematicAction::DrawWires | SchematicAction::PlaceJunctions | SchematicAction::PlaceNoConnectFlags | SchematicAction::PlaceNetLabels | SchematicAction::PlaceGlobalLabels | SchematicAction::RectangleSelection | SchematicAction::Properties | SchematicAction::EditValue | SchematicAction::Finish | SchematicAction::Refresh => true,
+            SchematicAction::New
+            | SchematicAction::Open
+            | SchematicAction::ZoomIn
+            | SchematicAction::ZoomOut
+            | SchematicAction::ZoomToFit
+            | SchematicAction::ZoomToAllObjects
+            | SchematicAction::ShowGrid
+            | SchematicAction::Mils
+            | SchematicAction::Millimeters
+            | SchematicAction::DrawWires
+            | SchematicAction::PlaceJunctions
+            | SchematicAction::PlaceNoConnectFlags
+            | SchematicAction::PlaceNetLabels
+            | SchematicAction::PlaceGlobalLabels
+            | SchematicAction::RectangleSelection
+            | SchematicAction::Properties
+            | SchematicAction::EditValue
+            | SchematicAction::Finish
+            | SchematicAction::Refresh => true,
             _ => meta.supported,
         }
     }
 
     fn schematic_action_selected(&self, action: SchematicAction) -> bool {
-        let tool = self.schematic.as_ref().map(SchematicDocument::tool).unwrap_or(SchematicTool::Select);
+        let tool =
+            self.schematic.as_ref().map(SchematicDocument::tool).unwrap_or(SchematicTool::Select);
         match action {
             SchematicAction::ShowGrid => self.grid.visible,
             SchematicAction::Properties => self.show_dock,
@@ -2055,10 +2447,16 @@ impl StudioApp {
             SchematicAction::Save => self.save_schematic_current(),
             SchematicAction::Undo => {
                 let pending = self.schematic.as_ref().map_or(0, |d| d.pending_points().len());
-                if pending > 1 { self.undo_schematic_wire_point(); } else { self.undo_schematic(); }
+                if pending > 1 {
+                    self.undo_schematic_wire_point();
+                } else {
+                    self.undo_schematic();
+                }
             }
             SchematicAction::Redo => self.redo_schematic(),
-            SchematicAction::Refresh => self.schematic_notice = Notice::info("Schematic refreshed."),
+            SchematicAction::Refresh => {
+                self.schematic_notice = Notice::info("Schematic refreshed.")
+            }
             SchematicAction::ZoomIn => self.zoom_active(SCHEMATIC_ZOOM_STEP),
             SchematicAction::ZoomOut => self.zoom_active(1.0 / SCHEMATIC_ZOOM_STEP),
             SchematicAction::ZoomToFit | SchematicAction::ZoomToAllObjects => self.fit_active(),
@@ -2068,26 +2466,42 @@ impl StudioApp {
             SchematicAction::RectangleSelection => self.set_schematic_tool(SchematicTool::Select),
             SchematicAction::DrawWires => self.set_schematic_tool(SchematicTool::Wire),
             SchematicAction::PlaceJunctions => self.set_schematic_tool(SchematicTool::Junction),
-            SchematicAction::PlaceNoConnectFlags => self.set_schematic_tool(SchematicTool::NoConnect),
+            SchematicAction::PlaceNoConnectFlags => {
+                self.set_schematic_tool(SchematicTool::NoConnect)
+            }
             SchematicAction::PlaceNetLabels => self.set_schematic_tool(SchematicTool::LocalLabel),
-            SchematicAction::PlaceGlobalLabels => self.set_schematic_tool(SchematicTool::GlobalLabel),
-            SchematicAction::Properties => { self.show_dock = !self.show_dock; self.dock_tab = DockTab::Properties; }
+            SchematicAction::PlaceGlobalLabels => {
+                self.set_schematic_tool(SchematicTool::GlobalLabel)
+            }
+            SchematicAction::Properties => {
+                self.show_dock = !self.show_dock;
+                self.dock_tab = DockTab::Properties;
+            }
             SchematicAction::EditValue => {
-                if self.schematic.as_ref().and_then(SchematicDocument::selected_component).is_some() {
+                if self.schematic.as_ref().and_then(SchematicDocument::selected_component).is_some()
+                {
                     self.schematic_notice = Notice::info("Edit Value/Footprint in Properties.");
-                    self.show_dock = true; self.dock_tab = DockTab::Properties;
+                    self.show_dock = true;
+                    self.dock_tab = DockTab::Properties;
                 } else {
                     self.schematic_notice = Notice::error("Select a component to edit its value.");
                 }
             }
             SchematicAction::Finish => {
-                if self.schematic.as_ref().is_some_and(|d| d.pending_points().len() > 0) { self.finish_schematic_wire(); }
+                if self.schematic.as_ref().is_some_and(|d| !d.pending_points().is_empty()) {
+                    self.finish_schematic_wire();
+                }
             }
             SchematicAction::SwitchToPcbEditor => {
-                self.schematic_notice = Notice::error("PCB editor is not available in this build (schematic-only port).");
+                self.schematic_notice = Notice::error(
+                    "PCB editor is not available in this build (schematic-only port).",
+                );
             }
             _ => {
-                self.schematic_notice = Notice::info(format!("{} is not implemented in KaiCad yet.", action.metadata().label));
+                self.schematic_notice = Notice::info(format!(
+                    "{} is not implemented in KaiCad yet.",
+                    action.metadata().label
+                ));
             }
         }
     }
@@ -2106,27 +2520,39 @@ impl StudioApp {
                             crate::schematic_ui::ToolbarEntry::Action(action) => {
                                 let enabled = self.schematic_action_enabled(action);
                                 let selected = self.schematic_action_selected(action);
-                                if self.schematic_assets.action_button(ui, action, enabled, selected).clicked() {
+                                if self
+                                    .schematic_assets
+                                    .action_button(ui, action, enabled, selected)
+                                    .clicked()
+                                {
                                     self.run_schematic_action(action);
                                 }
                             }
-                            crate::schematic_ui::ToolbarEntry::Separator => { ui.separator(); }
+                            crate::schematic_ui::ToolbarEntry::Separator => {
+                                ui.separator();
+                            }
                             crate::schematic_ui::ToolbarEntry::Group(group) => {
                                 for action in group.actions {
                                     let enabled = self.schematic_action_enabled(*action);
                                     let selected = self.schematic_action_selected(*action);
-                                    if self.schematic_assets.action_button(ui, *action, enabled, selected).clicked() {
+                                    if self
+                                        .schematic_assets
+                                        .action_button(ui, *action, enabled, selected)
+                                        .clicked()
+                                    {
                                         self.run_schematic_action(*action);
                                     }
                                 }
                             }
                             crate::schematic_ui::ToolbarEntry::Control(control) => {
-                                let _ = ui.add_enabled(false, egui::Button::new(control.label()).small());
+                                let _ = ui
+                                    .add_enabled(false, egui::Button::new(control.label()).small());
                             }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let name = self.schematic
+                        let name = self
+                            .schematic
                             .as_ref()
                             .and_then(SchematicDocument::path)
                             .and_then(Path::file_name)
@@ -2205,7 +2631,14 @@ impl StudioApp {
                         ui.separator();
                         ui.add_enabled(false, egui::Button::new("New Jobset File…"));
                         ui.add_enabled(false, egui::Button::new("Open Jobset File…"));
-                        ui.add_enabled(false, egui::Button::new("Close Project"));
+                        let can_close = self.loaded_project.is_some()
+                            || self.schematic.as_ref().is_some_and(|document| {
+                                document.path().is_some() || document.dirty()
+                            });
+                        if ui.add_enabled(can_close, egui::Button::new("Close Project")).clicked() {
+                            action = Some(LauncherAction::CloseProject);
+                            ui.close();
+                        }
                         ui.separator();
                         ui.add_enabled(
                             false,
@@ -2351,7 +2784,10 @@ impl StudioApp {
         action
     }
 
-    fn launcher_project_files(&mut self, ctx: &egui::Context) {
+    fn launcher_project_files(&mut self, ctx: &egui::Context) -> Option<LauncherAction> {
+        let mut action = None;
+        let current_path =
+            self.schematic.as_ref().and_then(SchematicDocument::path).map(Path::to_path_buf);
         egui::SidePanel::left("kicad-project-files")
             .default_width(250.0)
             .min_width(120.0)
@@ -2359,7 +2795,56 @@ impl StudioApp {
             .frame(theme::dock_frame())
             .show(ctx, |ui| {
                 theme::dock_heading(ui, "Project Files");
+                let Some(tree) = self.project_tree.as_ref() else {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Open or create a project to see its schematics, board and library tables.",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                    return;
+                };
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for entry in &tree.entries {
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0 + entry.depth as f32 * 14.0);
+                            let hover = format!("{}\n{}", entry.path.display(), entry.detail);
+                            match entry.kind {
+                                ProjectTreeEntryKind::Project => {
+                                    ui.label(RichText::new(&entry.label).strong())
+                                        .on_hover_text(hover);
+                                }
+                                _ => {
+                                    let selected = entry.kind
+                                        == ProjectTreeEntryKind::Schematic
+                                        && current_path.as_deref().is_some_and(|current| {
+                                            same_file_path(current, &entry.path)
+                                        });
+                                    if ui
+                                        .selectable_label(selected, &entry.label)
+                                        .on_hover_text(hover)
+                                        .clicked()
+                                    {
+                                        action = Some(LauncherAction::OpenTreeEntry(
+                                            entry.path.clone(),
+                                            entry.kind,
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if !tree.warnings.is_empty() {
+                        ui.add_space(6.0);
+                        let label = format!("{} project warning(s)", tree.warnings.len());
+                        ui.label(RichText::new(label).color(theme::WARNING))
+                            .on_hover_text(tree.warnings.join("\n"));
+                    }
+                });
             });
+        action
     }
 
     fn launcher_editors(&mut self, ctx: &egui::Context) -> Option<LauncherAction> {
@@ -2446,20 +2931,28 @@ impl StudioApp {
     }
 
     fn launcher_panel(&mut self, ctx: &egui::Context) {
-        let mut action =
-            if self.file_dialog.is_none() { Self::launcher_shortcut(ctx) } else { None };
+        let prompt_open = self.dirty_prompt.is_some();
+        let mut action = if self.file_dialog.is_none() && !prompt_open {
+            Self::launcher_shortcut(ctx)
+        } else {
+            None
+        };
         if let Some(next) = self.launcher_menu_bar(ctx) {
             action = Some(next);
         }
         if let Some(next) = self.launcher_toolbar(ctx) {
             action = Some(next);
         }
-        self.launcher_project_files(ctx);
+        if let Some(next) = self.launcher_project_files(ctx) {
+            action = Some(next);
+        }
         self.launcher_status_bar(ctx);
         if let Some(next) = self.launcher_editors(ctx) {
             action = Some(next);
         }
-        if let Some(action) = action {
+        if self.dirty_prompt.is_none()
+            && let Some(action) = action
+        {
             self.perform_launcher_action(ctx, action);
         }
     }
@@ -2477,16 +2970,26 @@ impl StudioApp {
                             crate::schematic_ui::ToolbarEntry::Action(action) => {
                                 let enabled = self.schematic_action_enabled(action);
                                 let selected = self.schematic_action_selected(action);
-                                if self.schematic_assets.action_button(ui, action, enabled, selected).clicked() {
+                                if self
+                                    .schematic_assets
+                                    .action_button(ui, action, enabled, selected)
+                                    .clicked()
+                                {
                                     self.run_schematic_action(action);
                                 }
                             }
-                            crate::schematic_ui::ToolbarEntry::Separator => { ui.separator(); }
+                            crate::schematic_ui::ToolbarEntry::Separator => {
+                                ui.separator();
+                            }
                             crate::schematic_ui::ToolbarEntry::Group(group) => {
                                 for action in group.actions {
                                     let enabled = self.schematic_action_enabled(*action);
                                     let selected = self.schematic_action_selected(*action);
-                                    if self.schematic_assets.action_button(ui, *action, enabled, selected).clicked() {
+                                    if self
+                                        .schematic_assets
+                                        .action_button(ui, *action, enabled, selected)
+                                        .clicked()
+                                    {
                                         self.run_schematic_action(*action);
                                     }
                                 }
@@ -2498,6 +3001,7 @@ impl StudioApp {
             });
     }
 
+    #[allow(dead_code)]
     fn board_properties(&mut self, ui: &mut egui::Ui) {
         theme::dock_heading(ui, "Properties");
         ui.label(RichText::new(self.state.display_name()).strong());
@@ -2836,6 +3340,7 @@ impl StudioApp {
         }
     }
 
+    #[allow(dead_code)]
     fn document_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Document");
         ui.add(
@@ -2872,6 +3377,7 @@ impl StudioApp {
         });
     }
 
+    #[allow(dead_code)]
     fn routing_section(&mut self, ui: &mut egui::Ui) {
         let layers = self.state.design().copper_layer_ids();
         let nets = self.state.design().routable_net_ids();
@@ -3018,6 +3524,7 @@ impl StudioApp {
         });
     }
 
+    #[allow(dead_code)]
     fn selection_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Selection");
         let Some(selection) = self.state.selection() else {
@@ -3047,6 +3554,7 @@ impl StudioApp {
         ui.label(RichText::new("Arrow keys move the selection by 0.5 mm.").weak().small());
     }
 
+    #[allow(dead_code)]
     fn board_summary(&self, ui: &mut egui::Ui) {
         let design = self.state.design();
         let bounds = design.outline.bounding_box();
@@ -3091,6 +3599,7 @@ impl StudioApp {
         );
     }
 
+    #[allow(dead_code)]
     fn rules_summary(&self, ui: &mut egui::Ui) {
         let rules = &self.state.design().rules;
         ui.heading("Design rules");
@@ -3113,6 +3622,7 @@ impl StudioApp {
         });
     }
 
+    #[allow(dead_code)]
     fn drc_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Design-rule check");
         if ui.button("Run DRC").clicked() {
@@ -3192,16 +3702,26 @@ impl StudioApp {
                             crate::schematic_ui::ToolbarEntry::Action(action) => {
                                 let enabled = self.schematic_action_enabled(action);
                                 let selected = self.schematic_action_selected(action);
-                                if self.schematic_assets.action_button(ui, action, enabled, selected).clicked() {
+                                if self
+                                    .schematic_assets
+                                    .action_button(ui, action, enabled, selected)
+                                    .clicked()
+                                {
                                     self.run_schematic_action(action);
                                 }
                             }
-                            crate::schematic_ui::ToolbarEntry::Separator => { ui.separator(); }
+                            crate::schematic_ui::ToolbarEntry::Separator => {
+                                ui.separator();
+                            }
                             crate::schematic_ui::ToolbarEntry::Group(group) => {
                                 for action in group.actions {
                                     let enabled = self.schematic_action_enabled(*action);
                                     let selected = self.schematic_action_selected(*action);
-                                    if self.schematic_assets.action_button(ui, *action, enabled, selected).clicked() {
+                                    if self
+                                        .schematic_assets
+                                        .action_button(ui, *action, enabled, selected)
+                                        .clicked()
+                                    {
                                         self.run_schematic_action(*action);
                                     }
                                 }
@@ -3240,6 +3760,7 @@ impl StudioApp {
             });
     }
 
+    #[allow(dead_code)]
     fn board_appearance(&mut self, ui: &mut egui::Ui) {
         theme::dock_heading(ui, "Appearance");
         ui.checkbox(&mut self.grid.visible, "Show grid");
@@ -3725,8 +4246,9 @@ impl StudioApp {
 
         if !window_open || cancel {
             self.file_dialog = None;
+            self.pending_after_save = None;
         } else if confirm {
-            self.confirm_dialog();
+            self.confirm_dialog(ctx);
         }
     }
 
@@ -3766,11 +4288,21 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && !self.close_approved && self.has_unsaved_changes() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.dirty_prompt.is_none() {
+                self.dirty_prompt = Some(DirtyPrompt { action: PendingAction::Quit });
+                self.pending_after_save = None;
+                self.file_dialog = None;
+            }
+        }
         if self.launcher_visible {
             if self.file_dialog.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape))
             {
                 self.file_dialog = None;
-            } else if self.file_dialog.is_none() {
+                self.pending_after_save = None;
+            } else if self.file_dialog.is_none() && self.dirty_prompt.is_none() {
                 let dropped = ctx.input(|input| {
                     input.raw.dropped_files.first().and_then(|file| file.path.clone())
                 });
@@ -3787,6 +4319,7 @@ impl eframe::App for StudioApp {
             if self.launcher_visible {
                 self.launcher_panel(ctx);
                 self.file_dialog_window(ctx);
+                self.dirty_prompt_window(ctx);
                 self.about_window(ctx);
                 return;
             }
@@ -3799,6 +4332,7 @@ impl eframe::App for StudioApp {
         self.status_bar(ctx);
         self.central_panel(ctx);
         self.file_dialog_window(ctx);
+        self.dirty_prompt_window(ctx);
         self.about_window(ctx);
     }
 }
@@ -3816,6 +4350,14 @@ fn is_schematic_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_sch"))
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 fn is_project_path(path: &Path) -> bool {
@@ -3837,6 +4379,7 @@ fn normalized_new_project_path(path: &Path, create_folder: bool) -> Option<PathB
     Some(directory.join(project_file_name))
 }
 
+#[allow(dead_code)]
 fn draw_board_grid(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -3879,6 +4422,7 @@ fn draw_board_grid(
     }
 }
 
+#[allow(dead_code)]
 fn draw_drc_markers(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -3910,13 +4454,18 @@ fn draw_drc_markers(
     }
 }
 
-
-fn resolve_schematic_symbol<'a>(data: &'a core::project::SchematicData, component: &core::component::Component) -> Option<&'a core::Symbol> {
+fn resolve_schematic_symbol<'a>(
+    data: &'a core::project::SchematicData,
+    component: &core::component::Component,
+) -> Option<&'a core::Symbol> {
     let key = component.cache_lib_id();
     data.symbols.iter().find(|s| s.name == key || s.name == component.library_id)
 }
 
-fn symbol_graphic_applies(style: &core::symbol::SymbolGraphicStyle, component: &core::component::Component) -> bool {
+fn symbol_graphic_applies(
+    style: &core::symbol::SymbolGraphicStyle,
+    component: &core::component::Component,
+) -> bool {
     (style.unit == 0 || component.placement.unit == 0 || style.unit == component.placement.unit)
         && (style.body_style == 0
             || component.placement.body_style == 0
@@ -3930,33 +4479,62 @@ fn symbol_pin_applies(pin: &core::Pin, component: &core::component::Component) -
             || pin.body_style == component.placement.body_style)
 }
 
-fn schematic_symbol_bounds(component: &core::component::Component, symbol: &core::Symbol) -> Option<[f64; 4]> {
+fn schematic_symbol_bounds(
+    component: &core::component::Component,
+    symbol: &core::Symbol,
+) -> Option<[f64; 4]> {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut push = |p: Point| {
         if let Some(tp) = component.placement.transform_library_point(p) {
-            min_x = min_x.min(tp.x); min_y = min_y.min(tp.y);
-            max_x = max_x.max(tp.x); max_y = max_y.max(tp.y);
+            min_x = min_x.min(tp.x);
+            min_y = min_y.min(tp.y);
+            max_x = max_x.max(tp.x);
+            max_y = max_y.max(tp.y);
         }
     };
     let mut saw = false;
     for g in &symbol.graphics {
-        if !symbol_graphic_applies(g.style(), component) { continue; }
+        if !symbol_graphic_applies(g.style(), component) {
+            continue;
+        }
         saw = true;
         match g {
-            core::symbol::SymbolGraphic::Rectangle { start, end, .. } => { push(*start); push(*end); push(Point::new(start.x, end.y)); push(Point::new(end.x, start.y)); }
-            core::symbol::SymbolGraphic::Circle { center, radius, .. } => { push(Point::new(center.x - *radius, center.y - *radius)); push(Point::new(center.x + *radius, center.y + *radius)); }
-            core::symbol::SymbolGraphic::Polyline { points, .. } => { for p in points { push(*p); } }
+            core::symbol::SymbolGraphic::Rectangle { start, end, .. } => {
+                push(*start);
+                push(*end);
+                push(Point::new(start.x, end.y));
+                push(Point::new(end.x, start.y));
+            }
+            core::symbol::SymbolGraphic::Circle { center, radius, .. } => {
+                push(Point::new(center.x - *radius, center.y - *radius));
+                push(Point::new(center.x + *radius, center.y + *radius));
+            }
+            core::symbol::SymbolGraphic::Polyline { points, .. } => {
+                for p in points {
+                    push(*p);
+                }
+            }
         }
     }
     for pin in &symbol.pins {
-        if !symbol_pin_applies(pin, component) { continue; }
-        if let Some(c) = component.placement.pin_connection(pin) { saw = true; push(c); }
-        if let Some(r) = component.placement.pin_root(pin) { saw = true; push(r); }
+        if !symbol_pin_applies(pin, component) {
+            continue;
+        }
+        if let Some(c) = component.placement.pin_connection(pin) {
+            saw = true;
+            push(c);
+        }
+        if let Some(r) = component.placement.pin_root(pin) {
+            saw = true;
+            push(r);
+        }
     }
-    if !saw || !min_x.is_finite() { return None; }
+    if !saw || !min_x.is_finite() {
+        return None;
+    }
     Some([min_x, min_y, max_x, max_y])
 }
 
@@ -3974,8 +4552,14 @@ fn draw_symbol_component(
     };
     let stroke_color = if selected { selection_color } else { theme::schematic::COMPONENT_OUTLINE };
     for g in &symbol.graphics {
-        if !symbol_graphic_applies(g.style(), component) { continue; }
-        let stroke = egui::Stroke::new(((g.style().stroke_width.max(0.1) * transform.scale()) as f32 * 0.25_f32).clamp(0.8_f32, 2.0_f32), stroke_color);
+        if !symbol_graphic_applies(g.style(), component) {
+            continue;
+        }
+        let stroke = egui::Stroke::new(
+            ((g.style().stroke_width.max(0.1) * transform.scale()) as f32 * 0.25_f32)
+                .clamp(0.8_f32, 2.0_f32),
+            stroke_color,
+        );
         match g {
             core::symbol::SymbolGraphic::Rectangle { start, end, style } => {
                 let p1 = component.placement.transform_library_point(*start);
@@ -3983,27 +4567,44 @@ fn draw_symbol_component(
                 if let (Some(p1), Some(p2)) = (p1, p2) {
                     let rect = egui::Rect::from_two_pos(map(p1), map(p2));
                     let fill = match style.fill {
-                        core::symbol::SymbolFill::Background => Color32::from_rgba_unmultiplied(255,255,194, 120),
-                        core::symbol::SymbolFill::Outline => Color32::from_rgba_unmultiplied(132,0,0,40),
+                        core::symbol::SymbolFill::Background => {
+                            Color32::from_rgba_unmultiplied(255, 255, 194, 120)
+                        }
+                        core::symbol::SymbolFill::Outline => {
+                            Color32::from_rgba_unmultiplied(132, 0, 0, 40)
+                        }
                         core::symbol::SymbolFill::None => Color32::TRANSPARENT,
                     };
-                    if fill != Color32::TRANSPARENT { painter.rect_filled(rect, 0.0, fill); }
+                    if fill != Color32::TRANSPARENT {
+                        painter.rect_filled(rect, 0.0, fill);
+                    }
                     painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
                 }
             }
             core::symbol::SymbolGraphic::Polyline { points, .. } => {
-                let pts: Vec<egui::Pos2> = points.iter().filter_map(|p| component.placement.transform_library_point(*p).map(map)).collect();
-                for seg in pts.windows(2) { painter.line_segment([seg[0], seg[1]], stroke); }
+                let pts: Vec<egui::Pos2> = points
+                    .iter()
+                    .filter_map(|p| component.placement.transform_library_point(*p).map(map))
+                    .collect();
+                for seg in pts.windows(2) {
+                    painter.line_segment([seg[0], seg[1]], stroke);
+                }
             }
             core::symbol::SymbolGraphic::Circle { center, radius, style } => {
                 if let Some(c) = component.placement.transform_library_point(*center) {
-                    let r = (*radius as f64 * transform.scale()).abs() as f32;
+                    let r = (*radius * transform.scale()).abs() as f32;
                     let fill = match style.fill {
-                        core::symbol::SymbolFill::Background => Color32::from_rgba_unmultiplied(255,255,194, 120),
-                        core::symbol::SymbolFill::Outline => Color32::from_rgba_unmultiplied(132,0,0,40),
+                        core::symbol::SymbolFill::Background => {
+                            Color32::from_rgba_unmultiplied(255, 255, 194, 120)
+                        }
+                        core::symbol::SymbolFill::Outline => {
+                            Color32::from_rgba_unmultiplied(132, 0, 0, 40)
+                        }
                         core::symbol::SymbolFill::None => Color32::TRANSPARENT,
                     };
-                    if fill != Color32::TRANSPARENT { painter.circle_filled(map(c), r, fill); }
+                    if fill != Color32::TRANSPARENT {
+                        painter.circle_filled(map(c), r, fill);
+                    }
                     painter.circle_stroke(map(c), r, stroke);
                 }
             }
@@ -4012,40 +4613,96 @@ fn draw_symbol_component(
 
     // pins
     for pin in &symbol.pins {
-        if !symbol_pin_applies(pin, component) || !pin.visible { continue; }
-        let (Some(conn), Some(root)) = (component.placement.pin_connection(pin), component.placement.pin_root(pin)) else { continue; };
+        if !symbol_pin_applies(pin, component) || !pin.visible {
+            continue;
+        }
+        let (Some(conn), Some(root)) =
+            (component.placement.pin_connection(pin), component.placement.pin_root(pin))
+        else {
+            continue;
+        };
         let pconn = map(conn);
         let proot = map(root);
-        painter.line_segment([pconn, proot], egui::Stroke::new(1.0_f32, if selected { selection_color } else { theme::schematic::PIN }));
+        painter.line_segment(
+            [pconn, proot],
+            egui::Stroke::new(
+                1.0_f32,
+                if selected { selection_color } else { theme::schematic::PIN },
+            ),
+        );
         painter.circle_filled(pconn, 1.8_f32, theme::schematic::JUNCTION);
         if !pin.number.is_empty() && symbol.pin_numbers_visible {
-            let mid = egui::pos2((pconn.x + proot.x)/2.0, (pconn.y + proot.y)/2.0 - 3.0);
-            painter.text(mid, egui::Align2::CENTER_BOTTOM, &pin.number, egui::FontId::proportional(8.0), theme::schematic::PIN_NUMBER);
+            let mid = egui::pos2((pconn.x + proot.x) / 2.0, (pconn.y + proot.y) / 2.0 - 3.0);
+            painter.text(
+                mid,
+                egui::Align2::CENTER_BOTTOM,
+                &pin.number,
+                egui::FontId::proportional(8.0),
+                theme::schematic::PIN_NUMBER,
+            );
         }
         if !pin.name.is_empty() && pin.name != "~" && symbol.pin_names_visible {
             // place name near root, slightly offset toward inside based on pin angle after transform approximation
             let dx = proot.x - pconn.x;
             let dy = proot.y - pconn.y;
             let (align, pos) = if dx.abs() > dy.abs() {
-                if dx > 0.0 { (egui::Align2::LEFT_CENTER, egui::pos2(proot.x + 3.0, proot.y)) } else { (egui::Align2::RIGHT_CENTER, egui::pos2(proot.x - 3.0, proot.y)) }
-            } else if dy > 0.0 { (egui::Align2::CENTER_TOP, egui::pos2(proot.x, proot.y + 3.0)) } else { (egui::Align2::CENTER_BOTTOM, egui::pos2(proot.x, proot.y - 3.0)) };
-            painter.text(pos, align, &pin.name, egui::FontId::proportional(8.0), theme::schematic::PIN_NAME);
+                if dx > 0.0 {
+                    (egui::Align2::LEFT_CENTER, egui::pos2(proot.x + 3.0, proot.y))
+                } else {
+                    (egui::Align2::RIGHT_CENTER, egui::pos2(proot.x - 3.0, proot.y))
+                }
+            } else if dy > 0.0 {
+                (egui::Align2::CENTER_TOP, egui::pos2(proot.x, proot.y + 3.0))
+            } else {
+                (egui::Align2::CENTER_BOTTOM, egui::pos2(proot.x, proot.y - 3.0))
+            };
+            painter.text(
+                pos,
+                align,
+                &pin.name,
+                egui::FontId::proportional(8.0),
+                theme::schematic::PIN_NAME,
+            );
         }
     }
 
     // reference/value labels (keep simple, placed around symbol bounds)
     let bounds = schematic_symbol_bounds(component, symbol);
-    let anchor = bounds.map(|b| (Point::new((b[0]+b[2])/2.0, b[1]), Point::new((b[0]+b[2])/2.0, b[3])) );
+    let anchor = bounds
+        .map(|b| (Point::new((b[0] + b[2]) / 2.0, b[1]), Point::new((b[0] + b[2]) / 2.0, b[3])));
     let ref_text = component.reference_designator.clone();
-    let value_text = component.properties.iter().find(|p| p.name=="Value").map(|p| p.value.clone()).unwrap_or_default();
+    let value_text = component
+        .properties
+        .iter()
+        .find(|p| p.name == "Value")
+        .map(|p| p.value.clone())
+        .unwrap_or_default();
     if let Some((top, bottom)) = anchor {
-        painter.text(map(Point::new(top.x, top.y - 1.0)), egui::Align2::CENTER_BOTTOM, ref_text, egui::FontId::proportional(11.0), theme::schematic::REFERENCE);
+        painter.text(
+            map(Point::new(top.x, top.y - 1.0)),
+            egui::Align2::CENTER_BOTTOM,
+            ref_text,
+            egui::FontId::proportional(11.0),
+            theme::schematic::REFERENCE,
+        );
         if !value_text.is_empty() {
-            painter.text(map(Point::new(bottom.x, bottom.y + 1.0)), egui::Align2::CENTER_TOP, value_text, egui::FontId::proportional(10.0), theme::schematic::VALUE);
+            painter.text(
+                map(Point::new(bottom.x, bottom.y + 1.0)),
+                egui::Align2::CENTER_TOP,
+                value_text,
+                egui::FontId::proportional(10.0),
+                theme::schematic::VALUE,
+            );
         }
     } else {
         let p = map(component.placement.position);
-        painter.text(p, egui::Align2::CENTER_CENTER, ref_text, egui::FontId::proportional(11.0), theme::schematic::REFERENCE);
+        painter.text(
+            p,
+            egui::Align2::CENTER_CENTER,
+            ref_text,
+            egui::FontId::proportional(11.0),
+            theme::schematic::REFERENCE,
+        );
     }
 }
 fn draw_schematic(
@@ -4077,7 +4734,11 @@ fn draw_schematic(
         &transform,
         crate::schematic_canvas::WorksheetInfo {
             title: &title,
-            file_name: document.path().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("untitled.kicad_sch"),
+            file_name: document
+                .path()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .unwrap_or("untitled.kicad_sch"),
             sheet_path: "/",
             sheet: "1",
             sheet_count: "1",
@@ -4116,7 +4777,14 @@ fn draw_schematic(
         let selected = selection == Some(SchematicSelection::Component(component.id));
         let symbol = resolve_schematic_symbol(data, component);
         if let Some(symbol) = symbol {
-            draw_symbol_component(&painter, &transform, component, symbol, selected, selection_color);
+            draw_symbol_component(
+                &painter,
+                &transform,
+                component,
+                symbol,
+                selected,
+                selection_color,
+            );
         } else {
             let position = component.placement.position;
             let top_left = map(
@@ -4138,11 +4806,31 @@ fn draw_schematic(
                 ),
                 egui::StrokeKind::Inside,
             );
-            painter.text(body.center_top() + egui::vec2(0.0, 4.0), egui::Align2::CENTER_TOP, &component.reference_designator, egui::FontId::proportional(13.0), theme::schematic::REFERENCE);
-            if let Some(value) = component.properties.iter().find(|property| property.name == "Value") {
-                painter.text(body.center_bottom() + egui::vec2(0.0, -4.0), egui::Align2::CENTER_BOTTOM, &value.value, egui::FontId::proportional(12.0), theme::schematic::VALUE);
+            painter.text(
+                body.center_top() + egui::vec2(0.0, 4.0),
+                egui::Align2::CENTER_TOP,
+                &component.reference_designator,
+                egui::FontId::proportional(13.0),
+                theme::schematic::REFERENCE,
+            );
+            if let Some(value) =
+                component.properties.iter().find(|property| property.name == "Value")
+            {
+                painter.text(
+                    body.center_bottom() + egui::vec2(0.0, -4.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    &value.value,
+                    egui::FontId::proportional(12.0),
+                    theme::schematic::VALUE,
+                );
             }
-            painter.text(body.center(), egui::Align2::CENTER_CENTER, &component.library_id, egui::FontId::proportional(9.0), theme::schematic::FIELDS);
+            painter.text(
+                body.center(),
+                egui::Align2::CENTER_CENTER,
+                &component.library_id,
+                egui::FontId::proportional(9.0),
+                theme::schematic::FIELDS,
+            );
         }
     }
 
@@ -4219,6 +4907,7 @@ fn layer_label(design: &PcbDesign, id: u16) -> String {
         .unwrap_or_else(|| format!("layer {id}"))
 }
 
+#[allow(dead_code)]
 fn net_label(net_id: Uuid) -> String {
     if net_id.is_nil() {
         return "unassigned".to_string();
@@ -4249,6 +4938,49 @@ mod tests {
         design.tracks[1].layer = design.tracks[0].layer;
         design.tracks[1].path = design.tracks[0].path.clone();
         design
+    }
+
+    /// Write a project with a root schematic and child sheet, a board and both
+    /// library tables. Returns `(project, root_schematic, child_schematic, board)`.
+    fn write_project_fixture(directory: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        std::fs::create_dir_all(directory).expect("project directory");
+        let project_path = directory.join("project.kicad_pro");
+        let root_path = project_path.with_extension("kicad_sch");
+        let child_path = directory.join("power.kicad_sch");
+        let board_path = project_path.with_extension("kicad_pcb");
+
+        SchematicDocument::demo().save_path(&root_path).expect("root schematic saves");
+        SchematicDocument::empty().save_path(&child_path).expect("child schematic saves");
+        save_design(&demo_design(), &board_path).expect("board saves");
+
+        let mut symbol_table =
+            kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol);
+        symbol_table.libraries.push(kicad_parser::LibraryEntry::new(
+            "Device",
+            "${KICAD8_SYMBOL_DIR}/Device.kicad_sym",
+        ));
+        symbol_table.save(directory.join("sym-lib-table")).expect("symbol table saves");
+        let mut footprint_table =
+            kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Footprint);
+        footprint_table.libraries.push(kicad_parser::LibraryEntry::new(
+            "Resistor_SMD",
+            "${KICAD8_FOOTPRINT_DIR}/Resistor_SMD.pretty",
+        ));
+        footprint_table.save(directory.join("fp-lib-table")).expect("footprint table saves");
+
+        kicad_parser::ProjectFile::parse(
+            "{\"meta\":{\"filename\":\"project.kicad_pro\",\"version\":1}}",
+        )
+        .expect("valid project")
+        .save(&project_path)
+        .expect("project saves");
+        (project_path, root_path, child_path, board_path)
+    }
+
+    fn make_dirty(app: &mut StudioApp) {
+        app.set_schematic_tool(SchematicTool::GlobalLabel);
+        app.place_schematic_at(Point::new(30.0, 50.0));
+        assert!(app.has_unsaved_changes());
     }
 
     #[test]
@@ -4327,6 +5059,16 @@ mod tests {
             serde_json::from_str(&project.to_json().expect("created project serializes"))
                 .expect("created project contains JSON");
         assert_eq!(json["meta"]["filename"], "project.kicad_pro");
+        assert!(directory.join("project.kicad_sch").is_file());
+        let tree = app.project_tree.as_ref().expect("created project tree");
+        assert_eq!(tree.entries[0].kind, ProjectTreeEntryKind::Project);
+        assert_eq!(tree.schematic_count(), 1);
+        assert!(
+            app.loaded_project
+                .as_ref()
+                .and_then(|bundle| bundle.project_path.as_ref())
+                .is_some_and(|loaded| loaded == &path)
+        );
 
         let original = std::fs::read_to_string(&path).expect("read project");
         app.create_project(path.clone());
@@ -4373,7 +5115,7 @@ mod tests {
             focused: false,
             create_project_folder: true,
         });
-        app.confirm_dialog();
+        app.confirm_dialog(&context);
         let created = directory.join("demo.backup/demo.backup.kicad_pro");
         assert!(created.is_file());
         assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&created));
@@ -4390,6 +5132,9 @@ mod tests {
         .expect("valid project")
         .save(&path)
         .expect("fixture saves");
+        SchematicDocument::empty()
+            .save_path(path.with_extension("kicad_sch"))
+            .expect("root schematic saves");
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
 
@@ -4409,6 +5154,277 @@ mod tests {
         assert!(app.recent_projects.entries().is_empty());
         assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
 
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn opening_project_populates_tree_from_bundle_and_opens_connected_schematics() {
+        let directory = temp_dir();
+        let (project, root, child, board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+
+        app.open_project(project.clone());
+        assert!(app.launcher_visible);
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+        assert!(
+            app.launcher_notice.text.contains("2 schematic file(s)"),
+            "{}",
+            app.launcher_notice.text
+        );
+
+        let bundle = app.loaded_project.as_ref().expect("loaded project bundle");
+        assert!(bundle.project.is_some());
+        assert!(bundle.board.is_some());
+        assert_eq!(bundle.symbol_library_table.as_ref().expect("symbol table").libraries.len(), 1);
+        assert_eq!(
+            bundle.footprint_library_table.as_ref().expect("footprint table").libraries.len(),
+            1
+        );
+
+        let tree = app.project_tree.as_ref().expect("project tree");
+        let find = |kind, label: &str| {
+            tree.entries
+                .iter()
+                .find(|entry| entry.kind == kind && entry.label == label)
+                .unwrap_or_else(|| panic!("missing tree row {kind:?} {label}"))
+        };
+        let project_entry = find(ProjectTreeEntryKind::Project, "project.kicad_pro");
+        assert_eq!(project_entry.depth, 0);
+        assert_eq!(project_entry.path, project);
+        let root_entry = find(ProjectTreeEntryKind::Schematic, "project.kicad_sch");
+        assert_eq!(root_entry.depth, 0);
+        assert_eq!(root_entry.path, root);
+        let child_entry = find(ProjectTreeEntryKind::Schematic, "power.kicad_sch");
+        assert_eq!(child_entry.depth, 1);
+        assert_eq!(child_entry.path, child);
+        let board_entry = find(ProjectTreeEntryKind::Board, "project.kicad_pcb");
+        assert_eq!(board_entry.depth, 0);
+        assert_eq!(board_entry.path, board);
+        assert_eq!(find(ProjectTreeEntryKind::SymbolLibraryTable, "sym-lib-table").depth, 0);
+        assert_eq!(find(ProjectTreeEntryKind::FootprintLibraryTable, "fp-lib-table").depth, 0);
+        assert_eq!(tree.schematic_count(), 2);
+
+        app.perform_launcher_action(
+            &context,
+            LauncherAction::OpenTreeEntry(root.clone(), ProjectTreeEntryKind::Schematic),
+        );
+        assert!(!app.launcher_visible);
+        assert!(app.editor_started);
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(root.as_path()));
+
+        app.show_launcher();
+        app.perform_launcher_action(
+            &context,
+            LauncherAction::OpenTreeEntry(child.clone(), ProjectTreeEntryKind::Schematic),
+        );
+        assert!(!app.launcher_visible);
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(child.as_path()));
+
+        app.show_launcher();
+        app.perform_launcher_action(
+            &context,
+            LauncherAction::OpenTreeEntry(board.clone(), ProjectTreeEntryKind::Board),
+        );
+        assert!(app.launcher_visible);
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
+        assert!(app.schematic_notice.text.contains("schematic-only"));
+
+        app.perform_launcher_action(
+            &context,
+            LauncherAction::OpenTreeEntry(
+                directory.join("sym-lib-table"),
+                ProjectTreeEntryKind::SymbolLibraryTable,
+            ),
+        );
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+        assert!(app.launcher_notice.text.contains("sym-lib-table"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn dirty_schematic_prompts_before_switching_documents() {
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("fixture directory");
+        let first = directory.join("first.kicad_sch");
+        let second = directory.join("second.kicad_sch");
+        SchematicDocument::demo().save_path(&first).expect("first schematic saves");
+        SchematicDocument::empty().save_path(&second).expect("second schematic saves");
+
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_schematic(first.clone());
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(first.as_path()));
+        make_dirty(&mut app);
+
+        app.open_schematic(second.clone());
+        assert!(matches!(
+            app.dirty_prompt.as_ref(),
+            Some(DirtyPrompt { action: PendingAction::OpenSchematic(path) }) if path == &second
+        ));
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(first.as_path()));
+        assert!(app.has_unsaved_changes());
+
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Cancel);
+        assert!(app.dirty_prompt.is_none());
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(first.as_path()));
+        assert!(app.has_unsaved_changes());
+
+        app.open_schematic(second.clone());
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Discard);
+        assert_eq!(
+            app.schematic.as_ref().and_then(SchematicDocument::path),
+            Some(second.as_path())
+        );
+        assert!(!app.has_unsaved_changes());
+        assert!(!app.launcher_visible);
+
+        make_dirty(&mut app);
+        app.open_schematic(first.clone());
+        assert!(app.dirty_prompt.is_some());
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Save);
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(first.as_path()));
+        assert!(!app.has_unsaved_changes());
+        let saved = kicad_parser::load_schematic(&second).expect("saved schematic reloads");
+        assert!(saved.data.sheets[0].labels.iter().any(|label| label.name == "NET"));
+
+        make_dirty(&mut app);
+        app.open_schematic(first.clone());
+        assert!(app.dirty_prompt.is_none());
+        assert!(app.has_unsaved_changes());
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(first.as_path()));
+
+        app.open_schematic(directory.join("missing.kicad_sch"));
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
+        assert!(app.dirty_prompt.is_none());
+        assert!(app.has_unsaved_changes());
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(first.as_path()));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn untitled_dirty_schematic_saves_before_pending_switch() {
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("fixture directory");
+        let target = directory.join("target.kicad_sch");
+        let saved = directory.join("untitled.kicad_sch");
+        SchematicDocument::empty().save_path(&target).expect("target schematic saves");
+
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_schematic();
+        make_dirty(&mut app);
+        app.open_schematic(target.clone());
+        assert!(matches!(
+            app.dirty_prompt.as_ref(),
+            Some(DirtyPrompt { action: PendingAction::OpenSchematic(path) }) if path == &target
+        ));
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Save);
+        assert!(app.dirty_prompt.is_none());
+        assert_eq!(app.pending_after_save, Some(PendingAction::OpenSchematic(target.clone())));
+        assert_eq!(
+            app.file_dialog.as_ref().map(|dialog| dialog.mode),
+            Some(FileMode::SaveSchematic)
+        );
+
+        app.file_dialog.as_mut().expect("save dialog").path.clear();
+        app.confirm_dialog(&context);
+        assert!(app.file_dialog.is_some());
+        assert_eq!(app.pending_after_save, Some(PendingAction::OpenSchematic(target.clone())));
+
+        app.file_dialog.as_mut().expect("save dialog").path = saved.display().to_string();
+        app.confirm_dialog(&context);
+        assert!(saved.is_file());
+        assert!(app.file_dialog.is_none());
+        assert!(app.pending_after_save.is_none());
+        assert_eq!(
+            app.schematic.as_ref().and_then(SchematicDocument::path),
+            Some(target.as_path())
+        );
+        assert!(!app.has_unsaved_changes());
+        assert!(!app.launcher_visible);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn close_project_launch_and_quit_prompt_for_unsaved_changes() {
+        let directory = temp_dir();
+        let (project, root, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+
+        app.open_project(project.clone());
+        app.perform_launcher_action(&context, LauncherAction::Launch(LauncherTool::Schematic));
+        assert!(!app.launcher_visible);
+        assert!(app.editor_started);
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(root.as_path()));
+        make_dirty(&mut app);
+
+        app.perform_launcher_action(&context, LauncherAction::CloseProject);
+        assert!(matches!(
+            app.dirty_prompt.as_ref(),
+            Some(DirtyPrompt { action: PendingAction::CloseProject })
+        ));
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Cancel);
+        assert!(app.dirty_prompt.is_none());
+        assert!(app.loaded_project.is_some());
+        assert!(app.has_unsaved_changes());
+
+        app.perform_launcher_action(&context, LauncherAction::CloseProject);
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Discard);
+        assert!(app.loaded_project.is_none());
+        assert!(app.project_tree.is_none());
+        assert!(app.schematic.as_ref().and_then(SchematicDocument::path).is_none());
+        assert!(app.launcher_visible);
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+
+        app.open_project(project.clone());
+        app.perform_launcher_action(&context, LauncherAction::Launch(LauncherTool::Schematic));
+        make_dirty(&mut app);
+        app.request_quit(&context);
+        assert!(matches!(
+            app.dirty_prompt.as_ref(),
+            Some(DirtyPrompt { action: PendingAction::Quit })
+        ));
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Cancel);
+        assert!(app.dirty_prompt.is_none());
+        assert!(!app.close_approved);
+
+        app.request_quit(&context);
+        app.resolve_dirty_prompt(&context, DirtyPromptChoice::Discard);
+        assert!(app.dirty_prompt.is_none());
+        assert!(app.close_approved);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn project_tree_and_dirty_prompt_render_without_a_native_window() {
+        let directory = temp_dir();
+        let (project, _root, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project);
+        let output = context.run(egui::RawInput::default(), |context| {
+            app.launcher_panel(context);
+        });
+        assert!(!output.shapes.is_empty());
+        make_dirty(&mut app);
+        app.perform_launcher_action(&context, LauncherAction::CloseProject);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let output = context.run(input, |context| {
+            app.dirty_prompt_window(context);
+        });
+        assert!(!output.shapes.is_empty());
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -4831,25 +5847,23 @@ mod tests {
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
         app.launch_editor();
-        for mode in [StudioMode::Schematic] {
-            app.mode = mode;
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 800.0),
-                )),
-                ..egui::RawInput::default()
-            };
-            let output = context.run(input, |context| {
-                app.menu_bar(context);
-                app.editor_toolbar(context);
-                app.left_panel(context);
-                app.right_panel(context);
-                app.status_bar(context);
-                app.central_panel(context);
-            });
-            assert!(!output.shapes.is_empty(), "{mode:?} shell did not paint");
-        }
+        app.mode = StudioMode::Schematic;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let output = context.run(input, |context| {
+            app.menu_bar(context);
+            app.editor_toolbar(context);
+            app.left_panel(context);
+            app.right_panel(context);
+            app.status_bar(context);
+            app.central_panel(context);
+        });
+        assert!(!output.shapes.is_empty(), "schematic shell did not paint");
     }
 
     #[test]

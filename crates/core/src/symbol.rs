@@ -201,10 +201,7 @@ impl Pin {
             270.0 => Point::new(x, y - self.length),
             angle => {
                 let radians = angle.to_radians();
-                Point::new(
-                    x + self.length * radians.cos(),
-                    y + self.length * radians.sin(),
-                )
+                Point::new(x + self.length * radians.cos(), y + self.length * radians.sin())
             }
         }
     }

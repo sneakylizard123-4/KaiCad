@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (465 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (481 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -149,14 +149,14 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **465 tests**, all passing:
+`cargo test --workspace` currently runs **481 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
-| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 65 |
-| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `launcher_ui.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 89 |
+| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 69 |
+| `gui` (`src/app.rs`, `editor.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 99 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
@@ -227,19 +227,23 @@ cargo run -p gui -- path/to/schematic.kicad_sch
 
 Without a document path, the `kai-cad-gui` binary opens **KaiCad 0.1**, a Rust
 port of the KiCad 10.99 Project Manager layout. It has the original left New/Open
-toolbar, an empty 250 px **Project Files** pane and eight launcher rows with
-KiCad's original 48 px icons. Schematic Editor and PCB Editor open KaiCad's
-existing empty editors; unavailable KiCad tools remain visibly disabled.
+toolbar, a 250 px **Project Files** pane and eight launcher rows with
+KiCad's original 48 px icons. Schematic Editor opens KaiCad's schematic editor;
+unavailable KiCad tools remain visibly disabled, and board rows report the
+schematic-only build.
 **File → Open Recent** stores up to ten `.kicad_pro` paths in
 `$XDG_CONFIG_HOME/kaicad/recent_projects.json` (or `~/.config/kaicad/`) and can
 be cleared. New Project uses a typed path, defaults to creating a same-named
-folder, appends `.kicad_pro` without discarding another extension, and refuses to
-overwrite an existing file. Opening validates the JSON project and records it,
-but does not load a project tree or connect its schematic/board yet. Dropping a
-project records it; dropping a board/schematic opens that editor. Separate
-board/schematic recent-document state remains session-only. Original launcher
-icons are unmodified CC-BY-SA-4.0 KiCad assets with notices in
-`crates/gui/assets/launcher/`.
+folder, appends `.kicad_pro` without discarding another extension, refuses to
+overwrite an existing file and writes a root `.kicad_sch` stub. Opening or
+creating a project loads a `ProjectBundle` and lists the project settings, root
+and child schematics, board and library tables; connected schematic rows open in
+the schematic editor. Dirty schematics prompt Save/Discard/Cancel before
+switching, closing or quitting, and untitled documents defer the pending action
+until Save As completes. Dropping a project loads it; dropping a board/schematic
+opens that editor. Separate board/schematic recent-document state remains
+session-only. Original launcher icons are unmodified CC-BY-SA-4.0 KiCad assets
+with notices in `crates/gui/assets/launcher/`.
 
 Both editors use a KiCad 10-style dark shell: menu and icon toolbars above the
 canvas, a narrow left tool palette, a tabbed **Appearance/Properties** dock on

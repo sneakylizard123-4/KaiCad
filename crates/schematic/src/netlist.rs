@@ -228,6 +228,7 @@ mod tests {
                 .map(|(i, id)| Pin { id: *id, number: (i + 1).to_string(), ..Pin::default() })
                 .collect(),
             library: "test".into(),
+            ..Default::default()
         }
     }
 
@@ -351,6 +352,7 @@ mod tests {
                 })
                 .collect(),
             library: "test".into(),
+            ..Default::default()
         }
     }
 

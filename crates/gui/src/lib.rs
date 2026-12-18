@@ -20,6 +20,7 @@ mod editor;
 pub mod icons;
 mod launcher;
 mod launcher_ui;
+mod project_tree;
 mod schematic;
 mod schematic_canvas;
 mod schematic_ui;

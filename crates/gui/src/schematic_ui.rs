@@ -17,6 +17,7 @@ pub(crate) const BITMAP_SIZE: f32 = 24.0;
 /// Padding on each side of a toolbar bitmap in device-independent points.
 pub(crate) const BUTTON_PADDING: f32 = 4.0;
 /// Total bitmap button edge length in device-independent points.
+#[allow(dead_code)]
 pub(crate) const BUTTON_SIZE: f32 = BITMAP_SIZE + BUTTON_PADDING * 2.0;
 
 macro_rules! define_schematic_icons {
@@ -188,10 +189,12 @@ macro_rules! define_schematic_actions {
     ($($variant:ident => ($label:literal, $tooltip:expr, $shortcut:expr, $icon:ident, $supported:literal)),+ $(,)?) => {
         /// Stable action identifiers for native toolbar entries and enabled edit operations.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[allow(dead_code)]
         pub(crate) enum SchematicAction {
             $($variant),+
         }
 
+        #[allow(dead_code)]
         impl SchematicAction {
             pub(crate) const ALL: &[Self] = &[$(Self::$variant),+];
 
@@ -338,6 +341,7 @@ impl ToolbarControl {
     }
 
     /// These project/plugin/locking controls are not implemented in the first port.
+    #[allow(dead_code)]
     pub(crate) const fn is_supported(self) -> bool {
         false
     }

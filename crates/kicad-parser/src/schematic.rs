@@ -86,8 +86,7 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
                 source.preserved.push(preserved_node(item).expect("item has a head"));
             }
             Some(
-                "paper" | "title_block" | "sheet_instances" | "symbol_instances"
-                | "embedded_fonts",
+                "paper" | "title_block" | "sheet_instances" | "symbol_instances" | "embedded_fonts",
             ) => {
                 source.preserved.push(preserved_node(item).expect("item has a head"));
             }
@@ -335,11 +334,12 @@ fn parse_component(
         .and_then(SExpr::atom)
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1);
-    let mirror = node.child("mirror").and_then(|mirror| match mirror.get(1).and_then(SExpr::atom) {
-        Some("x") => Some(ComponentMirror::X),
-        Some("y") => Some(ComponentMirror::Y),
-        _ => None,
-    });
+    let mirror =
+        node.child("mirror").and_then(|mirror| match mirror.get(1).and_then(SExpr::atom) {
+            Some("x") => Some(ComponentMirror::X),
+            Some("y") => Some(ComponentMirror::Y),
+            _ => None,
+        });
     let uuid = parse_uuid(node);
     let properties = parse_properties(node);
     let reference = properties
@@ -356,7 +356,12 @@ fn parse_component(
     let mut pins = Vec::new();
     for child in items.iter().skip(1) {
         if child.head() == Some("pin") {
-            let number = child.items().and_then(|items| items.get(1)).and_then(SExpr::atom).unwrap_or_default().to_string();
+            let number = child
+                .items()
+                .and_then(|items| items.get(1))
+                .and_then(SExpr::atom)
+                .unwrap_or_default()
+                .to_string();
             let pin_uuid = child
                 .child("uuid")
                 .and_then(|uuid| uuid.get(1))

@@ -151,7 +151,7 @@ fn semantic_value_and_footprint_edits_merge_with_preserved_properties() {
     assert!(preserved_property(component, "Footprint").source.ends_with(&footprint_suffix));
     assert_eq!(preserved_property(component, "Reference").source, reference_source);
     assert_eq!(component.property_placements[0].position, Point::new(52.07, 48.26));
-    assert!(reopened.data.symbols.is_empty());
+    assert!(!reopened.data.symbols.is_empty());
     assert!(reopened.data.nets.is_empty());
 
     let second = write_schematic(&reopened.data).expect("stable export");

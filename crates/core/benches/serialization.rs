@@ -38,6 +38,7 @@ fn populated_project(symbol_count: usize, net_count: usize) -> Project {
                 electrical_type: PinType::Passive,
                 position: PinPosition { x: f64::from(pin_number) * 2.54, y: 0.0, angle: 0.0 },
                 direction: PinDirection::In,
+                ..Default::default()
             })
             .collect();
 
@@ -46,6 +47,7 @@ fn populated_project(symbol_count: usize, net_count: usize) -> Project {
             name: format!("SYMBOL_{index}"),
             pins,
             library: "BenchLib".to_string(),
+            ..Default::default()
         });
     }
 

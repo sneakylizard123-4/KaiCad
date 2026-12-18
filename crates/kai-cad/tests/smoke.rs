@@ -25,6 +25,7 @@ fn two_pin_symbol_and_net() -> (core::Symbol, core::Net) {
             },
         ],
         library: "integration".to_string(),
+        ..Default::default()
     };
     let net = core::Net {
         id: Uuid::new_v4(),

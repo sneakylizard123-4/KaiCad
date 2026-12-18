@@ -113,13 +113,7 @@ pub struct ComponentPlacement {
 
 impl Default for ComponentPlacement {
     fn default() -> Self {
-        Self {
-            position: Point::default(),
-            rotation: 0.0,
-            unit: 0,
-            body_style: 1,
-            mirror: None,
-        }
+        Self { position: Point::default(), rotation: 0.0, unit: 0, body_style: 1, mirror: None }
     }
 }
 
@@ -195,10 +189,7 @@ impl PlacementTransform {
     }
 
     fn apply(self, point: Point) -> Point {
-        Point::new(
-            self.x1 * point.x + self.y1 * point.y,
-            self.x2 * point.x + self.y2 * point.y,
-        )
+        Point::new(self.x1 * point.x + self.y1 * point.y, self.x2 * point.x + self.y2 * point.y)
     }
 }
 
@@ -276,18 +267,8 @@ mod tests {
             (90.0, None, Point::new(99.0, 48.0), Point::new(99.0, 47.0)),
             (180.0, None, Point::new(98.0, 51.0), Point::new(97.0, 51.0)),
             (270.0, None, Point::new(101.0, 52.0), Point::new(101.0, 53.0)),
-            (
-                90.0,
-                Some(ComponentMirror::X),
-                Point::new(101.0, 48.0),
-                Point::new(101.0, 47.0),
-            ),
-            (
-                90.0,
-                Some(ComponentMirror::Y),
-                Point::new(99.0, 52.0),
-                Point::new(99.0, 53.0),
-            ),
+            (90.0, Some(ComponentMirror::X), Point::new(101.0, 48.0), Point::new(101.0, 47.0)),
+            (90.0, Some(ComponentMirror::Y), Point::new(99.0, 52.0), Point::new(99.0, 53.0)),
         ];
 
         for (rotation, mirror, connection, root) in cases {
@@ -304,10 +285,7 @@ mod tests {
 
     #[test]
     fn non_cardinal_placement_rotation_is_unsupported() {
-        let placement = ComponentPlacement {
-            rotation: 45.0,
-            ..ComponentPlacement::default()
-        };
+        let placement = ComponentPlacement { rotation: 45.0, ..ComponentPlacement::default() };
         assert_eq!(placement.transform_library_point(Point::new(1.0, 2.0)), None);
     }
 }

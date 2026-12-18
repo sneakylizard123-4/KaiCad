@@ -35,10 +35,7 @@ pub(crate) fn mm(transform: &SchematicTransform, value: f64) -> f32 {
 }
 
 pub(crate) fn rect(transform: &SchematicTransform, min: [f64; 2], max: [f64; 2]) -> Rect {
-    Rect::from_two_pos(
-        point(transform, min[0], min[1]),
-        point(transform, max[0], max[1]),
-    )
+    Rect::from_two_pos(point(transform, min[0], min[1]), point(transform, max[0], max[1]))
 }
 
 pub(crate) fn text_size(transform: &SchematicTransform, height_mm: f64) -> FontId {
@@ -201,18 +198,8 @@ fn draw_title_block(
     text(109.0, 4.1, "KaiCad 0.1".to_string(), RichText::new(""));
     text(24.0, 6.9, format!("Rev: {}", info.revision), RichText::new("").strong());
     text(109.0, 6.9, "Size: A4".to_string(), RichText::new(""));
-    text(
-        24.0,
-        4.1,
-        format!("Id: {}/{}", info.sheet, info.sheet_count),
-        RichText::new(""),
-    );
-    text(
-        109.0,
-        10.7,
-        format!("Title: {}", info.title),
-        RichText::new("").strong().italics(),
-    );
+    text(24.0, 4.1, format!("Id: {}/{}", info.sheet, info.sheet_count), RichText::new(""));
+    text(109.0, 10.7, format!("Title: {}", info.title), RichText::new("").strong().italics());
     text(109.0, 14.3, format!("File: {}", info.file_name), RichText::new(""));
     text(109.0, 17.0, format!("Sheet: {}", info.sheet_path), RichText::new(""));
     text(109.0, 20.0, info.company.to_string(), RichText::new("").strong());
@@ -226,14 +213,23 @@ mod tests {
 
     #[test]
     fn default_a4_worksheet_renders_without_a_native_window() {
-        let data = SchematicData { sheets: vec![core::sheet::Sheet { id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"canvas-test"), name: "Root".to_string(), ..Default::default() }], ..Default::default() };
-        let transform = SchematicTransform::for_view(&data, 900.0, 650.0, renderer::BoardView::default()).expect("transform");
+        let data = SchematicData {
+            sheets: vec![core::sheet::Sheet {
+                id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"canvas-test"),
+                name: "Root".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let transform =
+            SchematicTransform::for_view(&data, 900.0, 650.0, renderer::BoardView::default())
+                .expect("transform");
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let painter = ui.painter();
                 draw_worksheet(
-                    &painter,
+                    painter,
                     &transform,
                     WorksheetInfo {
                         title: "Demo",

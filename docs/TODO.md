@@ -262,6 +262,12 @@ to use their unchanged Cargo package names.
 - Ported New Project same-name folder and extension behavior, no-overwrite validation and bounded Open Project JSON validation; loaded project trees and connected schematic/board documents remain deferred
 - 7 new GUI tests covering assets, recents, project commands, shortcuts and folder/extension behavior; total tests: 465
 
+### Launcher project tree and dirty-document prompts — UI-4 complete
+- Opening or creating a `.kicad_pro` loads a `ProjectBundle` and populates the Project Files pane with project settings, root and child schematics, the board and project library tables; New Project also writes a root `.kicad_sch` stub
+- Connected schematic rows open in the schematic editor; board rows report that the PCB editor is unavailable in the schematic-only build, and library-table rows report their loaded library counts
+- Dirty schematics prompt Save/Discard/Cancel before switching, creating, opening or closing documents, closing the project, quitting or closing the window; untitled documents defer the pending action until Save As completes
+- 5 new GUI tests; total tests: 481
+
 ## 🎯 KiCad porting priorities
 
 KaiCad's active work is porting the KiCad tools in the priority order below.
@@ -275,15 +281,16 @@ Gap inventories: [schematic comparison](SCHEMATIC_EDITOR_COMPARISON.md),
 ### 1. Launcher (Project Manager)
 
 Current: KiCad 10.99 Project Manager shell with original launcher assets,
-New/Open Project validation and persistent recent projects. Other launcher rows
-stay disabled until their tool exists.
+New/Open Project validation, persistent recent projects, a `ProjectBundle`-backed
+Project Files tree, connected schematic opening and dirty-document prompts.
+Other launcher rows stay disabled until their tool exists.
 
 - [x] Port launcher shell: six menu families, New/Open toolbar, Project Files pane, eight original-icon rows and status bar
 - [x] New Project folder/extension rules, no-overwrite validation and bounded Open Project JSON validation
 - [x] Persistent ten-entry `.kicad_pro` Open Recent/Clear Recent Projects history
 - [x] Preserve command-line document paths opening an editor directly
-- [ ] Load the opened project tree: root/child schematics, board, project settings and library tables (`ProjectBundle`, M5)
-- [ ] Open connected schematic/board documents from the launcher; dirty-document prompts on switch, close and exit
+- [x] Load the opened project tree: root/child schematics, board, project settings and library tables (`ProjectBundle`, M5)
+- [x] Open connected schematic documents from the launcher and prompt on dirty documents before switch, close and exit (board rows report schematic-only build)
 - [ ] Native file picker, backup/autosave and persistent per-project display settings
 - [ ] Enable the remaining launcher rows as their tools land: schematic editor, PCB editor, symbol editor, footprint editor, Gerber viewer, calculator tools, drawing sheet editor, plugins
 
@@ -490,9 +497,12 @@ post-Phase-2 eframe-based KaiCad Studio shell opens on a Rust port of the KiCad
 10.99 Project Manager. The launcher uses the original left toolbar, empty Project
 Files pane, eight original-icon entries, New/Open Project actions and persistent
 recent projects. New Project defaults to a same-named folder and writes a minimal
-`.kicad_pro`; opening validates it without yet loading a project tree. Only the
-existing schematic/PCB editors are enabled, and command-line document paths still
-go straight to an editor. Both editors use KiCad 10-style menus, vector toolbars, a left tool
+`.kicad_pro` plus a root `.kicad_sch` stub; opening loads a `ProjectBundle` and
+populates the Project Files pane with project settings, root/child schematics,
+the board and library tables. Connected schematic rows open in the schematic
+editor, dirty schematics prompt Save/Discard/Cancel before switching, closing or
+quitting, and board rows report the schematic-only build. Only the schematic
+editor is enabled, and command-line document paths still go straight to it. Both editors use KiCad 10-style menus, vector toolbars, a left tool
 palette, Appearance/Properties docks and a status bar. The board opens and saves
 `.kicad_pcb` natively (JSON is optional), presents the software-rendered 2D/3D
 viewport with KiCad colours, 2D zoom/pan, grid and copper-layer visibility
@@ -514,7 +524,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **465 passing tests**, clean `cargo clippy --workspace
+The workspace has **481 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [Week 1 tasks](#week-1--project-scaffolding-historical-record) for Week 1 evidence,
@@ -928,7 +938,7 @@ document fully before writing code.
 ### 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 465 passing, 0 failing
+- **Tests:** 481 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later

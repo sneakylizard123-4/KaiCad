@@ -802,6 +802,7 @@ fn check_schematic() -> Result<(), String> {
             },
         ],
         library: "self-check".to_string(),
+        ..Default::default()
     };
     let net = core::Net {
         id: Uuid::new_v4(),
