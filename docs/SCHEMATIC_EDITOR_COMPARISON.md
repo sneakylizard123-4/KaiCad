@@ -6,7 +6,7 @@ schematic editor with selection, limited field editing and placement commands; i
 not yet a general-purpose schematic capture editor comparable to KiCad 10.
 
 For project-wide goals and file-format boundaries, see the
-[KiCad parity program](KICAD_PARITY.md). The dependency-ordered implementation
+[KiCad parity program](TODO.md#kicad-parity-program). The dependency-ordered implementation
 status is in the [editor parity plan](EDITOR_PARITY_PLAN.md); M1 is complete for
 its documented standalone/root-sheet subset. The PCB-specific comparison is in
 [PCB Editor vs KiCad 10](PCB_EDITOR_COMPARISON.md).

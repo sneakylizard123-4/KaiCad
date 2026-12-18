@@ -1,11 +1,23 @@
 # KaiCad TODO
 
-A living list of completed work and upcoming tasks. Start with the
-[documentation index](README.md). For the foundation roadmap see
-[`PLAN.md`](PLAN.md); for the full-KiCad parity program see
-[`KICAD_PARITY.md`](KICAD_PARITY.md); for the immediate release pass see
-[`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md). All workspace packages live
-under `crates/`; commands continue to use their unchanged Cargo package names.
+A living list of completed work, plans and upcoming tasks. Start with the
+[documentation index](README.md). This document also contains the foundation
+implementation plan, the full-KiCad parity program, the Week 16 release brief
+and the historical Phase 1 and Week 1 milestone records that previously lived in
+separate files. All workspace packages live under `crates/`; commands continue
+to use their unchanged Cargo package names.
+
+- [Completed work and upcoming tasks](#-done)
+- [Editor KiCad-parity implementation](#-editor-kicad-parity-implementation)
+- [Week 16 — Foundation release readiness](#-next--week-16-foundation-release-readiness)
+- [Full KiCad parity — post-beta program](#-full-kicad-parity--post-beta-program)
+- [Later milestones](#-later-milestones)
+- [Housekeeping](#-housekeeping)
+- [Implementation plan](#implementation-plan)
+- [KiCad parity program](#kicad-parity-program)
+- [Week 16 — Foundation release readiness (full brief)](#week-16--foundation-release-readiness)
+- [Phase 1 — Foundation tasks (Weeks 1–4)](#phase-1--foundation-tasks-weeks-14)
+- [Week 1 — Project scaffolding (historical record)](#week-1--project-scaffolding-historical-record)
 
 ## ✅ Done
 
@@ -266,7 +278,7 @@ Week 16 foundation release-readiness brief; neither implies feature parity.
 
 ## 🚧 Next — Week 16: Foundation release readiness
 
-See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
+See the [Week 16 brief](#week-16--foundation-release-readiness) below for the full brief.
 
 - [ ] Harden CLI argument handling and cover edge cases end to end
 - [ ] Add a user guide for build, plugin management and limitations
@@ -276,7 +288,7 @@ See [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) for the full brief.
 
 ## 🚧 Full KiCad parity — post-beta program
 
-See [`KICAD_PARITY.md`](KICAD_PARITY.md) for the gap matrix, exit
+See the [KiCad parity program](#kicad-parity-program) below for the gap matrix, exit
 criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
 
 - [ ] Integrated project document owning schematic and PCB
@@ -346,4 +358,1215 @@ criteria and sequence. The 16-week plan is a foundation, not a claim of parity.
   changing Cargo package names or commands
 - [ ] Add SPDX license headers to new files as they are substantially rewritten
 - [ ] Keep `Cargo.lock` committed
-- [ ] Maintain `docs/NEXT_AGENT_PROMPT.md` as the active brief
+- [ ] Maintain the Week 16 next-agent brief in this document as the active brief
+
+---
+
+## Implementation plan
+
+### 1. Project Overview
+
+**KaiCad** is a complete, high-performance, open-source EDA application written in Rust, designed as a modern alternative to KiCad. The project targets Linux (primary), with Windows and macOS support, and must maintain native compatibility with KiCad 9 and KiCad 10.
+
+**Key Requirements from PRD:**
+- Rust-first architecture
+- Vulkan-based rendering engine
+- Full schematic and PCB design capabilities
+- Integrated design-rule and electrical-rule checking
+- Advanced PCB routing and engineering analysis
+- Built-in AI assistance via kAI subsystem
+- Collaborative workflows and extensible plugin/scripting architecture
+- Local-first project model with persistence
+- Deterministic engineering operations
+- No mandatory cloud dependencies
+
+### 2. Architecture
+
+#### 2.1 Core Subsystems
+
+| Subsystem | Responsibility | Technology |
+|-----------|----------------|------------|
+| **Engineering Database** | Project metadata, component definitions, design data | Rust + SQLite/PostgreSQL |
+| **Geometry Engine** | Schematic and PCB geometry, footprints, layers | Rust + custom geometry libs |
+| **Schematic Engine** | Netlist generation, rule checking, cross-probing | Rust |
+| **PCB Engine** | Multi-layer board design, stackups, routing | Rust + custom routing algorithm |
+| **Renderer** | Deterministic software 3D/2D visualization; Vulkan backend planned | Rust (Vulkan API planned) |
+| **GUI** | Native board viewing, DRC and track routing; more editing planned | Rust + eframe/egui |
+| **AI Subsystem (kAI)** | Circuit optimization, design suggestions | Rust + LLM integration |
+| **Collaboration Layer** | Version control, sharing, real-time sync | Rust + WebSocket |
+| **Plugin/Scripting** | Extensible architecture | Rust + Cargo workspace |
+
+#### 2.2 Modular Design
+- Each subsystem is a separate Cargo package under `crates/`; the virtual root
+  manifest discovers packages with `members = ["crates/*"]`
+- Package names, public APIs and `cargo -p <package>` commands are independent
+  of these repository directory paths
+- Shared types and interfaces via `crates/<package>/src/lib.rs`
+- Plugin system using `cargo` entry points and dynamic loading
+- Transactional editing for data integrity
+
+### 3. Implementation Roadmap
+
+#### Phase 1: Foundation (Weeks 1-4)
+- **Set up project structure** — Cargo workspace, CI/CD, testing infrastructure
+- **Engineering Database** — Core schema, project CRUD operations
+- **Basic Schematic Engine** — Netlist creation, symbol management
+- **Rust toolchain** — Dependency management, linting, formatting
+
+#### Phase 2: PCB Core (Weeks 5-8)
+- **PCB Engine** — Board outline, layers, stackup, footprints
+- **Routing** — Push-and-shove algorithm, interactive routing
+- **Electrical Rule Checking** — Continuous validation during design
+- **Renderer** — Basic 2D/3D visualization of PCBs (software rasterizer complete; Vulkan GPU backend deferred)
+
+#### Phase 3: AI & Collaboration (Weeks 9-12)
+- **kAI Subsystem** — Circuit optimization, design suggestions
+- **Collaboration Layer** — Project sharing, versioning, real-time sync
+- **Plugin Architecture** — Extensible module system
+- **Testing** — Unit tests, integration tests, performance benchmarks
+
+#### Phase 4: Polish & Release (Weeks 13-16)
+- **Performance optimization** — Vulkan rendering, incremental computation
+- **Documentation** — User guides, API reference
+- **Beta release** — Internal testing with target users
+- **Final QA** — Compatibility with KiCad 9/10, bug fixes
+
+#### Implementation status
+
+**Weeks 1–15 and the Phase 2 PCB/renderer scope are complete and verified.**
+The Cargo workspace, CI pipeline, toolchain configuration, shared data model,
+SQLite engineering database, named symbol libraries, KiCad `.kicad_sym` import,
+the basic schematic engine (netlist generation and export, graph traversal,
+ERC), the PCB core (outline geometry, layer validation, footprint libraries),
+PCB geometry/DRC (distance primitives, track and via dimensions, rotated pad
+copper, validated rules), deterministic single-layer and multi-layer grid
+routing with through/blind/buried vias, deterministic push-and-shove and
+interactive routing, atomic core edit transactions with kAI suggestion
+application, permission-checked collaborative edit sessions with version
+history, bounded multi-step undo/redo history, and a validated plugin manifest
+registry with SQLite persistence, activation state and CLI management are in
+place. A deterministic headless software renderer produces framed 2D top views
+and depth-tested 3D board views; the Vulkan GPU backend remains deferred. A
+post-Phase-2 eframe-based KaiCad Studio shell opens on a Rust port of the KiCad
+10.99 Project Manager. The launcher uses the original left toolbar, empty Project
+Files pane, eight original-icon entries, New/Open Project actions and persistent
+recent projects. New Project defaults to a same-named folder and writes a minimal
+`.kicad_pro`; opening validates it without yet loading a project tree. Only the
+existing schematic/PCB editors are enabled, and command-line document paths still
+go straight to an editor. Both editors use KiCad 10-style menus, vector toolbars, a left tool
+palette, Appearance/Properties docks and a status bar. The board opens and saves
+`.kicad_pcb` natively (JSON is optional), presents the software-rendered 2D/3D
+viewport with KiCad colours, 2D zoom/pan, grid and copper-layer visibility
+controls, runs navigable DRC, inspects the stackup and footprints, creates
+named nets and adds undoable click-to-route track editing with DRC preflight.
+Board objects can be selected and nudged, footprints rotated and flipped, and
+footprints, tracks and vias deleted through the same undo history. The light
+schematic worksheet opens and saves `.kicad_sch`, selects components and
+root-sheet objects by UUID, edits existing Value/Footprint fields, places and
+deletes wires, junctions, no-connects and local/global labels, all through a
+shared bounded undo/redo history. Wire chains follow KiCad's continuous preview
+interaction: clicks add vertices, double-click/Enter commits one edit, Backspace
+removes a vertex and Shift bypasses the grid; the No-Connect tool toggles markers. `kicad-parser` also provides `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
+`.kicad_pro` file interchange through `kai-cad pcb|sch|footprint|project`,
+retaining unmodelled constructs instead of silently dropping them. The P2 KiCad
+interoperability milestone is complete: zones, keepouts, arcs, graphics,
+standard pad shapes and project DRC rules are modeled semantically, and
+`ProjectBundle` handles library tables and `${KIPRJMOD}` libraries. Footprint
+placement, full schematic capture, interactive zone editing and full KiCad
+project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
+rules in SQLite.
+The workspace has **465 passing tests**, clean `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
+release build. See
+[Week 1 tasks](#week-1--project-scaffolding-historical-record) for Week 1 evidence,
+[Week 16 brief](#week-16--foundation-release-readiness) for the Week 16 release brief,
+and [KiCad parity program](#kicad-parity-program) for the full-replacement sequence.
+
+Phase 1 progress:
+
+| Week | Focus | Status |
+|------|-------|--------|
+| 1 | Project scaffolding: workspace, CI, toolchain, core data model | ✅ Complete |
+| 2 | Engineering database: schema, migrations, SQLite-backed project CRUD | ✅ Complete |
+| 3 | Symbol management: symbol libraries and KiCad symbol loading | ✅ Complete |
+| 4 | Schematic engine: netlist export, graph operations, broader ERC | ✅ Complete |
+
+Foundation progress (Phases 2–4):
+
+| Week | Focus | Status |
+|------|-------|--------|
+| 5 | PCB core: outline geometry, layer-stack validation, footprint libraries | ✅ Complete |
+| 6 | PCB geometry and design-rule checking | ✅ Complete |
+| 7 | Deterministic single-layer routing | ✅ Complete |
+| 8 | Multi-layer routing, vias and renderer integration | ✅ Complete (software renderer; Vulkan GPU backend deferred) |
+| 9 | kAI suggestion application and transactional edits | ✅ Complete |
+| 10 | Collaborative edit sessions, permissions and version history | ✅ Complete |
+| 11 | Multi-step edit history and redo branching | ✅ Complete |
+| 12 | Plugin manifest registry and deterministic discovery | ✅ Complete |
+| 13 | SQLite-backed plugin registry (schema v5) | ✅ Complete |
+| 14 | Plugin activation state and capability queries (schema v6) | ✅ Complete |
+| 15 | Plugin management CLI and end-to-end tests | ✅ Complete |
+| 16 | Beta readiness: CLI hardening, docs, performance baselines, release checklist | ⬜ Not started |
+
+The detailed brief for the next release-hardening pass — including API
+requirements, acceptance criteria and verification commands — is in
+[Week 16 brief](#week-16--foundation-release-readiness). It covers Week 16: release
+validation, not full KiCad parity.
+
+The 16-week plan is the foundation program. The long-range full-KiCad target,
+capability gaps and delivery sequence are in
+[KiCad parity program](#kicad-parity-program); do not mark parity complete from the
+16-week milestones alone. The proposed editor implementation increments and
+acceptance gates are in [`EDITOR_PARITY_PLAN.md`](EDITOR_PARITY_PLAN.md).
+
+### 4. Key Milestones
+
+| Milestone | Target | Deliverable |
+|-----------|--------|-------------|
+| **M1** | End of Week 4 | Working engineering database + basic schematic editor |
+| **M2** | End of Week 8 | Phase 2 PCB scope + basic renderer — ✅ complete (software renderer) |
+| **M3** | End of Week 12 | AI optimization features + collaboration layer |
+| **M4** | End of Week 16 | Foundation beta, documentation and release validation; KiCad parity follows separately |
+
+### 5. Technical Approach
+
+#### 5.1 Rust Best Practices
+- Use `clippy` for linting, `cargo fmt` for formatting
+- Implement transactional editing with undo/redo
+- Ensure deterministic operations (no non-deterministic randomness)
+- Write comprehensive unit and integration tests
+
+#### 5.2 Performance
+- Vulkan-based rendering for GPU acceleration
+- Incremental computation for fast design updates
+- Transactional editing for data consistency
+- Caching of geometry and rule-check results
+
+#### 5.3 Compatibility
+- Maintain bidirectional sync with KiCad 9/10 project files — full project
+  compatibility remains the target
+- Support `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file
+  interchange through `kicad-parser` and the `kai-cad pcb|sch|footprint|project`
+  CLI, retaining unknown constructs for export
+- Use KiCad's file format as a reference for import/export and keep semantic
+  limitations explicit
+- Abstract EDA operations behind stable APIs
+
+### 6. Risks & Mitigations
+
+| Risk | Impact | Mitigation |
+|------|--------|------------|
+| Complexity of full EDA stack | High | Start with core schematic + PCB, add features iteratively |
+| Performance bottlenecks | High | Early Vulkan integration, profiling, incremental computation |
+| AI reliability | Medium | Deterministic validation of AI outputs, human-in-the-loop review |
+| Cross-platform consistency | Medium | Test on Linux, Windows, macOS early; use cross-platform libraries |
+
+### 7. Success Criteria
+
+- 🚧 KaiCad can import/export KiCad board, schematic, footprint and project
+  files with semantic board objects, DRC rules and library tables; the single
+  integrated project document and full schematic capture are not implemented
+- [ ] Full schematic design (nets, symbols, rules) works
+- [x] Multi-layer PCB design with routing is functional
+- [x] Software renderer produces deterministic 2D/3D board visualizations
+- [x] Native GUI shell has a KiCad-style launcher/toolbars/docks, opens/saves boards, renders navigable 2D/3D views, controls grid/layers and reports navigable DRC
+- [x] GUI supports basic interactive track routing with undo/redo and DRC preflight
+- [x] GUI supports board-object selection, nudging, footprint rotation/flipping and deletion
+- [x] Studio schematic workspace opens/saves `.kicad_sch`, selects root-sheet objects, edits existing Value/Footprint fields, places/deletes wires, junctions, no-connects and local/global labels with shared undo/redo
+- [ ] GUI supports footprint placement from a library and complete PCB editing
+- [ ] GUI supports symbol placement, component deletion, Reference editing, full schematic editing and schematic/PCB cross-probing
+- [ ] Vulkan GPU renderer produces accelerated 2D/3D visualizations
+- [ ] kAI provides meaningful circuit optimization suggestions
+- [ ] Collaborative features (sharing, versioning) are operational
+- [ ] Code quality meets Rust best practices (clippy pass, test coverage)
+
+---
+
+*Plan created based on PRD.md (KaiCad Master PRD)*
+
+---
+
+## KiCad parity program
+
+KaiCad's product target is a **full KiCad replacement**: a native EDA
+application that can take a real project from schematic capture through board
+layout and manufacturing output without requiring KiCad or a cloud service.
+This is the long-range target, not a statement about the current pre-alpha
+tree.
+
+Parity means **workflow and file compatibility**, not a pixel-for-pixel clone
+of KiCad's interface. A user must be able to open a KiCad project, edit it,
+save it without losing data KaiCad does not understand, and produce outputs
+that manufacturing tools accept.
+
+### Where the implementation stands
+
+The current tree has real engines and a first interactive editor, but it does
+not yet have a complete EDA workflow. Detailed interactive gap audits are in the
+[schematic editor comparison](SCHEMATIC_EDITOR_COMPARISON.md) and
+[PCB editor comparison](PCB_EDITOR_COMPARISON.md); this document remains the
+canonical project-wide interoperability and delivery reference. The
+[editor parity implementation plan](EDITOR_PARITY_PLAN.md) breaks the interactive
+work into bounded increments with explicit acceptance gates. The M0 baseline and
+M1 standalone schematic selection/field/wire-editing slice are complete and
+verified; M2 symbol graphics and the planned standalone PCB-1 slice are next.
+This is not full KiCad parity. The current Studio shell additionally adopts
+KiCad 10's dark chrome, light schematic worksheet, exact default canvas colours,
+tool/dock layout and code-drawn vector icons. That visual alignment is not a
+claim of pixel-identical widgets or complete editing workflows.
+
+| Area | Implemented now | Missing for parity |
+|------|-----------------|--------------------|
+| **Project model** | `core::Project` with schematic and board metadata; `PcbDesign` JSON; SQLite project/board persistence; `.kicad_pro` JSON preserved; recursive project-bundle load/save with `sym-lib-table`/`fp-lib-table` and `${KIPRJMOD}` library copying | One project document that owns schematic and board together; project manager and installed-library discovery |
+| **Schematic** | Symbols, sheets, nets, wires/labels data types; netlist generation; connectivity graph; five ERC rules; KiCad netlist export; `.kicad_sch` subset read/write with opaque source preservation; Studio Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire-chain preview/commit, Shift grid override, no-connect toggling, root-sheet object selection/deletion, existing Value/Footprint editing, shared undo/redo, pan/zoom and 1.27 mm placement | Real symbol graphics and placement; general field editing; bus drawing; annotation; symbol chooser; geometry-based connectivity and full ERC |
+| **PCB** | Outline geometry; layer stack validation; footprint libraries; pads, tracks, vias, copper arcs, zones, keepouts and board graphics; shape-aware DRC; single/multi-layer A* routing; push-and-shove; blind/buried vias; click-to-route track editor with undo; selection, nudging, footprint rotation/flipping and deletion | Footprint placement from a library; pad/via editing; zone editing and pouring; net classes and impedance rules; differential pairs; length matching; ratsnest; stackup editor; measurement |
+| **Manufacturing** | None | Gerber, Excellon drill, BOM, pick-and-place, 3D models and enclosure/manufacturing packages |
+| **Libraries** | KiCad `.kicad_sym` import; `.kicad_mod` import/export; KaiCad JSON footprint libraries; `sym-lib-table`/`fp-lib-table` parsing and rewriting | Symbol and footprint editors; global library discovery, versioned libraries and library management UI |
+| **Board compatibility** | `.kicad_pcb` subset import/export; semantic zones, keepouts, arcs, graphics, pad shapes and project DRC rules; unknown constructs retained and re-emitted; footprint rotation and side preserved; explicit warnings; `kai-cad pcb import|export` | Full-fidelity round trip for custom pad primitives, dimensions and every setup field; broader third-party project corpus |
+| **User interface** | Native Studio window with a ported KiCad 10.99 Project Manager launcher using original assets, eight editor/utility entries, New/Open Project and persistent recent projects (project-loaded tree not implemented); compact editor menus, code-drawn vector toolbars, left tool palettes, Appearance/Properties docks and coordinate/grid/zoom/units status bars; KiCad default PCB/schematic canvas palettes; board 2D/3D viewport, layer visibility, named-net creation, navigable DRC, track routing and object editing; schematic placement/selection/deletion and existing field editing with shared undo/redo; typed file paths | Unified project workspace; real schematic symbol editor and placement; footprint placement from a library; native file picker; copy/paste; preferences; complete editing commands and keyboard workflow |
+| **Compatibility** | Export-only KiCad netlist; `.kicad_sym` import; `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` read/write; unknown-node preservation; five-fixture corpus; all 19 installed template boards and 19 project hierarchies with schematics validated through KiCad 10.0.6 | Full semantic `.kicad_sch` support, custom pad primitives, dimensions and a broader third-party project corpus |
+| **Ecosystem** | kAI suggestion validation; collaboration data structures; local plugin metadata registry | Model-backed kAI generation; network sync transport; plugin execution and sandboxing; Python/scripting compatibility; SPICE/simulation integration |
+| **Rendering** | Deterministic CPU 2D/3D rasterizer | Vulkan GPU backend and larger-scene performance work |
+
+### Delivery sequence
+
+The sequence is ordered so each stage produces a usable loop rather than
+another isolated subsystem.
+
+#### P0 — Integrated editable project
+
+- Define one project document that owns the schematic and PCB design.
+- Open, edit and save that document from Studio.
+- Move board edits behind a shared transaction model with complete undo/redo.
+- Add footprint placement from a library; selection, nudging and deletion are
+  already implemented.
+- Transfer net and footprint assignments from schematic data to the board.
+
+Exit criterion: a user can open a project, place footprints, route tracks,
+run DRC and save the result.
+
+#### P1 — Schematic capture
+
+- Draw and edit symbols, wires, junctions, labels, power symbols and buses.
+- Derive connectivity from schematic geometry, not only explicit net lists.
+- Add hierarchical sheets, sheet pins and annotation.
+- Extend ERC to cover pin conflicts and connectivity semantics.
+- Add schematic-to-PCB cross-probing and ratsnest update.
+
+Exit criterion: a small circuit can be captured, ERC-checked and transferred
+to a routed board entirely inside KaiCad.
+
+#### P2 — KiCad interoperability (complete)
+
+- [x] Read and write the `.kicad_pcb` subset KaiCad's board model represents.
+- [x] Read and write a `.kicad_sch` subset: components, wires, labels,
+  junctions, no-connects and sheet symbols, with `lib_symbols` and unmodelled
+  constructs retained for export.
+- [x] Preserve `.kicad_pro` JSON, including settings KaiCad does not model.
+- [x] Read and write `.kicad_mod` footprints with pad shapes, graphics, text and
+  3D models retained.
+- [x] Preserve unmodelled `.kicad_pcb` constructs (custom pad primitives,
+  dimensions, some setup fields, models) and unknown schematic constructs on
+  round trip.
+- [x] Build a five-fixture compatibility corpus (KiCad 8 and 10 boards,
+  schematic, footprint, project) and validate exported files with KiCad 10.0.6
+  command-line tools.
+- [x] Give zones, arcs, graphics, non-rectangular pad shapes and DRC setup
+  semantic models. Copper arcs participate in clearance and width checks,
+  zone fills are checked against foreign copper, keepouts reject tracks, vias,
+  pads, footprints and other copper fills, and pad clearance uses the actual rect/roundrect/oval/
+  circle/trapezoid outline.
+- [x] Load and rewrite a project bundle recursively across hierarchical sheet files.
+- [x] Handle `sym-lib-table` and `fp-lib-table`, including entry/order and
+  unknown-node preservation plus `${KIPRJMOD}` library copying.
+- [x] Map project `board.design_settings.rules` (`min_clearance`,
+  `min_track_width`, `min_via_annular_width`) onto `pcb::DrcRules`.
+- [x] Broaden the corpus and exercise edit/save/reopen on a complete hierarchy.
+  The corpus includes a KiCad 10 board and a hierarchy test that edits a child
+  sheet, writes tables and local libraries, reloads, and checks the edit survived.
+
+Exit criterion: representative KiCad projects open, edit, save and reopen
+without silent loss of design data. **Met for the documented subset:** the
+semantic, library-table, hierarchy-edit and corpus checks above pass, and all
+19 installed KiCad template project hierarchies with root schematics round-trip
+through KaiCad and plot successfully in KiCad 10.0.6. Custom pad primitives,
+dimensions, some setup fields and byte-for-byte formatting remain outside the
+claim.
+
+#### Supported `.kicad_pcb` subset today
+
+The exporter and importer are deliberately honest about their boundary:
+
+- **Semantic models:** board layer table and copper stackup order, named nets
+  (including KiCad 10's name-only net references), `Edge.Cuts`
+  line/rectangle/polygon outlines, footprint placement/rotation/side, pad
+  position/size/rotation/net/type/shape (rect, roundrect, oval, circle,
+  trapezoid), tracks, vias, copper arcs, zones with fills and keepouts, and
+  top-level line/rectangle/circle/arc/polygon/text graphics.
+- **DRC integration:** pad clearance uses the modeled pad outline; copper arcs
+  are checked as copper; zone fills are checked against foreign tracks, arcs,
+  vias and pads; keepouts reject tracks, vias, pads, footprints and copper
+  fills. Project
+  `min_clearance`, `min_track_width` and `min_via_annular_width` settings load
+  into `DrcRules` when a project bundle is opened.
+- **Retained opaquely:** `Edge.Cuts` arcs (the outline model is polygonal),
+  custom pad primitives, groups, dimensions, images, targets, setup/title
+  blocks, footprint graphics/properties/models and unknown root nodes. They are
+  stored in `PcbDesign::source` or `Footprint::preserved` and re-emitted.
+- **Approximated:** custom pads use their bounding rectangle for DRC and
+  routing still uses each pad's rectangle; dimensions and unsupported setup
+  fields round-trip as source rather than becoming editable properties.
+- **Not claimed:** byte-for-byte preservation, custom-pad primitive semantics,
+  zone pouring/editing, or full-fidelity support for every KiCad construct. The
+  internal board id has no KiCad file token, so it is not written to
+  `.kicad_pcb`; item UUIDs are preserved instead.
+
+Studio opens and saves `.kicad_pcb` directly. The CLI remains available for
+conversion and schematic/footprint/project workflows:
+
+```bash
+cargo run -p kai-cad -- pcb import board.kicad_pcb board.kaicad.json
+cargo run -p kai-cad -- pcb export board.kaicad.json board.kicad_pcb
+```
+
+Import warnings are printed to stderr and counted in the summary. The library
+API is `kicad_parser::{load_pcb, parse_pcb, save_pcb, write_pcb}`; `parse_pcb`
+returns `PcbImport { design, warnings }`.
+
+#### Supported `.kicad_sch`, `.kicad_mod` and `.kicad_pro` subset
+
+- Schematic components map to `core::Component` with placement, unit, library
+  id and properties. Junctions, no-connects, wires and the four label types map
+  to the sheet model. Child sheet symbols record their file name and placement.
+- `lib_symbols`, property effects, pin uuid blocks, instance paths, buses, text,
+  images and unknown nodes are retained in `SchematicData::source` or on the
+  owning component/sheet.
+- Standalone footprints map to `pcb::Footprint`, including layer, pad shape/kind,
+  graphics, text and models.
+- `.kicad_pro` is preserved as JSON; board `min_clearance`, `min_track_width`
+  and `min_via_annular_width` are additionally applied to the project board.
+
+```bash
+cargo run -p kai-cad -- sch import main.kicad_sch main.kaicad.json
+cargo run -p kai-cad -- sch export main.kaicad.json main.kicad_sch
+cargo run -p kai-cad -- footprint import part.kicad_mod part.json
+cargo run -p kai-cad -- footprint export part.json part.kicad_mod
+cargo run -p kai-cad -- project import project.kicad_pro project.json
+cargo run -p kai-cad -- project export project.json project.kicad_pro
+cargo run -p kai-cad -- project bundle project.kicad_pro output-dir
+```
+
+`ProjectBundle` recursively discovers child sheet files from the root schematic
+and rewrites the root, each child, the sibling board, `sym-lib-table`,
+`fp-lib-table` and any `${KIPRJMOD}` libraries referenced by those tables. Use
+`kai-cad project bundle <project.kicad_pro|root.kicad_sch> <output-dir>`.
+Global/user library tables outside the project directory are not merged; a
+project template with no root schematic (the base `kicad.kicad_pro`) is not a
+bundle.
+
+#### Compatibility corpus and validation
+
+`crates/kicad-parser/tests/fixtures/` contains representative `.kicad_sch`,
+`.kicad_pcb`, `.kicad_mod` and `.kicad_pro` files plus a KiCad 10
+`compat-v10.kicad_pcb` board with name-only nets.
+`crates/kicad-parser/tests/compatibility.rs`
+round-trips each file and checks that components, pads, zones, arcs, graphics,
+models and unknown nodes survive. It also creates a two-file hierarchy with
+project local libraries and library tables, edits a child sheet, loads it
+through `ProjectBundle`, writes it to a new directory and reloads it to verify
+the edit, tables and copied `${KIPRJMOD}` libraries.
+
+KiCad 10.0.6 validation performed on generated files:
+
+- `kicad-cli sch export svg` plotted the exported schematic.
+- `kicad-cli fp export svg` plotted the exported footprint.
+- `kicad-cli pcb export svg`, `pcb drc`, `pcb export gerbers` and
+  `pcb export drill` accepted the Studio demo board and the compatibility
+  board. They reported only connectivity, geometry and library warnings, never
+  a syntax error.
+- `kicad-cli pcb upgrade` converted the generated boards to the KiCad 10
+  `20260206` format; KaiCad then imported and re-exported that board, and
+  KiCad plotted the result again.
+- A board containing the former top-level KaiCad UUID still imports and is
+  repaired by re-saving. The repaired document has item UUIDs only.
+- `kicad-cli sch erc` and `kicad-cli pcb drc` parsed the exported files and
+  reported the expected fixture connectivity/geometry warnings, not syntax
+  errors.
+- All **19** installed KiCad template `.kicad_pcb` boards imported, exported
+  and plotted with KiCad, including boards with user layers, graphics fills,
+  dimensions, zones and arcs. The base `kicad.kicad_pro` template has no
+  sibling schematic and is not a project bundle; the other **19** template
+  project hierarchies bundled, saved, reopened and plotted all **38** rewritten
+  schematics and **38** boards.
+
+The corpus is representative of the installed KiCad 10 template set, not of
+arbitrary third-party projects. Custom pad primitives, dimensions and some
+setup fields still round-trip as preserved source rather than semantic data.
+
+#### P3 — Manufacturing and advanced PCB
+
+- Interactive zone editing and copper pouring; net classes and impedance rules.
+- Differential pairs, length matching and impedance constraints.
+- Gerber, drill, BOM and pick-and-place outputs.
+- 3D models, board cutouts and mechanical documentation.
+- Stackup editing and manufacturing-rule checks.
+
+Exit criterion: a board can be fabricated from outputs generated by KaiCad.
+
+#### P4 — Ecosystem and scale
+
+- Symbol and footprint editors.
+- Scripting/plugin execution with a sandbox boundary.
+- Network collaboration and version history transport.
+- Model-backed kAI suggestions with deterministic validation.
+- Simulation integration and advanced analysis.
+
+#### P5 — Release quality
+
+- Full undo coverage and crash recovery.
+- Performance budgets for large boards.
+- Accessibility, native file dialogs and platform packaging.
+- Linux, Windows and macOS testing.
+- Stable project schema and migration policy.
+
+### P2 increment
+
+This change completes the semantic KiCad interoperability milestone:
+
+- `pcb::board` adds typed zones/fills/keepouts, copper arcs, board graphics and
+  arc sampling; `PcbDesign` gains `zones`, `arcs` and `graphics` with serde
+  defaults for old JSON documents.
+- `pcb::footprint::PadShape` and `PadPosition::local_outline` model rectangle,
+  roundrect, oval, circle and trapezoid copper; `PadCopper::outline` places that
+  outline on the board and DRC uses it for pad-to-copper checks.
+- DRC checks copper arcs, zone-fill clearance and keepouts, and reports
+  shape-aware pad violations with deterministic objects and locations.
+- `kicad_parser::parse_pcb`/`write_pcb` read and write zones, fills, keepouts,
+  arcs and line/rectangle/circle/arc/polygon/text graphics semantically, while
+  keeping unknown children and unmodelled root nodes source-preserved.
+- `kicad_parser::library_table` reads, writes and preserves `sym-lib-table` and
+  `fp-lib-table` entries; `ProjectBundle` loads them, applies project DRC rules
+  to the sibling board, copies `${KIPRJMOD}` libraries into saved bundles and
+  writes the tables back.
+- `ProjectFile::drc_rules` maps `min_clearance`, `min_track_width` and
+  `min_via_annular_width`; KiCad's non-positive values keep KaiCad's defaults
+  rather than becoming invalid DRC limits.
+- The corpus adds a KiCad 10 board and a hierarchy edit/save/reopen test with
+  local libraries and tables. All 19 installed template boards and 19 project
+  hierarchies with schematics validate through KiCad 10.0.6.
+- Test count rises from 367 to **384**, with clippy, fmt, rustdoc, Markdown
+  links, the CLI self-check and the release build clean.
+
+Full schematic capture, manufacturing outputs, interactive zone editing and a
+third-party project corpus remain future work.
+
+---
+
+## Week 16 — Foundation release readiness
+
+You are continuing **KaiCad**, a pre-alpha EDA application written in Rust at
+`/home/sneak/vscode/KaiCad`. Weeks 1–15, the Phase 2 PCB/renderer scope, the
+first Studio editing increment and the P2 KiCad interoperability milestone are
+finished and verified. Your job is **Week 16: harden the CLI, document the
+plugin workflow and release surface, add performance baselines, and complete
+the foundation release-readiness audit**. Do not add dynamic plugin execution
+or new engineering engines.
+
+This brief is release hardening, not the full-KiCad replacement program. The
+current Studio shell starts at a Rust port of the KiCad 10.99 Project Manager with
+original assets, New/Open Project and persistent recent projects (no loaded project
+tree yet), plus compact dark editor toolbars/docks. Command-line document paths
+still open an editor directly; Studio has track routing, and the CLI
+can convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro`
+files, including semantic zones/arcs/graphics/keepouts, project DRC rules and
+library tables. Footprint placement, full schematic capture, manufacturing
+outputs and interactive zone editing remain future work. The long-range gap analysis
+and delivery sequence are in [KiCad parity program](#kicad-parity-program). Read this
+document fully before writing code.
+
+---
+
+### 1. Current repository state
+
+- **Branch:** `main`
+- **Tests:** 465 passing, 0 failing
+- **Schema:** version 6 (`plugins` includes persisted activation state)
+- **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
+- **License:** GPL-3.0-or-later
+
+#### Workspace crates
+
+All packages live under `crates/`: `core`, `schematic`, `pcb`, `renderer`, `gui`,
+`ai`, `collab`, `plugin`, `store`, `kicad-parser` and `kai-cad`. The `kai-cad`
+package builds the CLI, while `gui` builds the `kai-cad-gui` desktop binary. The
+virtual root manifest uses `members = ["crates/*"]`; package names and
+`cargo -p` commands are unchanged. Use the [documentation index](README.md) to
+find requirements, plans and historical records under `docs/`.
+
+#### Weeks 13–15 foundation
+
+- Schema v5 persists validated plugin manifests in the global `plugins` table;
+  canonical `manifest` JSON plus scalar/capability projections.
+- Schema v6 adds a separate `enabled` column. Upserts preserve activation state.
+- Store APIs: `save_plugin`, `load_plugin`, `list_plugins`, `list_plugin_states`,
+  `list_enabled_plugins`, `list_plugins_with_capability`,
+  `list_enabled_plugins_with_capability`, `set_plugin_enabled`,
+  `plugin_enabled` and `delete_plugin`.
+- CLI: `kai-cad plugins list|show|enable|disable|discover`, with optional
+  `--db <path>` (default `kaicad.db`).
+- Plugin metadata is validated at the plugin boundary and again on store load.
+  No plugin code is loaded or executed.
+
+#### Phase 2 completion
+
+- Rotated pads use oriented copper rectangles in DRC and routing.
+- Vias are classified as through, blind or buried; routing can emit
+  span-limited vias with `RouterConfig::allow_blind_buried`.
+- `route_push_and_shove` performs bounded deterministic rip-up/reroute, and
+  `InteractiveRouter` provides preview/commit/cancel sessions.
+- `renderer` is a headless software 2D/3D rasterizer with a depth buffer and
+  PPM output. It requires no Vulkan loader. The Vulkan GPU backend remains
+  deferred.
+- A post-Phase-2 `gui` crate adds KaiCad Studio: a native eframe window with
+  native `.kicad_pcb` open/save (JSON optional), a software-rendered 2D/3D
+  viewport with 2D wheel zoom, drag panning and fit-to-board, layer/footprint
+  inspection, configurable grid/copper-layer visibility, named board-local nets,
+  DRC location focus and undoable click-to-route track editing with DRC preflight.
+  A Select tool highlights footprints, tracks and vias; arrow keys nudge by
+  0.5 mm, `Ctrl+R` rotates a footprint, `F` flips it between board sides and
+  `Del` deletes it, all through the shared undo history. A second workspace
+  opens/saves `.kicad_sch`, draws the supported schematic model on a pan/zoom
+  canvas, selects/deletes component placeholders and supported root-sheet objects
+  by UUID, edits existing Value/Footprint fields and places continuous wire chains,
+  junctions, no-connects and local/global labels with shared undo/redo. Wire clicks
+  add preview vertices, double-click/Enter commits one edit, Backspace removes a
+  vertex and Shift bypasses the grid; the No-Connect tool toggles existing markers.
+  Footprint placement from a library, schematic symbol graphics/placement,
+  component deletion, Reference editing and cross-probing are not implemented.
+- `kicad-parser` imports/exports the documented `.kicad_pcb` subset with
+  semantic zones/fills/keepouts, copper arcs, board graphics and standard pad
+  shapes, plus `.kicad_sch`, `.kicad_mod` and `.kicad_pro` interchange.
+  `sym-lib-table`/`fp-lib-table` and `${KIPRJMOD}` libraries are preserved and
+  copied, project DRC rules map onto `DrcRules`, and `ProjectBundle` follows
+  the hierarchy. This is not full KiCad project compatibility.
+
+#### P2 KiCad interoperability (complete)
+
+- Semantic board models cover zones, fills, keepouts, copper arcs, board
+  graphics and rect/roundrect/oval/circle/trapezoid pads; DRC uses the real
+  pad outline and checks zone fills and keepouts.
+- Project bundles load and rewrite child schematics, boards,
+  `sym-lib-table`/`fp-lib-table` and project-local libraries; project
+  `min_clearance`, `min_track_width` and `min_via_annular_width` load into
+  `DrcRules`.
+- A KiCad 10 fixture plus hierarchy edit/save/reopen coverage complement the
+  corpus; all 19 installed template boards and 19 template project hierarchies
+  validate with KiCad 10.0.6. Custom pad primitives, dimensions and some setup
+  fields remain source-preserved.
+
+---
+
+### 2. Non-negotiable project rules
+
+1. **No dynamic loading or execution.** This milestone is release hardening,
+   not a plugin runtime.
+2. **Local-first.** No network requirement, telemetry or cloud service.
+3. **No silent data loss.** Validation and persistence failures are reported.
+4. **Deterministic output.** CLI lists are id-ordered; error text is stable.
+5. **No timing assertions.** Performance work records baselines; CI must not
+   become flaky because a machine is slow.
+6. **Never edit an applied migration.** Schema changes are not expected.
+7. **Zero warnings.** Clippy with `-D warnings`, rustfmt and rustdoc must pass.
+8. **No dependency without justification.** Prefer the standard library.
+9. **No breaking API changes.** Extend the CLI and add docs/tests.
+10. **Do not commit.** Leave the working tree ready for the repository owner.
+
+---
+
+### 3. Deliverable
+
+#### 3.1 CLI hardening
+
+Extend `crates/kai-cad/src/main.rs` without changing existing successful output
+formats:
+
+- Add an explicit `--self-check` flag as an alias for running with no arguments.
+- Reject missing `--db` values, empty values, unknown options and extra
+  positional arguments with exit code 1 and a specific message.
+- Accept `--db=<path>` and `--db <path>` consistently.
+- Keep `plugins help`, `plugins --help` and top-level `--help` accurate.
+- Ensure `plugins discover` validates every manifest before opening the
+  database; a failed discovery must not add rows.
+- Keep list output as `id\tversion\tenabled|disabled\tcapabilities` with
+  capabilities separated by `, ` in manifest order.
+- Add tests for: missing DB value, empty DB value, unknown option, extra
+  argument, unknown command, `--db=` form, explicit `--self-check`, and CLI
+  version output.
+
+#### 3.2 User documentation
+
+Add `docs/USER_GUIDE.md` covering:
+
+- Prerequisites and build commands.
+- `kai-cad --help`, `--version` and `--self-check`.
+- The plugin manifest format with a complete JSON example.
+- Discovery, registration, listing, showing, enabling and disabling plugins.
+- The default `kaicad.db` location and how `--db` changes it.
+- What "enabled" means: registry state only; no code is executed.
+- Current limitations: the GUI supports 2D zoom/pan, grid/layer visibility,
+  named-net track routing, schematic object placement and selection/nudge/rotate/
+  flip/delete of existing board objects
+  but not footprint placement from a library, pad/via editing, schematic symbol
+  graphics or symbol/label placement; no Vulkan GPU backend (a headless
+  software renderer is available); `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/
+  `.kicad_pro` file interchange with unknown-node preservation, recursive
+  project bundles, semantic zones/arcs/graphics/keepouts, project DRC rules and
+  library tables; no manufacturing outputs; no interactive zone editing; no
+  dynamic plugin loading and no network collaboration.
+- A short troubleshooting table for invalid manifests, duplicate ids, unsafe
+  entry points and corrupt registry rows.
+
+Link the guide from `README.md`, `docs/DEVELOPMENT.md` and the Markdown docs
+index. Keep the link checker passing.
+
+#### 3.3 Performance baselines
+
+Add compile-checked Criterion benchmarks, or extend existing ones, for:
+
+1. Compact and pretty serialization of a representative `core::Project`.
+2. Single-layer and multi-layer routing on a representative board.
+3. Plugin registry save, load, list and capability filtering in an in-memory
+   store.
+
+Requirements:
+
+- Benchmarks compile with `cargo bench --workspace --no-run`.
+- No benchmark asserts a wall-clock threshold.
+- Document how to run them and where results are written.
+- Do not add timing tests to `cargo test`.
+- Reuse existing fixture construction; do not put benchmark-only APIs in
+  production crates.
+
+#### 3.4 Release checklist
+
+Add `docs/RELEASE.md` with a beta checklist that records, at minimum:
+
+- Supported platforms and Rust version.
+- `cargo fmt`, check, clippy, doc, test, examples, links and release build.
+- Manual self-check output and exit code.
+- Schema version and migration policy.
+- Plugin registry limitations.
+- Known deferred features (footprint placement, full PCB and schematic
+  editing, manufacturing outputs, Vulkan GPU renderer, dynamic plugins,
+  real-time collaboration, full KiCad project/schematic parsing and
+  full-fidelity `.kicad_pcb` support).
+- Versioning and GPL-3.0-or-later licensing.
+
+The checklist must distinguish verified items from deferred ones; do not mark
+future work complete.
+
+#### 3.5 Tests (target: 12–16 new tests, at least 465 total)
+
+Cover at least:
+
+1. Missing `--db` value.
+2. Empty `--db` value.
+3. Unknown top-level option.
+4. Unknown plugin option.
+5. Missing plugin subcommand argument.
+6. Extra plugin positional argument.
+7. Unknown plugin command.
+8. `--db=<path>` form.
+9. Explicit `--self-check` success.
+10. CLI `--version` output.
+11. Help output contains every plugin command.
+12. Help output is stable and exits 0.
+13. Invalid discovery leaves the registry empty.
+14. Existing CLI lifecycle still passes.
+
+#### 3.6 Definition of done
+
+- [ ] CLI edge cases return exit code 1 with specific messages.
+- [ ] `--self-check` and `--db=<path>` work.
+- [ ] `docs/USER_GUIDE.md` and `docs/RELEASE.md` exist and are linked.
+- [ ] Benchmarks compile and are documented.
+- [ ] Existing 415 tests still pass.
+- [ ] Test count rises to at least 465, all passing.
+- [ ] No plugin code is loaded or executed.
+- [ ] Clippy, fmt, strict rustdoc, links, examples and release build pass.
+- [ ] Documentation updated (§5).
+
+---
+
+### 4. Verification commands
+
+```bash
+cargo fmt --all
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo test --workspace
+cargo bench --workspace --no-run
+python3 scripts/check_markdown_links.py
+cargo run -p core --example project_roundtrip
+cargo run -p kicad-parser --example parse_library
+cargo run -p kai-cad -- pcb import board.kicad_pcb board.json
+cargo run -p kai-cad -- pcb export board.json board.kicad_pcb
+cargo run -p store --example project_crud
+cargo run -p pcb --example board_outline
+cargo run -p kai-cad
+cargo build --workspace --release
+```
+
+---
+
+### 5. Documentation updates (required)
+
+- `README.md` — status, test count, user-guide/release links and roadmap.
+- Implementation plan section of this document — mark Week 16 complete and
+  close the 16-week foundation plan.
+- KiCad parity program section of this document — keep the post-beta parity
+  sequence and exit criteria current; do not mark parity complete from Week 16
+  work.
+- Phase 1 tasks section of this document — update the status note.
+- `docs/ARCHITECTURE.md` — CLI behavior, benchmark layout and "Current
+  milestone" section.
+- `docs/DEVELOPMENT.md` — test table, CLI edge cases, benchmark commands and
+  docs links.
+- `docs/CONTRIBUTING.md` — release checklist and benchmark expectations.
+- Week 16 brief section of this document — replace with a post-1.0 roadmap
+  brief or state that the 16-week plan is complete.
+- `docs/TODO.md` — mark Week 16 done and list post-beta work.
+- `docs/PRD.md` — update the implementation-status paragraph.
+
+---
+
+### 6. Out of scope for this pass
+
+- Dynamic plugin loading, execution, sandboxing, signing or installation UI.
+-   Vulkan renderer implementation or new GUI editing features; only fixes to the
+  existing Studio inspection/DRC/track-routing/navigation shell are in scope.
+- New schematic, PCB or routing features.
+- Further semantic zone/arc/graphics/DRC modeling, custom-pad primitives or
+  structural file-format rewrites; the completed P2 conversion must not
+  regress.
+- Network collaboration, telemetry or cloud services.
+- Schema changes; migrations 0001–0006 remain immutable.
+- Rewriting or reformatting unrelated modules.
+
+---
+
+### 7. Reporting format
+
+Report changed files (do not commit), CLI behavior, benchmark commands, test
+counts per crate and total, verification tails, and anything deliberately
+deferred.
+
+---
+
+## Phase 1 — Foundation tasks (Weeks 1–4)
+
+> **Status legend:** ✅ complete · 🚧 partial (some acceptance criteria met) ·
+> ⬜ not started. Phase 1 (Weeks 1–4) is complete and verified, Phase 2
+> (Weeks 5–8) and the P2 KiCad interoperability milestone are complete, and
+> Week 16 release hardening is next. See [Week 1 tasks](#week-1--project-scaffolding-historical-record) for
+> Week 1 evidence and [Week 16 brief](#week-16--foundation-release-readiness) for the
+> Week 16 brief.
+>
+> **Repository layout note:** this is primarily a historical milestone record.
+> Original flat paths such as `core/` and `store/` are retained where they
+> describe the initial delivery. Current workspace packages live under
+> `crates/`; requirements and task documents live under `docs/`. See the
+> [documentation index](README.md) for current navigation.
+
+### Project Setup & Infrastructure
+
+#### Task 1.1: Initialize Cargo Workspace — ✅ complete
+- **Owner:** Lead Developer
+- **Deliverable:** `Cargo.toml` workspace root with workspace members
+- **Dependencies:** None
+- **Acceptance Criteria:**
+  - The workspace root `Cargo.toml` declares the ten members: `core`,
+    `schematic`, `pcb`, `renderer`, `ai`, `collab`, `plugin`, `store`,
+    `kicad-parser` and the `kai-cad` binary
+  - `cargo check` passes with no warnings
+  - `cargo test` runs (initially no tests, but infrastructure in place)
+
+#### Task 1.2: Configure CI/CD Pipeline — ✅ complete
+- **Owner:** DevOps Lead
+- **Deliverable:** `.github/workflows/ci.yml` (or equivalent)
+- **Dependencies:** Task 1.1
+- **Acceptance Criteria:**
+  - GitHub Actions workflow runs on push and pull requests
+  - Workflow runs `cargo check`, `cargo test`, `cargo clippy`
+  - Workflow posts clippy lint results as comments
+  - Basic badge showing build status
+- **Note:** the workflow runs fmt, check, clippy (`-D warnings`), docs, tests and
+  a release build; the README carries the status badge. Clippy results appear in
+  the job log rather than as a PR comment.
+
+#### Task 1.3: Set Up Rust Toolchain & Formatting — ✅ complete
+- **Owner:** Lead Developer
+- **Deliverable:** `rust-toolchain.toml`, `.clippy.toml`, `rustfmt.toml`
+- **Dependencies:** Task 1.1
+- **Acceptance Criteria:**
+  - `rust-toolchain.toml` specifies stable Rust version
+  - `.clippy.toml` enables recommended lints
+  - `cargo fmt` and `cargo clippy` pass without errors
+
+### Core Engineering Database
+
+#### Task 1.4: Design Database Schema — ✅ complete
+- **Owner:** Lead Architect
+- **Deliverable:** SQL schema or ORM model definition
+- **Dependencies:** None
+- **Acceptance Criteria:**
+  - ✅ Schema defines: projects, components, symbols, nets, sheets, footprints
+  - ✅ Migration scripts for schema evolution
+  - Full KiCad 9/10 project compatibility remains deferred; the `.kicad_pcb` board subset is converted at the file boundary and does not change the schema
+- **Done:** `store/migrations/0001_initial.sql` creates `projects`, `sheets`,
+  `symbols`, `components`, `nets`, `footprints` and `schema_migrations` tables;
+  `0002` scopes projection keys per project and `0003` adds
+  `symbol_libraries`. Foreign-key cascades keep projections in sync with
+  project deletion.
+
+#### Task 1.5: Implement Project Model — ✅ complete
+- **Owner:** Lead Developer
+- **Deliverable:** Rust structs + persistence layer (SQLite recommended)
+- **Dependencies:** Task 1.4
+- **Acceptance Criteria:**
+  - ✅ `Project` struct with: id, name, version, schematic, PCB, metadata
+  - ✅ Basic CRUD operations working
+  - Full `Project` serialization to/from `.kicad_sch` and `.kicad_pcb` remains deferred; board-level `.kicad_pcb` subset I/O is now provided by `kicad-parser`
+- **Done:** the `Project` struct and JSON persistence (`core::serialization`) keep
+  working. The new `store` crate provides synchronous SQLite-backed CRUD
+  (`Store::open`, `open_in_memory`, `create_project`, `load_project`,
+  `list_projects`, `update_project`, `delete_project`) with idempotent
+  migrations and projection tables rebuilt in the same transaction.
+
+#### Task 1.6: Basic Symbol Management — ✅ complete
+- **Owner:** Schematic Lead
+- **Deliverable:** Symbol data structures, library loading
+- **Dependencies:** Task 1.5
+- **Acceptance Criteria:**
+  - ✅ Symbol struct with pins; reference designator and footprint association
+    live on `core::Component`
+  - ✅ Can load basic KiCad symbol library format
+  - ✅ Can create/save symbols in internal format
+- **Done:** `core::symbol_library::{SymbolLibrary, SymbolLibrarySource}` define
+  internal libraries; the `kicad-parser` crate parses `.kicad_sym` files into
+  symbols and pins with deterministic UUIDv5 ids; `store` persists libraries
+  through migration `0003` and `create/load/list/update/delete`
+  `symbol_library` methods. Pin positions, angles and directions are imported;
+  known KiCad types map exactly (including `free` and `no_connect`) and only
+  unknown types become `PinType::Unspecified` rather than being dropped.
+
+### Basic Schematic Engine
+
+#### Task 1.7: Netlist Generation — ✅ complete
+- **Owner:** Schematic Lead
+- **Deliverable:** Netlist data structure + generation from schematic
+- **Dependencies:** Tasks 1.5, 1.6
+- **Acceptance Criteria:**
+  - `Netlist` struct with: nets, components, connections
+  - Can generate netlist from a basic schematic graph
+  - Can export netlist to/from KiCad format
+- **Done:** `schematic::netlist::{Netlist, Connection, PinRef}` and a working
+  `generate_netlist` for symbol/net data, plus deterministic KiCad netlist
+  export (`to_kicad_netlist`): sorted components and nets, codes from 1,
+  escaped strings and a single trailing newline.
+- **Remaining (deferred):** component-instance properties (`value`,
+  `footprint` are empty in export), KiCad netlist import.
+
+#### Task 1.8: Schematic Graph Operations — 🚧 partial
+- **Owner:** Schematic Lead
+- **Deliverable:** Graph data structures for wires, junctions, labels
+- **Dependencies:** Task 1.6
+- **Acceptance Criteria:**
+  - Can add/remove wires and junctions
+  - Can create/hierarchical labels
+  - Can navigate between schematic sheets
+- **Done:** a connectivity `Graph` with `from_netlist`, node/edge counts, and
+  deterministic read-only traversal: `edges_for`, `neighbours`, `is_connected`
+  (BFS) and `connected_components`.
+- **Remaining:** editing operations (add/remove wires and junctions), label
+  semantics, hierarchical sheet navigation.
+
+#### Task 1.9: Basic Electrical Rule Checking — 🚧 partial
+- **Owner:** ERC Lead
+- **Deliverable:** Simple ERC rules implementation
+- **Dependencies:** Tasks 1.7, 1.8
+- **Acceptance Criteria:**
+  - Can detect obvious errors: unconnected pins, power/ground nets
+  - Can report ERC results in structured format
+  - Can integrate with basic schematic operations
+- **Done:** `run_erc` with structured `ERCResult`/`Violation` output and five
+  deterministic rules: `net-single-pin`, `unconnected-pin` (warnings) and
+  `duplicate-net-name`, `duplicate-symbol-name`, `self-connection` (errors).
+- **Remaining:** power/ground-net rules, integration with editing operations.
+
+### Testing & QA Infrastructure
+
+#### Task 1.10: Unit Test Framework — ✅ complete
+- **Owner:** QA Lead
+- **Deliverable:** Test directory structure, example tests
+- **Dependencies:** Task 1.1
+- **Acceptance Criteria:**
+  - `cargo test` runs successfully
+  - At least 3 baseline unit tests written for core data structures
+  - Test coverage report generated
+- **Note:** 410 tests pass across the workspace. The `Coverage` CI job runs
+  `cargo llvm-cov` and uploads `lcov.info` as a build artifact.
+
+#### Task 1.11: Integration Test Harness — ✅ complete
+- **Owner:** QA Lead
+- **Deliverable:** Test fixtures for project load/save cycles
+- **Dependencies:** Task 1.5
+- **Acceptance Criteria:**
+  - Can load a supported `.kicad_pcb` board and save it back
+  - Round-trip preserves the documented board subset
+  - Can detect and report unsupported data during import/export
+- **Done:** `kai-cad/tests/smoke.rs` exercises cross-crate round trips,
+  including JSON project save/load. `kicad-parser` now imports/exports the
+  supported `.kicad_pcb` subset, reports skipped constructs as warnings, and
+  has fixture coverage for layers, nets, pads, tracks, vias and outlines.
+- **Done (P2):** `sym-lib-table`/`fp-lib-table`, semantic zones/arcs/graphics/
+  keepouts/DRC rules and a 19-board / 19-project KiCad 10 template corpus. Only
+  custom-pad primitives, dimensions and full-fidelity formatting remain outside
+  the documented subset.
+
+### Phase 1 Completion Criteria
+
+- [x] `cargo check` passes across all workspace crates
+- [x] `cargo clippy` passes with no warnings
+- [x] Basic project CRUD operations work (create, load, save) — JSON and SQLite
+- [x] Basic schematic symbol management works — libraries parse and persist
+- [x] Netlist generation/export works for simple circuits — generation and
+      deterministic KiCad export
+- [x] ERC catches basic rule violations — five rules incl. unconnected pins and
+      duplicate names
+- [x] Unit and integration test infrastructure in place
+- [x] CI/CD pipeline running on GitHub Actions
+
+### Week-by-Week Breakdown
+
+| Week | Focus | Key Deliverables |
+|------|-------|------------------|
+| **1** | Project scaffolding | Cargo workspace, CI/CD, toolchain config |
+| **2** | Engineering database | Schema design, Project model, basic CRUD |
+| **3** | Symbol management | Symbol data structures, library loading |
+| **4** | Schematic engine | Netlist generation, graph operations, basic ERC |
+
+### Status note
+
+Weeks 1–4 (Phase 1) are complete and verified. Week 4 added deterministic
+KiCad netlist export, graph traversal helpers, two ERC rules and 16 new tests,
+bringing the total from 110 to 126. Week 5 began Phase 2 with board-outline
+geometry, layer-stack validation and JSON footprint libraries, adding 18 tests.
+Week 6 added distance primitives, track/via dimensions and an eight-rule DRC,
+adding another 18 tests. A follow-up limit-hardening pass added validated and
+persisted rules, dedicated via limits and a same-net clearance exemption, with
+9 more tests. Week 7 added deterministic single-layer routing, pad copper,
+via-to-track clearance and SQLite PCB-design persistence, with 17 more tests,
+for a total of **188 passing tests**. Week 8 added deterministic multi-layer
+routing, through-via insertion with per-layer clearance checks, and a
+via-network field so generated copper is exempt from its own clearance checks,
+with 17 more tests for a total of **205 passing tests**. Week 9 added atomic
+project edit transactions, validated kAI suggestion application and undo/redo,
+with 20 more tests for a total of **225 passing tests**. Week 10 added
+permission-checked collaborative edits, transaction-linked version digests and
+deterministic sync staging, with 19 more tests for a total of **244 passing
+tests**. Week 11 added bounded multi-step undo/redo history with redo-branch
+clearing and capacity eviction, with 19 more tests for a total of **263
+passing tests**. Week 12 added validated local plugin manifests, deterministic
+registry ordering and duplicate rejection, and deterministic directory
+discovery, with 19 more tests for a total of **282 passing tests**. Week 13
+added SQLite-backed plugin CRUD in schema v5, with 10 more store tests. Week 14
+added persisted activation state, capability filters and schema v6, with 5 more
+store tests. Week 15 added the `kai-cad plugins` management CLI and four
+end-to-end CLI tests, for a total of **301 passing tests**. `cargo check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --
+--check`, `cargo doc --workspace --no-deps`,
+`python3 scripts/check_markdown_links.py` and `cargo build --workspace
+--release` all succeed. See [Week 1 tasks](#week-1--project-scaffolding-historical-record) for Week 1
+evidence and [Week 16 brief](#week-16--foundation-release-readiness) for the Week 16
+(beta readiness) work order.
+
+#### Phase 2 completion status
+
+Phase 2's functional PCB/renderer scope is also complete: rotated pads,
+blind/buried vias, deterministic push-and-shove rip-up/reroute, interactive
+route preview/commit/cancel, and a deterministic headless software 2D/3D
+renderer. These additions brought the total to **319 passing tests**. A later
+post-Phase-2 Studio GUI shell added 12 more, for **331 passing tests**; a
+further interactive track-routing increment added 11, for **342 passing
+tests**. The KiCad PCB compatibility increment added 9 parser tests and 2 PCB-model
+tests, for a total of **353 passing tests**. The subsequent KiCad file-
+interchange increment added 5 schematic tests, 1 standalone-footprint test and
+5 corpus tests, for **364 passing tests**. Native Studio `.kicad_pcb` open/save
+and layer-id mapping added 2 tests, and KiCad 10 name-only net references added
+1, for **367 passing tests**. The P2 interoperability increment added 17 tests
+for semantic zones/arcs/graphics/keepouts, shape-aware DRC, library tables and
+project DRC rules, for **384 passing tests**. A GUI viewport-navigation
+increment added wheel zoom, drag panning and fit-to-board, with 3 renderer and
+2 GUI tests, for **389 passing tests**. A schematic-workspace increment added
+`.kicad_sch` open/save, a pan/zoom canvas and two-point wire capture with
+undo/redo, with 12 GUI tests, for **401 passing tests**. A board-selection
+increment added click selection for footprints, tracks and vias, 0.5 mm
+nudging, footprint rotation/flipping, object deletion and rotated-pad 2D
+rendering, with 8 GUI and 1 renderer test, for **410 passing tests**. Studio
+provides board viewing, 2D zoom/pan, native open/save, DRC, undoable track
+routing, board-object editing and a first schematic wire-capture workspace, but
+not yet footprint placement from a library or schematic symbol placement. The CLI imports/exports the documented
+`.kicad_pcb` subset with semantic board objects, shape-aware pads, project DRC
+rules and library tables; `.kicad_sch`, `.kicad_mod` and `.kicad_pro`
+file-level conversion is available. `project bundle` follows the hierarchy and
+copies project-local libraries. Custom-pad primitives and dimensions remain
+source-preserved. The Vulkan GPU backend is
+still deferred; the renderer is CPU software rasterization. Week 16 release
+hardening is next; full KiCad parity is tracked separately in
+[KiCad parity program](#kicad-parity-program).
+
+---
+
+## Week 1 — Project scaffolding (historical record)
+
+> **Historical record.** The flat package paths below describe the original
+> Week 1 structure and are intentionally preserved as evidence. Current
+> packages live under `crates/`; use the [documentation index](README.md) and
+> [development guide](DEVELOPMENT.md) for the current layout and commands.
+
+### Goal
+Set up the foundational project structure, tooling, and initial development environment.
+
+### Tasks
+
+#### Task 1.1: Initialize Cargo Workspace
+- Create a Cargo workspace for KaiCad (the binary is `kai-cad`; the root
+  manifest is virtual and has no `[package]` section)
+- Structure:
+  - Root directory with `Cargo.toml` (workspace)
+  - `core/` crate (shared types, enums, traits)
+  - `schematic/` crate (schematic-specific functionality)
+  - `pcb/` crate (PCB-specific functionality)
+  - `renderer/` crate (Vulkan rendering)
+  - `ai/` crate (AI subsystem)
+  - `collab/` crate (collaboration features)
+- **Deliverable:** Working `Cargo.toml` workspace with all crates initialized
+- **Verification:** `cargo check` runs without errors
+
+#### Task 1.2: Configure CI/CD Pipeline
+- Create GitHub Actions workflow at `.github/workflows/ci.yml`
+- Configure to run on push and pull requests to main branch
+- Include steps for:
+  - Checkout code
+  - Setup Rust (stable version)
+  - `cargo check` - syntax verification
+  - `cargo test` - run tests (will be empty initially)
+  - `cargo clippy` - linting
+- **Deliverable:** Working CI pipeline that runs on every push
+- **Verification:** ✅ CI run succeeded on GitHub Actions (see status below)
+
+#### Task 1.3: Set Up Rust Toolchain Configuration
+- Create `rust-toolchain.toml` specifying stable Rust version
+- Create `.clippy.toml` with recommended lints enabled
+- Create `rustfmt.toml` for formatting configuration
+- **Deliverable:** All toolchain configuration files in place
+- **Verification:** `cargo clippy` and `cargo fmt` run without errors
+
+#### Task 1.4: Initialize Core Crates
+- Initialize `core/` crate:
+  - Define basic data structures: `Project`, `Component`, `Symbol`, `Net`, `Sheet`
+  - Implement basic serialization/deserialization interfaces
+- **Deliverable:** `core` crate with basic data model
+- **Verification:** `cargo test` in `core/` crate passes
+
+#### Task 1.5: Set Up Project Management
+- Create `docs/` directory for project documentation
+- Create `examples/` directory with minimal example code
+- Create `benches/` directory for performance benchmarks
+- **Deliverable:** Standard Rust project structure directories in place
+- **Verification:** `tree` command shows proper directory structure
+
+### Week 1 Completion Criteria
+
+- [x] Cargo workspace initialized with proper crate structure
+- [x] CI/CD pipeline configured and passing on first run
+- [x] Rust toolchain properly configured
+- [x] Core crate with basic data structures implemented
+- [x] Project structure follows Rust best practices
+
+### Status (verified 2026-11-11)
+
+Verification was run locally on Linux with `rustc 1.99.1` / `cargo 1.99.1`
+(the workspace pins the `stable` channel, MSRV 1.85).
+
+| Command | Result |
+|---------|--------|
+| `cargo build --workspace --all-targets` | **pass** — no warnings |
+| `cargo build --workspace --release` | **pass** — release binaries built, no warnings |
+| `cargo test --workspace` | **pass** — 71 tests, 0 failed |
+| `cargo run -q -p kai-cad` | **pass** — banner + self-check: `self-check: ok` |
+| `cargo run -q -p kai-cad -- --help` / `--version` | **pass** — usage and version printed, exit code 0 |
+| `cargo run -q -p core --example project_roundtrip` | **pass** — JSON round trip printed, id/name/version asserted equal |
+| `cargo run -q -p pcb --example board_outline` | **pass** — rounded-rectangle outline summary printed |
+| `cargo bench -p core --no-run` | **pass** — Criterion 0.5.1, bench target `serialization` compiled |
+| `cargo bench -p core --bench serialization -- --warm-up-time 0.2 --measurement-time 0.5 --sample-size 10` | **pass** — ≈380 µs serialize, ≈335 µs deserialize (100 symbols, 100 nets) |
+| `cargo fmt --all -- --check` | **pass** — clean, no configuration warnings |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **pass** — no warnings across libs, bins, tests, examples and benches |
+| `cargo doc --workspace --no-deps` | **pass** — documentation builds with no warnings |
+| GitHub Actions CI (commit `c864fbb`) | **success** — [run 43965323831](https://github.com/sneakylizard123-4/KaiCad/actions/runs/43965323831), `completed / success`, 1m35s (the earlier `ecfbf17` run 43071969392 also passed) |
+
+Test suite breakdown (71 total): `ai` 8, `collab` 9, `core` 15, `pcb` 13,
+`renderer` 5, `schematic` 15, `kai-cad/tests/smoke.rs` 6.
+
+Deliverables for Task 1.5:
+
+- `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/CONTRIBUTING.md`
+- `core/examples/project_roundtrip.rs`, `pcb/examples/board_outline.rs`
+- `core/benches/serialization.rs` (Criterion, `harness = false`)
+
+**Task 1.2:** verified. The workflow `.github/workflows/ci.yml` runs
+formatting, compilation, Clippy with `-D warnings`, documentation, tests and a
+release build; the run linked above completed successfully.
+
+### Final commit
+
+Week 1 was committed as **`c864fbb` — `feat(workspace): finalize Week 1
+deliverables`**. The working tree was clean after the commit and CI passed on
+that commit.
+
+### Next step
+
+This document records Week 1 evidence and is intentionally historical. For the
+current state, see [`README.md`](../README.md) and
+[KiCad parity program](#kicad-parity-program). The tree has since added SQLite
+persistence, schematic/PCB engines, Studio, and `.kicad_pcb`/`.kicad_sch`/
+`.kicad_mod`/`.kicad_pro` file interchange; Week 1's JSON persistence API still
+works.
+
+### Post-review fixes
+
+After the first Week 1 review the following issues were fixed:
+
+- **Consolidated duplicate types** — a single `schematic::netlist::Netlist`,
+  `core::ChangeProposal` shared by `ai`/`collab`, and `core` PCB primitives
+  (`PcbOutline`, `PcbLayer`, `Stackup`, `Point`) used by `pcb`.
+- **Removed unused dependencies** — dropped `petgraph` from `schematic`, and
+  `chrono`/`collab` from `pcb`, and `core`/`serde_json`/`uuid` from
+  `renderer` (which now has no workspace dependencies).
+- **Deleted orphaned code** — removed `pcb/src/versioning.rs` (versioning lives
+  in `collab`) and a corrupted tracked file left by a bad write.
+- **Fixed `CollabManager::create_session`** — it now uses the passed
+  `project_id` and seeds an `Owner` participant.
+- **Replaced the copied `collab` module in `renderer`** — `renderer` had no
+  workspace dependencies at that point; it later gained a `pcb` dependency for
+  board rendering.
+- **Added a real serialization API** — `core::serialization` with
+  `to_json`/`to_json_pretty`/`from_json`/`save`/`load` and `Project` helpers.
+- **Added `--help`, `--version` and a subsystem self-check** to the `kai-cad`
+  binary, plus `kai-cad/tests/smoke.rs` for cross-crate integration.
+- **Committed `Cargo.lock`** — it was previously ignored.
+- **Added workspace package metadata** — shared `version`, `edition`,
+  `rust-version = "1.85"`, `license`, `repository` and `publish = false`.

@@ -183,15 +183,11 @@ KaiCad/
     ├── DEVELOPMENT.md          # setup, commands, examples, benchmarks, CI
     ├── CONTRIBUTING.md         # branches, commits, review checklist, license
     ├── PRD.md                  # product requirements
-    ├── PLAN.md                 # implementation plan
-    ├── TODO.md                 # living task list
-    ├── KICAD_PARITY.md         # full-KiCad gap analysis and parity sequence
+    ├── TODO.md                 # tasks, plans, parity program and historical records
     ├── SCHEMATIC_EDITOR_COMPARISON.md # schematic editor gaps vs KiCad 10
     ├── PCB_EDITOR_COMPARISON.md # PCB editor gaps vs KiCad 10
     ├── EDITOR_PARITY_PLAN.md     # editor-parity vertical slices and gates
-    ├── NEXT_AGENT_PROMPT.md    # brief for the next implementation pass
-    ├── PHASE1_TASKS.md         # Phase 1 task breakdown
-    └── WEEK1_TASKS.md          # Week 1 deliverables and historical evidence
+    └── SCHEMATIC_EDITOR_ROADMAP.md # schematic-only porting sequence
 ```
 
 The `crates/` grouping changes paths only. Cargo package names and all `-p`
@@ -205,16 +201,12 @@ Start with the [documentation index](docs/README.md).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crate graph, layering, core data model, validation surfaces and design rules
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — prerequisites, toolchain, commands, examples, benchmarks, CI and troubleshooting
 - [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) — branch/commit conventions, no-warnings policy, tests, review checklist, license headers
-- [`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md) — self-contained brief for the next implementation pass (Week 16)
 - [`docs/PRD.md`](docs/PRD.md) — master product requirements document
-- [`docs/PLAN.md`](docs/PLAN.md) — implementation roadmap and technical approach
-- [`docs/TODO.md`](docs/TODO.md) — completed work, upcoming tasks and housekeeping
-- [`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md) — full-KiCad gap analysis, parity milestones, current editor scope and the KiCad file-interchange boundary
+- [`docs/TODO.md`](docs/TODO.md) — completed work, upcoming tasks, housekeeping, implementation plan, KiCad parity program, Week 16 brief and historical Phase 1/Week 1 records
 - [`docs/SCHEMATIC_EDITOR_COMPARISON.md`](docs/SCHEMATIC_EDITOR_COMPARISON.md) — schematic editor capabilities and missing features versus KiCad 10
 - [`docs/PCB_EDITOR_COMPARISON.md`](docs/PCB_EDITOR_COMPARISON.md) — PCB editor capabilities and missing features versus KiCad 10
 - [`docs/EDITOR_PARITY_PLAN.md`](docs/EDITOR_PARITY_PLAN.md) — dependency-ordered editor-parity increments and acceptance gates
-- [`docs/PHASE1_TASKS.md`](docs/PHASE1_TASKS.md) — Phase 1 (weeks 1–4) task breakdown
-- [`docs/WEEK1_TASKS.md`](docs/WEEK1_TASKS.md) — Week 1 deliverables and verification status
+- [`docs/SCHEMATIC_EDITOR_ROADMAP.md`](docs/SCHEMATIC_EDITOR_ROADMAP.md) — schematic-only porting sequence, milestones and acceptance gates
 
 ## Current State
 
@@ -272,9 +264,9 @@ editors are not pixel-identical KiCad frontends.
 
 The Vulkan GPU backend remains deferred. Board rendering is deterministic CPU
 rasterization; eframe presents the framebuffer in a native window. Week 16
-release hardening is still outlined in
-[`docs/NEXT_AGENT_PROMPT.md`](docs/NEXT_AGENT_PROMPT.md); the product path to a
-full KiCad replacement is in [`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md),
+release hardening is still outlined in the
+[Week 16 brief](docs/TODO.md#week-16--foundation-release-readiness); the product path to a
+full KiCad replacement is in the [KiCad parity program](docs/TODO.md#kicad-parity-program),
 not in the 16-week foundation plan alone.
 
 What each crate provides today:
@@ -373,10 +365,8 @@ What each crate provides today:
 | 4 | 13–16 | Plugin persistence and management, polish, beta and foundation-level KiCad compatibility work | 🚧 Weeks 13–15 and P2 interoperability complete; Week 16 release readiness next |
 | Parity | post-beta | Full KiCad workflow and project-file compatibility | 🚧 P2 file interoperability complete; P0/P1/P3–P5 remain |
 
-See [`docs/PLAN.md`](docs/PLAN.md) for the foundation roadmap,
-[`docs/KICAD_PARITY.md`](docs/KICAD_PARITY.md) for the full replacement
-program, and [`docs/PHASE1_TASKS.md`](docs/PHASE1_TASKS.md) for the Phase 1
-breakdown.
+See [`docs/TODO.md`](docs/TODO.md) for the foundation roadmap, the full
+replacement program and the Phase 1 breakdown.
 
 ## License
 GPL-3.0-or-later

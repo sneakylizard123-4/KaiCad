@@ -8,7 +8,7 @@ schematic increment; a bounded standalone PCB slice can proceed in parallel.
 This plan does not claim KiCad feature parity.
 
 This document breaks the editor portions of the
-[KiCad parity program](KICAD_PARITY.md) into testable vertical slices. The gap
+[KiCad parity program](TODO.md#kicad-parity-program) into testable vertical slices. The gap
 inventories remain in the [schematic comparison](SCHEMATIC_EDITOR_COMPARISON.md)
 and [PCB comparison](PCB_EDITOR_COMPARISON.md). The existing P2 interchange
 milestone is complete for its documented subset; completing these editor

@@ -7,7 +7,7 @@ The largest gaps are library-driven schematic integration, direct board-object
 editing, manufacturing output and advanced routing/manufacturing rules.
 
 For wider compatibility claims, see the
-[KiCad parity program](KICAD_PARITY.md). The bounded implementation sequence,
+[KiCad parity program](TODO.md#kicad-parity-program). The bounded implementation sequence,
 including the planned standalone PCB-1 slice, is in the
 [editor parity plan](EDITOR_PARITY_PLAN.md). The schematic-specific comparison
 is in [Schematic Editor vs KiCad 10](SCHEMATIC_EDITOR_COMPARISON.md).

@@ -738,12 +738,13 @@ changes, but a human or downstream engine applies them only after validation.
 
 ## Key design rules
 
-These come from `PRD.md` and `PLAN.md` and constrain every future change.
+These come from `PRD.md` and the implementation plan in `TODO.md` and constrain
+every future change.
 
 1. **No KiCad wrapping.** KaiCad implements its own engineering database,
    geometry engine, schematic engine, PCB engine, renderer and UI. KiCad 9/10
    file formats are used only as an import/export reference, never as the
-   internal representation (`PRD.md` §1.1, `PLAN.md` §5.3).
+   internal representation (`PRD.md` §1.1, `TODO.md` implementation plan §5.3).
 2. **No mandatory cloud.** Projects are local-first. Collaboration, AI and
    network services are optional; the application must remain useful offline
    (`PRD.md` §1.2, §1.3.11).
@@ -751,7 +752,7 @@ These come from `PRD.md` and `PLAN.md` and constrain every future change.
    but nothing is applied until `SuggestionValidator::validate` (and later
    ERC/DRC) accepts it (`PRD.md` §1.3.12, `crates/ai/src/validator.rs`).
 4. **Deterministic engineering operations.** No unseeded randomness in geometry,
-   routing, netlisting or rule checks (`PLAN.md` §5.1).
+   routing, netlisting or rule checks (`TODO.md` implementation plan §5.1).
 5. **No silent data loss.** Unknown or unsupported data encountered on import
    must be preserved or reported, never dropped silently (`PRD.md` §1.3.10).
 6. **Transactional editing.** Design mutations are grouped into reversible
@@ -762,7 +763,7 @@ These come from `PRD.md` and `PLAN.md` and constrain every future change.
 7. **GPU-accelerated rendering.** Vulkan is the target rendering API on all
    platforms (`PRD.md` §1.1).
 8. **Modular, testable subsystems.** Each subsystem is a crate with a narrow
-   public API; `core` owns shared types (`PLAN.md` §2.2).
+   public API; `core` owns shared types (`TODO.md` implementation plan §2.2).
 9. **Plugin metadata is untrusted.** Manifests are validated before use,
    discovery is local and sorted, and entry points remain relative. No plugin
    code is loaded or executed.
@@ -814,9 +815,9 @@ workspace has **465 passing tests**.
 2. Add performance baselines for serialization, routing and plugin CRUD.
 3. Complete the release checklist and foundation-level compatibility audit.
 
-The full work order is in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md). Full
-KiCad parity is a separate, longer program; see
-[`KICAD_PARITY.md`](KICAD_PARITY.md).
+The full work order is in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness).
+Full KiCad parity is a separate, longer program; see the
+[KiCad parity program](TODO.md#kicad-parity-program).
 
 ## Licensing
 

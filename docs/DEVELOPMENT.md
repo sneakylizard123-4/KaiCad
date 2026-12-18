@@ -18,9 +18,9 @@ paths in this guide use the new `crates/<package>/...` layout.
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
 > complete (465 tests, clippy/fmt/doc/release all clean). Week 16 release
-> hardening is described in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md);
-> full KiCad parity is tracked separately in
-> [`KICAD_PARITY.md`](KICAD_PARITY.md).
+> hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
+> full KiCad parity is tracked separately in the
+> [KiCad parity program](TODO.md#kicad-parity-program).
 
 ## Prerequisites
 
@@ -422,17 +422,17 @@ Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are finished; Week 16
 hardens the CLI, adds user documentation and
 performance baselines, and completes the release checklist. Before starting,
-read [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md), which contains the API
+read the [Week 16 brief](TODO.md#week-16--foundation-release-readiness), which contains the API
 requirements, acceptance criteria and verification commands. The existing JSON
 persistence in `core::serialization` and the footprint-library format must keep
 working while new persistence layers are added. Footprint placement, schematic
 capture, full project-file compatibility and manufacturing outputs are parity
-work, not Week 16 work; see [`KICAD_PARITY.md`](KICAD_PARITY.md). Keep the
+work, not Week 16 work; see the [KiCad parity program](TODO.md#kicad-parity-program). Keep the
 current shell compiling and tested.
 
 When a milestone changes the crate graph, commands or task status, update
-`docs/ARCHITECTURE.md`, this guide, `PLAN.md` and `PHASE1_TASKS.md` in the same
-change.
+`docs/ARCHITECTURE.md`, this guide and the plan/milestone sections of
+`docs/TODO.md` in the same change.
 
 ## Troubleshooting
 

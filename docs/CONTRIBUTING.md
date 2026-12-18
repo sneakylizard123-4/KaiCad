@@ -15,8 +15,9 @@ Start with the [documentation index](README.md). Read
 [`DEVELOPMENT.md`](DEVELOPMENT.md) for build, test and tooling instructions. All
 workspace packages live under `crates/<package>/`; Cargo package names and `-p`
 commands are unchanged. The current release brief — Week 16, beta readiness — is
-in [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md). The full-KiCad gap analysis
-and delivery sequence are in [`KICAD_PARITY.md`](KICAD_PARITY.md).
+in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness). The
+full-KiCad gap analysis and delivery sequence are in the
+[KiCad parity program](TODO.md#kicad-parity-program).
 
 ## Ground rules
 
@@ -178,7 +179,7 @@ Author and reviewer should both confirm:
 - [ ] `docs/ARCHITECTURE.md` is updated if the crate graph, module layout or
       data flow changed.
 - [ ] `docs/DEVELOPMENT.md` is updated if commands, toolchain or CI changed.
-- [ ] `PLAN.md`, `PHASE1_TASKS.md` and `WEEK1_TASKS.md` reflect any change in
+- [ ] The plan and milestone sections of `docs/TODO.md` reflect any change in
       milestone status; do not leave a completed task marked open.
 - [ ] No new dependency without a justification (prefer the standard library
       and existing crates).

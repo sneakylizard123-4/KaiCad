@@ -152,14 +152,11 @@ This revision covers the product vision, target users and the functional scope
 that every later design decision must serve. Detailed subsystem design,
 milestones and task breakdowns are maintained separately:
 
-- [`PLAN.md`](PLAN.md) — architecture, 16-week roadmap and success criteria.
-- [`PHASE1_TASKS.md`](PHASE1_TASKS.md) — Weeks 1–4 task breakdown and status.
+- [`TODO.md`](TODO.md) — completed work, upcoming tasks, implementation
+  roadmap, Phase 1 tasks, Week 1 evidence, full-KiCad gap analysis and the
+  current release-hardening brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — crate graph, data model and
   design rules as implemented.
-- [`NEXT_AGENT_PROMPT.md`](NEXT_AGENT_PROMPT.md) — the current
-  release-hardening brief.
-- [`KICAD_PARITY.md`](KICAD_PARITY.md) — full-KiCad gap analysis,
-  milestone sequence and current editor scope.
 
 Implementation status: Weeks 1–15 and the Phase 2 PCB/renderer scope are
 complete — scaffolding, the shared data model, the SQLite engineering database,
@@ -196,4 +193,4 @@ are retained for export instead of being silently dropped. The compatibility
 corpus covers the installed KiCad 10 template set, but KaiCad is not yet a
 usable end-to-end KiCad replacement. Week 16 release hardening remains outstanding; the full parity
 sequence and the exact board-conversion limits are in
-[`KICAD_PARITY.md`](KICAD_PARITY.md). KaiCad is pre-alpha.
+[the KiCad parity program section](TODO.md#kicad-parity-program). KaiCad is pre-alpha.

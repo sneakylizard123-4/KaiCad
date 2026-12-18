@@ -19,11 +19,11 @@ known limitations are documented explicitly in each guide.
 
 - [Product requirements](PRD.md) — product vision, users, scope and long-term
   requirements.
-- [Implementation plan](PLAN.md) — 16-week foundation roadmap and technical
-  approach.
-- [Task list](TODO.md) — completed increments, upcoming work and housekeeping.
-- [KiCad parity program](KICAD_PARITY.md) — long-range workflow/file
-  compatibility milestones, supported interchange subsets and exit criteria.
+- [Task list and plans](TODO.md) — completed increments, upcoming work,
+  housekeeping, the 16-week foundation implementation plan, the long-range
+  KiCad parity program, the Week 16 release brief and the historical Phase 1
+  and Week 1 milestone records (paths in those historical records may refer to
+  the original flat package layout; current packages live under `crates/`).
 - [Schematic editor comparison](SCHEMATIC_EDITOR_COMPARISON.md) — current
   schematic editor capabilities, gaps against KiCad 10 and recommended priorities.
 - [PCB editor comparison](PCB_EDITOR_COMPARISON.md) — current PCB editor
@@ -33,19 +33,6 @@ known limitations are documented explicitly in each guide.
   schematic/PCB editing and project-workflow gaps.
 - [Schematic editor porting roadmap](SCHEMATIC_EDITOR_ROADMAP.md) — schematic-only
   porting sequence, milestones, fixture validation targets and acceptance gates.
-- [Next agent prompt](NEXT_AGENT_PROMPT.md) — the active Week 16 foundation
-  release-readiness brief.
-
-## Historical milestone records
-
-These documents preserve the state and verification evidence for their original
-milestones. Paths in their historical task descriptions may refer to the
-original flat package layout; current packages live under `crates/`.
-
-- [Phase 1 tasks](PHASE1_TASKS.md) — Weeks 1–4 requirements and status, with
-  later milestone notes.
-- [Week 1 tasks](WEEK1_TASKS.md) — original scaffolding checklist and retained
-  verification evidence.
 
 ## Repository organization
 
