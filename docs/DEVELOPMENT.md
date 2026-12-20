@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (487 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (509 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -151,15 +151,15 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **487 tests**, all passing:
+`cargo test --workspace` currently runs **509 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
-| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 69 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 105 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 47 |
+| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 70 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 123 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 50 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 24 |
@@ -250,16 +250,21 @@ session-only. Original launcher icons are unmodified CC-BY-SA-4.0 KiCad assets
 with notices in `crates/gui/assets/launcher/`.
 
 Both editors use a KiCad 10-style dark shell: menu and icon toolbars above the
-canvas, a narrow left tool palette, a tabbed **Appearance/Properties** dock on
-the right and a coordinate/grid/zoom/units status bar. The PCB canvas uses
-KiCad's default near-black palette; the schematic retains its light worksheet.
-The board Appearance dock controls the visible grid, grid pitch and copper-layer
-visibility. Properties contains the document path, routing, selection, summary,
-rules and DRC controls. Board nets can be created by name as undoable edits;
+canvas, a narrow left tool palette, a tabbed dock on the right and a
+coordinate/grid/zoom/units status bar. The schematic editor uses the eight
+KiCad schematic menus (matching `eeschema/menubar.cpp`) and adds the
+**Schematic Hierarchy** pane (menu label Hierarchy Navigator) and an automatic
+Selection Filter on the left, **Appearance**/**Properties** tabs in the right
+dock, and an independent **Search** bottom pane hidden by default; `Ctrl+H`
+toggles Schematic Hierarchy and `Ctrl+G` toggles Search. The PCB
+canvas uses KiCad's default near-black palette; the schematic retains its light
+worksheet. The board Appearance dock controls the visible grid, grid pitch and
+copper-layer visibility. Properties contains the document path, routing,
+selection, summary, rules and DRC controls. Board nets can be created by name as undoable edits;
 DRC locations can be clicked to centre the canvas on the violation. The centre
 panel is a live texture rendered by the deterministic software rasterizer. The
 2D view starts fitted; the wheel zooms at the pointer, middle-drag pans,
-primary-drag pans in Select, and Fit (or `0`) restores the fitted view. Boards
+primary-drag pans the board view in Select, and Fit (or `0`) restores the fitted view. Boards
 open from the Document path field, the File menu, a dropped file, or a
 command-line path. `.kicad_pcb` is the native format: Save writes it through
 `kicad-parser`, preserving constructs the editor does not model. `.json` is
@@ -272,24 +277,35 @@ parsed hierarchical labels, no-connects, child-sheet symbols with pin labels and
 markers, resolved library symbol bodies/pins, and Reference/Value fields at
 parsed KiCad placements (position, rotation, font size and justification).
 Unresolved symbols use placeholders. Text and text offsets use millimetre sizes
-and scale with zoom, with wheel zoom, drag panning and `+`/`-`/`0` controls. `V`
-selects, `W` draws continuous wire chains, `J` places junctions, `Q` places or
-removes no-connects,
-and `L`/`G` place local/global labels using the editable label-name field. In
-Wire mode each click fixes a vertex, double-click or `Enter` commits the whole
-chain as one undo step, and `Backspace` removes the last fixed vertex. Holding
-`Shift` bypasses the grid for both the rubber-band preview and committed points;
-only the finished chain enters document history. Select mode hit-tests component
-placeholder bounds, root-sheet wires, junctions, no-connects and labels by stable
-UUID.
-The Properties dock edits existing component Value/Footprint fields with
-one-step Apply; missing fields are not created and Reference is read-only.
-`Delete` removes a selected root-sheet wire, junction, no-connect or label.
-Placement uses the same 1.27 mm snap as wires, and all supported edits share
-bounded `Ctrl+Z`/`Ctrl+Y` document history. `.kicad_sch` is saved through
-`kicad-parser`, retaining unmodelled nodes. Arc/text symbol graphics, component
-deletion, Reference editing, symbol placement, editable sheet pins and
-cross-probing are not implemented.
+and scale with zoom, with wheel zoom, drag panning and `+`/`-`/`0` controls.
+Dragging the selected schematic object previews a 1.27 mm grid-snapped move
+(Shift bypasses snap) and commits one undoable edit on release; dragging
+elsewhere pans and Esc cancels an active drag. `V`
+opens Edit Value for a selected component, `W` draws continuous wire chains, `J`
+places junctions, `Q` places or removes no-connects, and `L`/`Ctrl+L` place
+local/global labels using the editable label-name field. In Wire mode each
+click fixes a vertex, double-click, `Enter` or `End` commits the whole chain as
+one undo step, and `Backspace` removes the last fixed vertex. Holding `Shift`
+bypasses the grid for both the rubber-band preview and committed points; only
+the finished chain enters document history. Select mode hit-tests resolved
+component bodies and pins, root-sheet wires, junctions, no-connects and labels
+by stable UUID. The Selection Filter has no visibility toggle and shows while
+the Schematic Hierarchy pane or Properties is visible; it limits which object
+types the Select tool can hit.
+The Properties dock edits existing component Reference/Value/Footprint fields
+with one-step Apply; missing fields are not created. Arrow keys nudge selected
+root-sheet objects by 1.27 mm, `R`/`Shift+R` rotate components, `X`/`Y` mirror
+them and `Delete` removes a selected component (keeping `lib_symbols`) or
+root-sheet wire, junction, no-connect or label. Placement uses the same
+1.27 mm snap as wires, and all supported edits share bounded
+`Ctrl+Z`/`Ctrl+Shift+Z` document history (`Ctrl+Y` is also accepted). `.kicad_sch`
+is saved through `kicad-parser`, retaining unmodelled nodes. The menu bar mirrors
+`eeschema/menubar.cpp` and lists enabled commands with their active shortcuts;
+the Search bottom pane filters symbols and root-sheet labels and selects a
+clicked result. Symbol placement, connectivity, multi-select, clipboard
+operations, context menus, further panels (Version Control, Net Navigator,
+Design Blocks, Remote Symbols, Simulator, Message, ERC), editable sheet pins
+and cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -308,34 +324,43 @@ inside schematics or project-wide file navigation yet.
 
 | Input | Action |
 |-------|--------|
+| `Ctrl+N` | new schematic |
 | `Ctrl+O` | open the active document's native file picker |
 | `Ctrl+S` | save the active document, or open Save As |
+| `Ctrl+Shift+S` | open Save As for the schematic |
+| `Ctrl+Q` | quit Studio (prompting on unsaved changes) |
 | Mouse wheel | zoom the 2D board view or schematic at the pointer |
-| Middle-drag, or primary-drag in Select | pan the 2D view |
+| Middle-drag, or primary-drag in Select away from the selected schematic object | pan the 2D view |
 | `+` / `-` | zoom in / out |
-| `0` | fit the board or schematic |
-| `V` | switch the schematic workspace to Select |
+| `0` / `Ctrl+0` | fit the board or schematic |
+| `Ctrl+Home` | zoom to all schematic objects |
+| `Ctrl+G` | toggle the schematic Search bottom pane |
+| `Ctrl+H` | toggle the Schematic Hierarchy pane |
+| `Ctrl+R` | refresh the schematic |
+| `Ctrl+Shift+A` | clear the schematic selection |
+| `V` | open Edit Value (Properties) for a selected schematic component |
 | `W` | switch the schematic workspace to Wire |
 | `J` / `Q` | place a schematic junction / toggle a no-connect |
-| `L` / `G` | place a local / global schematic label |
+| `L` / `Ctrl+L` | place a local / global schematic label |
 | Click in the schematic Wire tool | start a chain or append a fixed vertex |
-| Double-click / `Enter` in Wire | finish the whole wire chain as one undoable edit |
+| Double-click / `Enter` / `End` in Wire | finish the whole wire chain as one undoable edit |
 | `Backspace` in Wire | remove the last fixed preview vertex |
 | `Shift` while wiring | bypass the 1.27 mm grid for preview and clicks |
 | Double-click in another placement tool | finish placement and return to Select |
 | Click in a schematic placement tool | place the selected junction, no-connect or label |
-| Drag in the schematic | pan the schematic canvas |
+| Primary-drag on the selected schematic object | move it with 1.27 mm grid snap in one undoable edit; Shift bypasses snap |
+| Primary-drag elsewhere, or middle-drag, in the schematic | pan the schematic canvas |
 | Click in schematic Select | select a component (placeholder hit bounds), root-sheet wire, junction, no-connect or label |
 | Click in board Select | select a footprint, track or via |
 | Arrow keys | nudge the board selection by 0.5 mm |
-| `Ctrl+R` | rotate the selected board footprint by 90 degrees |
+| `Ctrl+R` | rotate the selected board footprint by 90 degrees; refresh the schematic |
 | `F` | flip the selected board footprint between board sides |
 | `Del` | delete the selected schematic wire/junction/no-connect/label or board object |
 | `Ctrl+Z` | undo the last committed edit, or remove the last wire-preview vertex |
-| `Ctrl+Y` | redo the last board or schematic edit |
+| `Ctrl+Shift+Z` (or `Ctrl+Y`) | redo the last board or schematic edit |
 | `F5` | run DRC |
 | `R` | toggle board Select / Route |
-| `Esc` | cancel a pending route/wire, leave a tool or clear the selection |
+| `Esc` | cancel a pending route/wire or active drag, leave a tool or clear the selection |
 | Drop a file on the window | open that board |
 
 Current limits: footprint, pad and via editing are not implemented; the 3D

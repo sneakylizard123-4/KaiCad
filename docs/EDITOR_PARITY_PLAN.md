@@ -2,10 +2,13 @@
 
 ## Status and scope
 
-**Status:** M0, M1 and the bounded UI-1/UI-2/UI-3/UI-4/UI-5/UI-6 visual and
-interaction increments are implemented and verified (487 workspace tests). The
-remaining M2 symbol fidelity/hit-testing work is the next schematic increment;
-a bounded standalone PCB slice can proceed in parallel.
+**Status:** M0, M1, the bounded UI-1/UI-2/UI-3/UI-4/UI-5/UI-6 increments, the
+UI-7/UI-8 symbol-graphics, hit-testing, transform, deletion and Reference
+editing slices, the source-aligned UI-9 schematic menu/panel slice, and the
+UI-10 pointer drag-to-move slice are implemented and verified (509 workspace
+tests). Remaining M2 work (clipboard, multi-select, general field dialogs) is
+the next schematic increment; a bounded standalone PCB slice can proceed in
+parallel.
 This plan does not claim KiCad feature parity.
 
 This document breaks the editor portions of the
@@ -26,10 +29,12 @@ some objects and retain many unmodelled KiCad constructs. A KiCad-style dark
 shell surrounds a light schematic sheet and dark PCB canvas. The schematic has
 Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous
 wire-chain preview/one-step commit, no-connect toggling, root-sheet
-selection/deletion, existing Value/Footprint editing and shared undo/redo.
-Resolved symbols render library bodies/pins, placed Reference/Value fields,
-read-only child-sheet pin labels and zoom-scaled text; hit testing still uses
-placeholder bounds. The PCB exposes grid/layer visibility,
+selection/deletion, existing Reference/Value/Footprint editing, component
+pointer drag-to-move, nudge/rotate/mirror/delete and shared undo/redo. Resolved symbols render
+library bodies/pins with arcs/text and pin decorations, placed Reference/Value
+fields, read-only child-sheet pin labels and zoom-scaled text; component hit
+testing uses parsed body/pin geometry with a placeholder fallback for
+unresolved symbols. The PCB exposes grid/layer visibility,
 named board-local nets and DRC location focus. Board and schematic documents
 remain independent, and several engine capabilities are not connected to the GUI.
 
@@ -69,7 +74,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 487.
+the current verified workspace total is 509.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -276,12 +281,125 @@ for property placement/font/justify and sheet pins, and the headless schematic
 render test that checks field anchors, sheet-pin label anchors/rotation and
 text size growth with zoom.
 
+### UI-7 — Symbol graphics, pin decorations and geometry hit testing
+
+**Status: complete for the documented standalone/root-sheet subset.**
+
+- Parse and model symbol `arc` (start/mid/end) and `text` (content, position,
+  rotation, font size, justification, hidden flag, style) graphics plus all
+  KiCad pin decoration styles (inverted, clock, inverted clock, input low,
+  clock low, output low, edge clock high, non-logic). Derive nested-symbol
+  unit/body-style context, including shared `*_0_1` graphics for every unit.
+- Render sampled arcs, symbol text, pin decorations, filled shapes and
+  zoom-scaled pin-name offsets. Hit-test resolved components by parsed
+  rectangle/circle/polyline/arc figures and visible pin geometry in schematic
+  space, include filled-shape interiors, and keep placeholder bounds only for
+  unresolved or geometry-less symbols. Component bounds include pins and arcs.
+- Keep Bezier graphics and unsupported path constructs source-preserved.
+
+**Verified evidence:** parser tests cover symbol arcs, text, pin styles and
+unit/body-style context; GUI tests cover geometry hit testing, arc sampling and
+bounds, and the headless render test draws arcs, symbol text and an inverted
+pin. `mesh_hand` and `sdr_display/power` smoke-imported with parsed arcs,
+polyline/circle graphics and pin lines.
+
+### UI-8 — Component transforms, deletion and Reference editing
+
+**Status: complete for the documented standalone/root-sheet subset (M2 slice).**
+
+- Arrow keys nudge selected root-sheet objects (components, wires, junctions,
+  no-connects, labels) by one 1.27 mm grid step; component move moves typed
+  property placements with the body. `Component::rotate_ccw/cw` and
+  `mirror_in_place` update placement, graphics, pins and property placements in
+  one atomic edit; `R`/`Shift+R` rotate and `X`/`Y` mirror, with toolbar and
+  inspector actions enabled for selected components.
+- Delete selected components while removing their preserved KiCad per-symbol
+  instance records and retaining `lib_symbols`; undo/redo restores the record.
+  Reference, Value and Footprint edit together as one undoable field edit;
+  Reference validation rejects empty, whitespace-containing or overlong names.
+  The parser exporter rewrites preserved per-symbol `instances` and legacy
+  `symbol_instances` references, writes mirror/convert semantically and merges
+  property placement rotation.
+- Pointer drag, multi-select, copy/paste/duplicate and general/custom field
+  dialogs remain for later M2 slices.
+
+**Verified evidence:** 497 workspace tests pass. New tests cover core
+rotate/mirror transforms, parser export/reopen round trip and legacy instance
+rewrite, GUI move/rotate/mirror/delete save/reopen round trip, root-object move,
+reference editing undo/redo and app inspector field buffers.
+
+### UI-9 — Schematic menus and dock panels
+
+**Status: complete for the documented standalone/root-sheet subset; menu and
+panel structure aligned with the local KiCad source at `d38a98fc41`.**
+
+- Replace the generic Studio editor menus with the KiCad 10 schematic menu model
+  from `eeschema/menubar.cpp` and `common/eda_base_frame.cpp` (File, Edit, View,
+  Place, Inspect, Tools, Preferences, Help), including Open Recent (session
+  files), Save As, Import/Export, Attributes, Variants, External Plugins, Set
+  Language and the standard Help entries. Entries reuse shared toolbar action
+  metadata; implemented commands and panel toggles are enabled and unsupported
+  items stay visible but disabled.
+- View → Panels matches the source list: Properties, Version Control, Search,
+  Hierarchy Navigator, Net Navigator (default upstream because incremental
+  connectivity is enabled), Design Blocks and Remote Symbols. Properties, Search
+  and Hierarchy Navigator toggle in KaiCad; the remaining panels stay disabled.
+  Selection Filter has no menu entry and shows automatically while Schematic
+  Hierarchy or Properties is visible, matching `updateSelectionFilterVisbility()`.
+  Simulator stays under Inspect.
+- Working panes: Properties (default right-dock tab beside Appearance), Search
+  (independent bottom pane, hidden by default, `Ctrl+G`), Schematic Hierarchy
+  (source pane caption; menu label Hierarchy Navigator, `Ctrl+H` and the
+  left-toolbar button) and automatic Selection Filter. The Selection Filter
+  limits which object types the Select tool can hit; Search filters symbols and
+  root-sheet labels by case-insensitive text and selects a clicked result;
+  Schematic Hierarchy lists loaded sheets and child-sheet symbols with file
+  names and pin counts.
+- Toolbar/action shortcuts and key handling follow the source defaults: Redo
+  `Ctrl+Shift+Z`, Refresh `Ctrl+R`, Zoom to Fit `Ctrl+0`, Save As
+  `Ctrl+Shift+S`, New `Ctrl+N`, Quit `Ctrl+Q`, Unselect All `Ctrl+Shift+A`,
+  Zoom to All Objects `Ctrl+Home`, End finishes the wire tool, `V` runs Edit
+  Value and `Ctrl+L` places a global label (upstream `G` Drag is not implemented).
+- Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator,
+  Message and ERC-results panels, canvas context menus and most disabled menu
+  commands remain planned.
+
+**Verified evidence:** 503 workspace tests pass. Tests cover the source menu
+structure and View → Panels entries, selection-filter hit testing, deterministic
+search results and label selection, automatic Selection Filter visibility,
+shortcut toggles and headless rendering of the panels.
+
+### UI-10 — Pointer drag-to-move
+
+**Status: complete for the documented standalone/root-sheet subset (M2 slice).**
+
+- In Select mode, dragging from the currently selected component, root-sheet
+  wire, junction, no-connect or label previews a move of that object with its
+  properties. Pointer motion snaps to the 1.27 mm grid; holding Shift bypasses
+  snapping. Dragging from anywhere else still pans the schematic canvas.
+- The preview draws the selected object at the offset without mutating
+  `SchematicData`, dirty state or undo history. Release commits one undoable
+  `move_selected` edit; Esc cancels the drag without committing; a zero delta
+  adds no history.
+- Tests cover grid-snapped component and wire drags, preview state and drawing,
+  Shift override, empty-space pan fallback, Esc cancellation, undo/redo and
+  read-only selection hit checks.
+
+**Verified evidence:** 509 workspace tests pass (6 new GUI tests since UI-9).
+
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
-**Partial groundwork:** UI-6 added parsed rectangle/polyline/circle body
-rendering, pin lines/names/numbers, Reference/Value field placement/font/
-justify, read-only sheet-pin rendering and zoom-scaled text. Body/pin-aware hit
-testing, arc/text graphics and full pin style coverage remain.
+**Partial groundwork implemented in UI-6/UI-7/UI-8/UI-10:** parsed
+rectangle/polyline/circle/arc graphics, symbol text, pin lines/names/numbers,
+pin decorations, nested unit/body-style context, Reference/Value field
+placement/font/justify, read-only sheet-pin rendering, zoom-scaled text and
+body/pin-aware hit testing with placeholder fallback. Component move, pointer
+drag-to-move, rotate, mirror, deletion and Reference editing are implemented,
+UI-9 adds an automatic Selection Filter panel for object-type filtering and
+UI-10 adds live grid-snapped drag with one undoable commit. Rectangle/lasso
+multi-select, clipboard copy/paste/duplicate and general/custom field dialogs
+remain; Bezier graphics and exact KiCad pin-decoration geometry remain
+source-preserved or approximate.
 
 - Parse/port the embedded `lib_symbols` definitions needed by rendering,
   including units/body styles, symbol transforms and the supported pin

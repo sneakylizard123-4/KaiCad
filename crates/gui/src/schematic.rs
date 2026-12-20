@@ -3,16 +3,19 @@
 //! The document owns [`core::project::SchematicData`] and a bounded snapshot
 //! history. It does not depend on egui: viewport coordinates are converted by
 //! [`SchematicTransform`], and the Studio adapter draws the result. Editing
-//! supports component/wire selection, component Value/Footprint fields,
-//! continuous preview-based wire chains and undoable object placement/deletion.
-//! Symbol graphics, pin geometry, component annotation/deletion and
-//! connectivity-derived nets are later increments.
+//! supports component/wire selection with an object-type selection filter,
+//! deterministic label/component search, component transforms and
+//! Reference/Value/Footprint fields, continuous preview-based wire chains and
+//! undoable object placement/deletion/movement. Pointer-drag preview state and
+//! selection hit checks support the Studio canvas adapter. Symbol placement,
+//! annotation, connectivity-derived nets and child-sheet loading are later
+//! increments.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use core::Point;
-use core::component::{Component, ComponentPlacement, ComponentProperty};
+use core::component::{Component, ComponentMirror, ComponentPlacement, ComponentProperty};
 use core::project::SchematicData;
 use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire};
 use renderer::BoardView;
@@ -38,6 +41,8 @@ pub const WIRE_GRID: f64 = 1.27;
 pub const MAX_SCHEMATIC_HISTORY: usize = 64;
 /// Maximum number of characters accepted in a placed net label name.
 pub const LABEL_NAME_MAX_LEN: usize = 128;
+/// Maximum number of characters accepted in a component reference designator.
+pub const REFERENCE_MAX_LEN: usize = 64;
 /// Placeholder component body width in schematic millimetres.
 pub(crate) const COMPONENT_WIDTH: f64 = 6.35;
 /// Placeholder component body height in schematic millimetres.
@@ -73,6 +78,68 @@ pub enum SchematicSelection {
     NoConnect(Uuid),
     /// A net label on the active root sheet.
     Label(Uuid),
+}
+
+/// Which object types the Select tool can hit on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionFilter {
+    /// Placed symbols and components.
+    pub components: bool,
+    /// Root-sheet wires.
+    pub wires: bool,
+    /// Root-sheet junctions.
+    pub junctions: bool,
+    /// Root-sheet no-connect markers.
+    pub no_connects: bool,
+    /// Root-sheet net labels.
+    pub labels: bool,
+}
+
+impl Default for SelectionFilter {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl SelectionFilter {
+    /// Allow every supported object type.
+    pub const fn all() -> Self {
+        Self { components: true, wires: true, junctions: true, no_connects: true, labels: true }
+    }
+
+    /// Whether every object type can be selected.
+    pub const fn is_all(&self) -> bool {
+        self.components && self.wires && self.junctions && self.no_connects && self.labels
+    }
+
+    /// Enable or disable every object type together.
+    pub fn set_all(&mut self, enabled: bool) {
+        self.components = enabled;
+        self.wires = enabled;
+        self.junctions = enabled;
+        self.no_connects = enabled;
+        self.labels = enabled;
+    }
+}
+
+/// Kind of object returned by the Search bottom pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchematicSearchKind {
+    /// A placed component.
+    Component,
+    /// A root-sheet net label.
+    Label,
+}
+
+/// One Search-panel result with its stable object ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchematicSearchHit {
+    /// Stable component or label ID.
+    pub id: Uuid,
+    /// Object type that owns `id`.
+    pub kind: SchematicSearchKind,
+    /// Short display line for the result list.
+    pub description: String,
 }
 
 /// What a schematic click did.
@@ -112,8 +179,10 @@ pub enum SchematicEditError {
     MissingComponent,
     /// A selected component does not have exactly one of each requested field.
     MissingComponentField,
-    /// Component deletion is deferred until annotation instance ownership exists.
+    /// Legacy error retained for API compatibility; components are now deletable.
     ComponentDeletionUnsupported,
+    /// The selected component placement cannot be rotated or mirrored.
+    InvalidComponentPlacement,
     /// The selected wire is not on the root sheet.
     MissingWire,
     /// The selected junction is not on the root sheet.
@@ -125,6 +194,8 @@ pub enum SchematicEditError {
     /// A label name was empty after trimming, or longer than
     /// `LABEL_NAME_MAX_LEN` characters.
     InvalidLabelName,
+    /// A reference designator was empty, too long or contained whitespace.
+    InvalidReference,
     /// The requested label type has no toolbar placement tool (hierarchical or power).
     UnsupportedLabelType,
 }
@@ -138,14 +209,13 @@ impl fmt::Display for SchematicEditError {
             Self::SamePoint => write!(formatter, "consecutive wire points are the same"),
             Self::NoSelection => write!(formatter, "select a schematic object first"),
             Self::MissingComponent => write!(formatter, "the selected component no longer exists"),
-            Self::MissingComponentField => write!(
-                formatter,
-                "Value/Footprint editing requires exactly one existing field of that name"
-            ),
             Self::ComponentDeletionUnsupported => write!(
                 formatter,
                 "component deletion is deferred until reference instance records are editable"
             ),
+            Self::InvalidComponentPlacement => {
+                write!(formatter, "the component placement cannot be transformed")
+            }
             Self::MissingWire => write!(formatter, "the selected wire is not on the root sheet"),
             Self::MissingJunction => {
                 write!(formatter, "the selected junction is not on the root sheet")
@@ -154,9 +224,17 @@ impl fmt::Display for SchematicEditError {
                 write!(formatter, "the selected no-connect is not on the root sheet")
             }
             Self::MissingLabel => write!(formatter, "the selected label is not on the root sheet"),
+            Self::MissingComponentField => write!(
+                formatter,
+                "component field editing requires exactly one existing field of that name"
+            ),
             Self::InvalidLabelName => write!(
                 formatter,
                 "the label name must be nonempty and at most {LABEL_NAME_MAX_LEN} characters"
+            ),
+            Self::InvalidReference => write!(
+                formatter,
+                "the reference must be 1 to {REFERENCE_MAX_LEN} characters without whitespace"
             ),
             Self::UnsupportedLabelType => {
                 write!(formatter, "only local and global labels can be placed from the toolbar")
@@ -251,6 +329,7 @@ pub struct SchematicDocument {
     view: BoardView,
     tool: SchematicTool,
     selection: Option<SchematicSelection>,
+    filter: SelectionFilter,
     pending_points: Vec<Point>,
     undo_stack: Vec<SchematicData>,
     redo_stack: Vec<SchematicData>,
@@ -373,6 +452,7 @@ impl SchematicDocument {
             view: BoardView::default(),
             tool: SchematicTool::Select,
             selection: None,
+            filter: SelectionFilter::default(),
             pending_points: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -555,6 +635,87 @@ impl SchematicDocument {
         self.selection = None;
     }
 
+    /// Current Select-tool object filter.
+    pub fn selection_filter(&self) -> SelectionFilter {
+        self.filter
+    }
+
+    /// Replace the Select-tool object filter without changing the document.
+    pub fn set_selection_filter(&mut self, filter: SelectionFilter) {
+        self.filter = filter;
+    }
+
+    /// Select a root-sheet label by stable ID without changing document data.
+    pub fn select_label(&mut self, id: Uuid) -> bool {
+        if !self.root_sheet().is_some_and(|root| root.labels.iter().any(|label| label.id == id)) {
+            return false;
+        }
+        self.pending_points.clear();
+        self.tool = SchematicTool::Select;
+        self.selection = Some(SchematicSelection::Label(id));
+        true
+    }
+
+    /// Find components and root-sheet labels whose names or fields contain `query`.
+    ///
+    /// Matching is case-insensitive substring matching. An empty query lists
+    /// every component and root-sheet label in document order. Child-sheet
+    /// file contents are not loaded, so they are not searched.
+    pub fn search(&self, query: &str) -> Vec<SchematicSearchHit> {
+        let needle = query.trim().to_lowercase();
+        let mut hits = Vec::new();
+        for component in &self.data.components {
+            let value = component
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .map(|property| property.value.as_str())
+                .unwrap_or_default();
+            let mut searchable =
+                format!("{}\n{}\n", component.reference_designator, component.library_id)
+                    .to_lowercase();
+            for property in &component.properties {
+                searchable.push_str(&property.name.to_lowercase());
+                searchable.push(' ');
+                searchable.push_str(&property.value.to_lowercase());
+                searchable.push('\n');
+            }
+            if needle.is_empty() || searchable.contains(&needle) {
+                let description = if value.is_empty() {
+                    format!("Symbol {} ({})", component.reference_designator, component.library_id)
+                } else {
+                    format!(
+                        "Symbol {} = {} ({})",
+                        component.reference_designator, value, component.library_id
+                    )
+                };
+                hits.push(SchematicSearchHit {
+                    id: component.id,
+                    kind: SchematicSearchKind::Component,
+                    description,
+                });
+            }
+        }
+        if let Some(root) = self.root_sheet() {
+            for label in &root.labels {
+                if needle.is_empty() || label.name.to_lowercase().contains(&needle) {
+                    let kind = match label.label_type {
+                        LabelType::Local => "local",
+                        LabelType::Global => "global",
+                        LabelType::Hierarchical => "hierarchical",
+                        LabelType::Power => "power",
+                    };
+                    hits.push(SchematicSearchHit {
+                        id: label.id,
+                        kind: SchematicSearchKind::Label,
+                        description: format!("Label {} ({kind})", label.name),
+                    });
+                }
+            }
+        }
+        hits
+    }
+
     /// Selected placed component, if the selection is still valid.
     pub fn selected_component(&self) -> Option<&Component> {
         let Some(SchematicSelection::Component(id)) = self.selection else {
@@ -565,10 +726,10 @@ impl SchematicDocument {
 
     /// Select the visible component body or nearest root-sheet wire at a point.
     ///
-    /// `tolerance` is in schematic millimetres. Component bodies use the same
-    /// placeholder bounds as the current canvas; they take priority over
-    /// wires. Invalid input leaves the existing selection untouched. This is
-    /// not pin snapping: KiCad graphics remain invisible in this increment.
+    /// `tolerance` is in schematic millimetres. Components with a resolved
+    /// symbol use parsed body/pin geometry; unresolved symbols use the
+    /// placeholder bounds. Components take priority over wires. Invalid input
+    /// leaves the existing selection untouched. This is not pin snapping.
     pub fn select_at(&mut self, point: Point, tolerance: f64) -> Option<SchematicSelection> {
         if !point.x.is_finite() || !point.y.is_finite() || !tolerance.is_finite() || tolerance < 0.0
         {
@@ -580,21 +741,84 @@ impl SchematicDocument {
         selection
     }
 
-    /// Delete the selected root-sheet wire, junction, no-connect or label as
-    /// one undoable operation.
+    /// Check whether `selection` still exists and its geometry covers `point`.
     ///
-    /// Component deletion deliberately remains unavailable because preserved
-    /// KiCad reference-instance records must change along with placed symbols.
+    /// `tolerance` is in schematic millimetres. Invalid input returns false.
+    /// This read-only check lets a pointer drag start only on the selected
+    /// object without changing the selection or document history.
+    pub(crate) fn selection_hit_at(
+        &self,
+        selection: SchematicSelection,
+        point: Point,
+        tolerance: f64,
+    ) -> bool {
+        if !point.x.is_finite() || !point.y.is_finite() || !tolerance.is_finite() || tolerance < 0.0
+        {
+            return false;
+        }
+        match selection {
+            SchematicSelection::Component(id) => {
+                self.data.components.iter().find(|component| component.id == id).is_some_and(
+                    |component| {
+                        component_hit_test(
+                            component,
+                            resolve_schematic_symbol(&self.data, component),
+                            point,
+                            tolerance,
+                        )
+                    },
+                )
+            }
+            SchematicSelection::Wire(id) => self.root_sheet().is_some_and(|root| {
+                root.wires.iter().find(|wire| wire.id == id).is_some_and(|wire| {
+                    wire.points.windows(2).any(|segment| {
+                        point.distance_to_segment(&segment[0], &segment[1]) <= tolerance
+                    })
+                })
+            }),
+            SchematicSelection::Junction(id) => self.root_sheet().is_some_and(|root| {
+                root.junctions
+                    .iter()
+                    .find(|junction| junction.id == id)
+                    .is_some_and(|junction| point.distance_to(&junction.position) <= tolerance)
+            }),
+            SchematicSelection::NoConnect(id) => self.root_sheet().is_some_and(|root| {
+                root.no_connects
+                    .iter()
+                    .find(|no_connect| no_connect.id == id)
+                    .is_some_and(|no_connect| point.distance_to(&no_connect.position) <= tolerance)
+            }),
+            SchematicSelection::Label(id) => self.root_sheet().is_some_and(|root| {
+                root.labels.iter().find(|label| label.id == id).is_some_and(|label| {
+                    point.distance_to(&Point::new(label.position.x, label.position.y)) <= tolerance
+                })
+            }),
+        }
+    }
+
+    /// Delete the selected component or root-sheet object as one undoable
+    /// operation.
+    ///
+    /// Deleting a component removes its placed symbol and its preserved
+    /// KiCad instance records together; shared `lib_symbols` definitions stay
+    /// intact for other instances and for round-trip fidelity.
     pub fn delete_selected(&mut self) -> Result<SchematicSelection, SchematicEditError> {
         let selection = self.selection.ok_or(SchematicEditError::NoSelection)?;
-        if matches!(selection, SchematicSelection::Component(_)) {
-            return Err(SchematicEditError::ComponentDeletionUnsupported);
-        }
         let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let sheet = &self.data.sheets[root];
         let mut candidate = self.data.clone();
         match selection {
-            SchematicSelection::Component(_) => unreachable!("component deletion rejected above"),
+            SchematicSelection::Component(id) => {
+                let index = candidate
+                    .components
+                    .iter()
+                    .position(|component| component.id == id)
+                    .ok_or(SchematicEditError::MissingComponent)?;
+                candidate.components.remove(index);
+                for sheet in &mut candidate.sheets {
+                    sheet.components.retain(|component| *component != id);
+                }
+            }
             SchematicSelection::Wire(id) => {
                 if !sheet.wires.iter().any(|wire| wire.id == id) {
                     return Err(SchematicEditError::MissingWire);
@@ -625,6 +849,139 @@ impl SchematicDocument {
         Ok(selection)
     }
 
+    /// Move the selected component or root-sheet object by `delta` millimetres.
+    ///
+    /// Component property placements move with the component so fields stay
+    /// attached. A zero delta adds no history; invalid input fails atomically.
+    pub fn move_selected(&mut self, delta: Point) -> Result<bool, SchematicEditError> {
+        let selection = self.selection.ok_or(SchematicEditError::NoSelection)?;
+        if !delta.x.is_finite() || !delta.y.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if delta.x == 0.0 && delta.y == 0.0 {
+            return Ok(false);
+        }
+        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        match selection {
+            SchematicSelection::Component(id) => {
+                let index = candidate
+                    .components
+                    .iter()
+                    .position(|component| component.id == id)
+                    .ok_or(SchematicEditError::MissingComponent)?;
+                let component = &mut candidate.components[index];
+                let next = Point::new(
+                    component.placement.position.x + delta.x,
+                    component.placement.position.y + delta.y,
+                );
+                if !next.x.is_finite() || !next.y.is_finite() {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                if !component.translate_property_placements(delta) {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                component.placement.position = next;
+            }
+            SchematicSelection::Wire(id) => {
+                let wire = candidate.sheets[root]
+                    .wires
+                    .iter_mut()
+                    .find(|wire| wire.id == id)
+                    .ok_or(SchematicEditError::MissingWire)?;
+                if wire.points.iter().any(|point| {
+                    !(point.x + delta.x).is_finite() || !(point.y + delta.y).is_finite()
+                }) {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                for point in &mut wire.points {
+                    point.x += delta.x;
+                    point.y += delta.y;
+                }
+            }
+            SchematicSelection::Junction(id) => {
+                let junction = candidate.sheets[root]
+                    .junctions
+                    .iter_mut()
+                    .find(|junction| junction.id == id)
+                    .ok_or(SchematicEditError::MissingJunction)?;
+                let next = Point::new(junction.position.x + delta.x, junction.position.y + delta.y);
+                if !next.x.is_finite() || !next.y.is_finite() {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                junction.position = next;
+            }
+            SchematicSelection::NoConnect(id) => {
+                let no_connect = candidate.sheets[root]
+                    .no_connects
+                    .iter_mut()
+                    .find(|no_connect| no_connect.id == id)
+                    .ok_or(SchematicEditError::MissingNoConnect)?;
+                let next =
+                    Point::new(no_connect.position.x + delta.x, no_connect.position.y + delta.y);
+                if !next.x.is_finite() || !next.y.is_finite() {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                no_connect.position = next;
+            }
+            SchematicSelection::Label(id) => {
+                let label = candidate.sheets[root]
+                    .labels
+                    .iter_mut()
+                    .find(|label| label.id == id)
+                    .ok_or(SchematicEditError::MissingLabel)?;
+                let next_x = label.position.x + delta.x;
+                let next_y = label.position.y + delta.y;
+                if !next_x.is_finite() || !next_y.is_finite() {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                label.position.x = next_x;
+                label.position.y = next_y;
+            }
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Rotate the selected component 90 degrees counter-clockwise.
+    pub fn rotate_selected_component_ccw(&mut self) -> Result<bool, SchematicEditError> {
+        self.transform_selected_component(Component::rotate_ccw)
+    }
+
+    /// Rotate the selected component 90 degrees clockwise.
+    pub fn rotate_selected_component_cw(&mut self) -> Result<bool, SchematicEditError> {
+        self.transform_selected_component(Component::rotate_cw)
+    }
+
+    /// Mirror the selected component across a schematic axis.
+    pub fn mirror_selected_component(
+        &mut self,
+        axis: ComponentMirror,
+    ) -> Result<bool, SchematicEditError> {
+        self.transform_selected_component(|component| component.mirror_in_place(axis))
+    }
+
+    fn transform_selected_component(
+        &mut self,
+        transform: impl FnOnce(&mut Component) -> bool,
+    ) -> Result<bool, SchematicEditError> {
+        let Some(SchematicSelection::Component(id)) = self.selection else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self
+            .data
+            .components
+            .iter()
+            .position(|component| component.id == id)
+            .ok_or(SchematicEditError::MissingComponent)?;
+        let mut candidate = self.data.clone();
+        if !transform(&mut candidate.components[index]) {
+            return Err(SchematicEditError::InvalidComponentPlacement);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
     /// Edit existing Value and/or Footprint fields on the selected component.
     ///
     /// `None` leaves a field unchanged. A single Apply updates both fields in
@@ -637,6 +994,21 @@ impl SchematicDocument {
         value: Option<&str>,
         footprint: Option<&str>,
     ) -> Result<bool, SchematicEditError> {
+        self.set_selected_component_properties(None, value, footprint)
+    }
+
+    /// Edit existing Reference, Value and/or Footprint fields in one undoable edit.
+    ///
+    /// `None` leaves a field unchanged. References are trimmed, must contain
+    /// no whitespace and must be at most `REFERENCE_MAX_LEN` characters. The
+    /// typed reference and preserved KiCad instance records are updated by the
+    /// schematic exporter.
+    pub fn set_selected_component_properties(
+        &mut self,
+        reference: Option<&str>,
+        value: Option<&str>,
+        footprint: Option<&str>,
+    ) -> Result<bool, SchematicEditError> {
         let Some(SchematicSelection::Component(id)) = self.selection else {
             return Err(SchematicEditError::NoSelection);
         };
@@ -646,16 +1018,39 @@ impl SchematicDocument {
             .iter()
             .position(|component| component.id == id)
             .ok_or(SchematicEditError::MissingComponent)?;
+        let reference = match reference {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > REFERENCE_MAX_LEN
+                    || trimmed.chars().any(char::is_whitespace)
+                {
+                    return Err(SchematicEditError::InvalidReference);
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let component = &self.data.components[index];
-        for (name, requested) in [("Value", value), ("Footprint", footprint)] {
+        for (name, requested) in
+            [("Reference", reference), ("Value", value), ("Footprint", footprint)]
+        {
             if requested.is_some()
                 && component.properties.iter().filter(|property| property.name == name).count() != 1
             {
                 return Err(SchematicEditError::MissingComponentField);
             }
         }
-        let changed =
-            [("Value", value), ("Footprint", footprint)].into_iter().any(|(name, requested)| {
+        let reference_changed = reference.is_some_and(|new_value| {
+            component.reference_designator != new_value
+                || component
+                    .properties
+                    .iter()
+                    .find(|property| property.name == "Reference")
+                    .is_some_and(|property| property.value != new_value)
+        });
+        let changed = reference_changed
+            || [("Value", value), ("Footprint", footprint)].into_iter().any(|(name, requested)| {
                 requested.is_some_and(|new_value| {
                     component
                         .properties
@@ -670,6 +1065,15 @@ impl SchematicDocument {
 
         let mut candidate = self.data.clone();
         let component = &mut candidate.components[index];
+        if let Some(reference) = reference {
+            component.reference_designator = reference.to_string();
+            component
+                .properties
+                .iter_mut()
+                .find(|property| property.name == "Reference")
+                .expect("validated Reference field")
+                .value = reference.to_string();
+        }
         if let Some(value) = value {
             component
                 .properties
@@ -1002,59 +1406,65 @@ impl SchematicDocument {
     }
 
     fn hit_test(&self, point: Point, tolerance: f64) -> Option<SchematicSelection> {
-        for component in self.data.components.iter().rev() {
-            let center = component.placement.position;
-            if center.x.is_finite()
-                && center.y.is_finite()
-                && (point.x - center.x).abs() <= COMPONENT_WIDTH / 2.0
-                && (point.y - center.y).abs() <= COMPONENT_HEIGHT / 2.0
-            {
-                return Some(SchematicSelection::Component(component.id));
+        if self.filter.components {
+            for component in self.data.components.iter().rev() {
+                let symbol = resolve_schematic_symbol(&self.data, component);
+                if component_hit_test(component, symbol, point, tolerance) {
+                    return Some(SchematicSelection::Component(component.id));
+                }
             }
         }
         let root = self.root_sheet()?;
 
-        let mut wire_hit: Option<(f64, Uuid)> = None;
-        for wire in &root.wires {
-            let distance = wire
-                .points
-                .windows(2)
-                .map(|points| point.distance_to_segment(&points[0], &points[1]))
-                .fold(f64::INFINITY, f64::min);
-            if distance <= tolerance
-                && wire_hit.is_none_or(|(best_distance, _)| distance < best_distance)
-            {
-                wire_hit = Some((distance, wire.id));
+        if self.filter.wires {
+            let mut wire_hit: Option<(f64, Uuid)> = None;
+            for wire in &root.wires {
+                let distance = wire
+                    .points
+                    .windows(2)
+                    .map(|points| point.distance_to_segment(&points[0], &points[1]))
+                    .fold(f64::INFINITY, f64::min);
+                if distance <= tolerance
+                    && wire_hit.is_none_or(|(best_distance, _)| distance < best_distance)
+                {
+                    wire_hit = Some((distance, wire.id));
+                }
             }
-        }
-        if let Some((_, id)) = wire_hit {
-            return Some(SchematicSelection::Wire(id));
+            if let Some((_, id)) = wire_hit {
+                return Some(SchematicSelection::Wire(id));
+            }
         }
 
         let mut point_hit: Option<(f64, SchematicSelection)> = None;
-        for junction in &root.junctions {
-            consider_hit(
-                &mut point_hit,
-                tolerance,
-                point.distance_to(&junction.position),
-                SchematicSelection::Junction(junction.id),
-            );
+        if self.filter.junctions {
+            for junction in &root.junctions {
+                consider_hit(
+                    &mut point_hit,
+                    tolerance,
+                    point.distance_to(&junction.position),
+                    SchematicSelection::Junction(junction.id),
+                );
+            }
         }
-        for no_connect in &root.no_connects {
-            consider_hit(
-                &mut point_hit,
-                tolerance,
-                point.distance_to(&no_connect.position),
-                SchematicSelection::NoConnect(no_connect.id),
-            );
+        if self.filter.no_connects {
+            for no_connect in &root.no_connects {
+                consider_hit(
+                    &mut point_hit,
+                    tolerance,
+                    point.distance_to(&no_connect.position),
+                    SchematicSelection::NoConnect(no_connect.id),
+                );
+            }
         }
-        for label in &root.labels {
-            consider_hit(
-                &mut point_hit,
-                tolerance,
-                point.distance_to(&Point::new(label.position.x, label.position.y)),
-                SchematicSelection::Label(label.id),
-            );
+        if self.filter.labels {
+            for label in &root.labels {
+                consider_hit(
+                    &mut point_hit,
+                    tolerance,
+                    point.distance_to(&Point::new(label.position.x, label.position.y)),
+                    SchematicSelection::Label(label.id),
+                );
+            }
         }
         point_hit.map(|(_, selection)| selection)
     }
@@ -1134,6 +1544,305 @@ fn push_bounded(stack: &mut Vec<SchematicData>, data: SchematicData) {
         stack.remove(0);
     }
     stack.push(data);
+}
+
+/// Resolve a placed component to its embedded cached symbol definition.
+pub(crate) fn resolve_schematic_symbol<'a>(
+    data: &'a SchematicData,
+    component: &Component,
+) -> Option<&'a core::Symbol> {
+    let key = component.cache_lib_id();
+    data.symbols.iter().find(|symbol| symbol.name == key || symbol.name == component.library_id)
+}
+
+/// Whether a symbol graphic belongs to the component's unit and body style.
+pub(crate) fn symbol_graphic_applies(
+    style: &core::symbol::SymbolGraphicStyle,
+    component: &Component,
+) -> bool {
+    (style.unit == 0 || component.placement.unit == 0 || style.unit == component.placement.unit)
+        && (style.body_style == 0
+            || component.placement.body_style == 0
+            || style.body_style == component.placement.body_style)
+}
+
+/// Whether a symbol pin belongs to the component's unit and body style.
+pub(crate) fn symbol_pin_applies(pin: &core::Pin, component: &Component) -> bool {
+    (pin.unit == 0 || component.placement.unit == 0 || pin.unit == component.placement.unit)
+        && (pin.body_style == 0
+            || component.placement.body_style == 0
+            || pin.body_style == component.placement.body_style)
+}
+
+/// Bounds of the rendered symbol geometry and pins in schematic millimetres.
+pub(crate) fn schematic_symbol_bounds(
+    component: &Component,
+    symbol: &core::Symbol,
+) -> Option<[f64; 4]> {
+    let mut points = Vec::new();
+    let mut saw = false;
+    let map = |p: Point| component.placement.transform_library_point(p);
+    for graphic in &symbol.graphics {
+        if !symbol_graphic_applies(graphic.style(), component) {
+            continue;
+        }
+        saw = true;
+        match graphic {
+            core::symbol::SymbolGraphic::Rectangle { start, end, .. } => {
+                for corner in [*start, *end, Point::new(start.x, end.y), Point::new(end.x, start.y)]
+                {
+                    if let Some(mapped) = map(corner) {
+                        points.push(mapped);
+                    }
+                }
+            }
+            core::symbol::SymbolGraphic::Circle { center, radius, .. } => {
+                for corner in [
+                    Point::new(center.x - *radius, center.y - *radius),
+                    Point::new(center.x + *radius, center.y + *radius),
+                ] {
+                    if let Some(mapped) = map(corner) {
+                        points.push(mapped);
+                    }
+                }
+            }
+            core::symbol::SymbolGraphic::Polyline { points: line, .. } => {
+                for p in line {
+                    if let Some(mapped) = map(*p) {
+                        points.push(mapped);
+                    }
+                }
+            }
+            core::symbol::SymbolGraphic::Arc { start, mid, end, .. } => {
+                if let (Some(start), Some(mid), Some(end)) = (map(*start), map(*mid), map(*end)) {
+                    points.extend(arc_polyline(start, mid, end));
+                }
+            }
+            core::symbol::SymbolGraphic::Text { position, .. } => {
+                if let Some(mapped) = map(*position) {
+                    points.push(mapped);
+                }
+            }
+        }
+    }
+    for pin in &symbol.pins {
+        if !symbol_pin_applies(pin, component) {
+            continue;
+        }
+        if let Some(connection) = component.placement.pin_connection(pin) {
+            saw = true;
+            points.push(connection);
+        }
+        if let Some(root) = component.placement.pin_root(pin) {
+            saw = true;
+            points.push(root);
+        }
+    }
+    if !saw || points.is_empty() {
+        return None;
+    }
+    let min_x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    min_x.is_finite().then_some([min_x, min_y, max_x, max_y])
+}
+
+/// Sample the circular arc through `start`, `mid` and `end` in schematic space.
+///
+/// The points lie on the circle through the three inputs, from `start` to `end`
+/// through `mid`. Degenerate or collinear inputs return the three points.
+/// Points are spaced by at most 10 degrees, bounded to 2..=72 segments.
+pub(crate) fn arc_polyline(start: Point, mid: Point, end: Point) -> Vec<Point> {
+    let d =
+        2.0 * (start.x * (mid.y - end.y) + mid.x * (end.y - start.y) + end.x * (start.y - mid.y));
+    if !d.is_finite() || d.abs() < 1e-9 {
+        return vec![start, mid, end];
+    }
+    let a2 = start.x * start.x + start.y * start.y;
+    let b2 = mid.x * mid.x + mid.y * mid.y;
+    let c2 = end.x * end.x + end.y * end.y;
+    let center = Point::new(
+        (a2 * (mid.y - end.y) + b2 * (end.y - start.y) + c2 * (start.y - mid.y)) / d,
+        (a2 * (end.x - mid.x) + b2 * (start.x - end.x) + c2 * (mid.x - start.x)) / d,
+    );
+    let radius = center.distance_to(&start);
+    if !radius.is_finite() || radius <= 0.0 {
+        return vec![start, mid, end];
+    }
+    let angle_of = |point: Point| (point.y - center.y).atan2(point.x - center.x);
+    let start_angle = angle_of(start);
+    let mid_angle = angle_of(mid);
+    let end_angle = angle_of(end);
+    let tau = std::f64::consts::TAU;
+    let forward = (end_angle - start_angle).rem_euclid(tau);
+    let mid_offset = (mid_angle - start_angle).rem_euclid(tau);
+    let (direction, sweep) =
+        if mid_offset <= forward + 1e-9 { (1.0, forward) } else { (-1.0, tau - forward) };
+    if sweep <= 1e-9 {
+        return vec![start, end];
+    }
+    let steps = ((sweep / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(2, 72);
+    (0..=steps)
+        .map(|index| {
+            if index == 0 {
+                return start;
+            }
+            if index == steps {
+                return end;
+            }
+            let angle = start_angle + direction * sweep * (index as f64 / steps as f64);
+            Point::new(center.x + radius * angle.cos(), center.y + radius * angle.sin())
+        })
+        .collect()
+}
+
+/// Hit-test one component using its parsed symbol body and pins.
+///
+/// Components with a resolved symbol use the real geometry; unresolved symbols
+/// and symbols with no drawable geometry fall back to the placeholder bounds.
+pub(crate) fn component_hit_test(
+    component: &Component,
+    symbol: Option<&core::Symbol>,
+    point: Point,
+    tolerance: f64,
+) -> bool {
+    if let Some(symbol) = symbol {
+        if let Some(hit) = symbol_geometry_hit(component, symbol, point, tolerance) {
+            return hit;
+        }
+    }
+    placeholder_component_hit(component, point)
+}
+
+fn placeholder_component_hit(component: &Component, point: Point) -> bool {
+    let center = component.placement.position;
+    center.x.is_finite()
+        && center.y.is_finite()
+        && (point.x - center.x).abs() <= COMPONENT_WIDTH / 2.0
+        && (point.y - center.y).abs() <= COMPONENT_HEIGHT / 2.0
+}
+
+/// `None` when the symbol has no applicable drawable geometry.
+fn symbol_geometry_hit(
+    component: &Component,
+    symbol: &core::Symbol,
+    point: Point,
+    tolerance: f64,
+) -> Option<bool> {
+    let mut saw_geometry = false;
+    for graphic in &symbol.graphics {
+        if !symbol_graphic_applies(graphic.style(), component) {
+            continue;
+        }
+        match graphic {
+            core::symbol::SymbolGraphic::Rectangle { start, end, .. } => {
+                saw_geometry = true;
+                let (Some(a), Some(b)) = (
+                    component.placement.transform_library_point(*start),
+                    component.placement.transform_library_point(*end),
+                ) else {
+                    continue;
+                };
+                let min_x = a.x.min(b.x) - tolerance;
+                let max_x = a.x.max(b.x) + tolerance;
+                let min_y = a.y.min(b.y) - tolerance;
+                let max_y = a.y.max(b.y) + tolerance;
+                if point.x >= min_x && point.x <= max_x && point.y >= min_y && point.y <= max_y {
+                    return Some(true);
+                }
+            }
+            core::symbol::SymbolGraphic::Circle { center, radius, .. } => {
+                saw_geometry = true;
+                if let Some(center) = component.placement.transform_library_point(*center) {
+                    if point.distance_to(&center) <= radius.abs() + tolerance {
+                        return Some(true);
+                    }
+                }
+            }
+            core::symbol::SymbolGraphic::Polyline { points, style } => {
+                let mapped: Vec<Point> = points
+                    .iter()
+                    .filter_map(|p| component.placement.transform_library_point(*p))
+                    .collect();
+                if mapped.len() < 2 {
+                    continue;
+                }
+                saw_geometry = true;
+                if polyline_distance(point, &mapped) <= tolerance {
+                    return Some(true);
+                }
+                let closed = mapped[0].distance_to(&mapped[mapped.len() - 1]) < 1e-6;
+                if (closed || style.fill != core::symbol::SymbolFill::None)
+                    && point_in_polygon(point, &mapped)
+                {
+                    return Some(true);
+                }
+            }
+            core::symbol::SymbolGraphic::Arc { start, mid, end, style } => {
+                let (Some(start), Some(mid), Some(end)) = (
+                    component.placement.transform_library_point(*start),
+                    component.placement.transform_library_point(*mid),
+                    component.placement.transform_library_point(*end),
+                ) else {
+                    continue;
+                };
+                let mapped = arc_polyline(start, mid, end);
+                saw_geometry = true;
+                if polyline_distance(point, &mapped) <= tolerance {
+                    return Some(true);
+                }
+                if style.fill != core::symbol::SymbolFill::None && point_in_polygon(point, &mapped)
+                {
+                    return Some(true);
+                }
+            }
+            core::symbol::SymbolGraphic::Text { .. } => {}
+        }
+    }
+    for pin in &symbol.pins {
+        if !symbol_pin_applies(pin, component) || !pin.visible {
+            continue;
+        }
+        let (Some(connection), Some(root)) =
+            (component.placement.pin_connection(pin), component.placement.pin_root(pin))
+        else {
+            continue;
+        };
+        saw_geometry = true;
+        if point.distance_to_segment(&connection, &root) <= tolerance
+            || point.distance_to(&connection) <= tolerance
+        {
+            return Some(true);
+        }
+    }
+    saw_geometry.then_some(false)
+}
+
+fn polyline_distance(point: Point, points: &[Point]) -> f64 {
+    points
+        .windows(2)
+        .map(|segment| point.distance_to_segment(&segment[0], &segment[1]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn point_in_polygon(point: Point, polygon: &[Point]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = polygon.len() - 1;
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[previous];
+        if ((a.y > point.y) != (b.y > point.y))
+            && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+        {
+            inside = !inside;
+        }
+        previous = index;
+    }
+    inside
 }
 
 #[cfg(test)]
@@ -1297,6 +2006,56 @@ mod tests {
     }
 
     #[test]
+    fn selection_filter_limits_hit_testing_by_object_type() {
+        let mut document = SchematicDocument::demo();
+        let component_id = document.data().components[0].id;
+        assert_eq!(
+            document.select_at(Point::new(57.0, 50.0), 3.0),
+            Some(SchematicSelection::Component(component_id))
+        );
+        document
+            .set_selection_filter(SelectionFilter { components: false, ..SelectionFilter::all() });
+        assert_eq!(document.select_at(Point::new(57.0, 50.0), 3.0), None);
+
+        let label_id = document.root_sheet().expect("root").labels[0].id;
+        document.set_selection_filter(SelectionFilter {
+            components: false,
+            wires: false,
+            junctions: false,
+            no_connects: false,
+            labels: true,
+        });
+        assert_eq!(
+            document.select_at(Point::new(30.0, 50.0), 0.1),
+            Some(SchematicSelection::Label(label_id))
+        );
+
+        let mut none = SelectionFilter::all();
+        none.set_all(false);
+        document.set_selection_filter(none);
+        assert_eq!(document.select_at(Point::new(30.0, 50.0), 3.0), None);
+        assert!(document.select_label(label_id));
+        assert_eq!(document.selection(), Some(SchematicSelection::Label(label_id)));
+    }
+
+    #[test]
+    fn search_lists_symbols_and_labels_and_selects_a_label() {
+        let mut document = SchematicDocument::demo();
+        assert_eq!(document.search("").len(), 3);
+        let gnd = document.search("gnd");
+        assert_eq!(gnd.len(), 1);
+        assert_eq!(gnd[0].kind, SchematicSearchKind::Label);
+        assert!(gnd[0].description.contains("GND"));
+        assert!(document.select_label(gnd[0].id));
+        assert_eq!(document.selection(), Some(SchematicSelection::Label(gnd[0].id)));
+        let value = document.search("10k");
+        assert_eq!(value.len(), 1);
+        assert_eq!(value[0].kind, SchematicSearchKind::Component);
+        assert!(value[0].description.contains("R1"));
+        assert!(document.search("no-such-value").is_empty());
+    }
+
+    #[test]
     fn selection_uses_visible_component_geometry_after_zoom_and_pan() {
         let mut document = SchematicDocument::from_data(fixture());
         assert_eq!(document.tool(), SchematicTool::Select);
@@ -1396,7 +2155,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_component_edits_are_atomic_and_components_are_not_deletable() {
+    fn invalid_component_edits_are_atomic_and_components_are_deletable() {
         let mut data = SchematicDocument::demo().data().clone();
         data.components[0]
             .properties
@@ -1417,12 +2176,181 @@ mod tests {
         );
         assert!(!document.can_undo());
         assert!(!document.dirty());
-        assert_eq!(
-            document.delete_selected(),
-            Err(SchematicEditError::ComponentDeletionUnsupported)
-        );
         assert_eq!(document.selection(), Some(SchematicSelection::Component(id)));
-        assert!(!document.can_undo());
+        assert_eq!(document.delete_selected(), Ok(SchematicSelection::Component(id)));
+        assert!(document.data().components.is_empty());
+        assert_eq!(document.selection(), None);
+        assert!(document.undo());
+        assert_eq!(document.data().components.len(), 1);
+        assert_eq!(document.data().components[0].id, id);
+        assert!(document.redo());
+        assert!(document.data().components.is_empty());
+    }
+
+    #[test]
+    fn component_move_rotate_mirror_and_delete_round_trip() {
+        let mut document = SchematicDocument::from_data(fixture());
+        let id = document.data().components[0].id;
+        let original = document.data().components[0].clone();
+        assert!(document.select_component(id));
+
+        let delta = Point::new(WIRE_GRID, -WIRE_GRID);
+        assert!(document.move_selected(delta).expect("move"));
+        let moved = &document.data().components[0];
+        assert_eq!(
+            moved.placement.position,
+            Point::new(
+                original.placement.position.x + delta.x,
+                original.placement.position.y + delta.y
+            )
+        );
+        for (after, before) in moved.property_placements.iter().zip(&original.property_placements) {
+            assert_eq!(
+                after.position,
+                Point::new(before.position.x + delta.x, before.position.y + delta.y),
+                "property placements follow a component move"
+            );
+        }
+        assert!(!document.move_selected(Point::new(0.0, 0.0)).expect("no-op"));
+        assert_eq!(
+            document.move_selected(Point::new(f64::NAN, 0.0)),
+            Err(SchematicEditError::InvalidPoint)
+        );
+
+        assert!(document.rotate_selected_component_ccw().expect("rotate ccw"));
+        assert_eq!(document.data().components[0].placement.rotation, 90.0);
+        assert!(document.rotate_selected_component_cw().expect("rotate cw"));
+        assert_eq!(document.data().components[0].placement.rotation, 0.0);
+        assert!(document.mirror_selected_component(ComponentMirror::Y).expect("mirror"));
+        assert_eq!(document.data().components[0].property_placements[0].position.x, {
+            let origin = document.data().components[0].placement.position.x;
+            origin - (original.property_placements[0].position.x + delta.x - origin)
+        });
+
+        let path = temp_path("transformed.kicad_sch");
+        document.save_path(&path).expect("save transformed");
+        let source = std::fs::read_to_string(&path).expect("read transformed");
+        assert!(source.contains("(mirror "), "mirror field is exported");
+        let expected_placement = document.data().components[0].placement;
+        let expected_properties = document.data().components[0].property_placements.clone();
+        let reloaded = crate::document::load_schematic(&path).expect("reload transformed").data;
+        let reloaded_component = &reloaded.components[0];
+        assert_eq!(reloaded_component.placement.rotation, expected_placement.rotation);
+        assert_eq!(reloaded_component.placement.mirror, expected_placement.mirror);
+        assert!(
+            (reloaded_component.placement.position.x - expected_placement.position.x).abs() < 1e-6
+                && (reloaded_component.placement.position.y - expected_placement.position.y).abs()
+                    < 1e-6
+        );
+        assert_eq!(reloaded_component.property_placements.len(), expected_properties.len());
+        for (after, before) in
+            reloaded_component.property_placements.iter().zip(&expected_properties)
+        {
+            assert_eq!(after.name, before.name);
+            assert_eq!(after.rotation, before.rotation);
+            assert_eq!(after.font_size, before.font_size);
+            assert_eq!(after.justify_left, before.justify_left);
+            assert!(
+                (after.position.x - before.position.x).abs() < 1e-6
+                    && (after.position.y - before.position.y).abs() < 1e-6,
+                "property position survives save/reopen: {after:?} vs {before:?}"
+            );
+        }
+
+        assert!(document.select_component(id));
+        assert_eq!(document.delete_selected(), Ok(SchematicSelection::Component(id)));
+        assert!(document.data().components.is_empty());
+        let deleted_path = temp_path("deleted.kicad_sch");
+        document.save_path(&deleted_path).expect("save deleted");
+        let deleted = std::fs::read_to_string(&deleted_path).expect("read deleted");
+        assert!(deleted.contains("(lib_symbols"));
+        assert!(deleted.contains("(sheet_instances"));
+        assert!(!deleted.contains("(lib_id "), "deleted symbol is not written");
+        assert!(!deleted.contains("(reference \"R1\")"), "instance record goes with the symbol");
+        assert!(document.undo());
+        assert_eq!(document.data().components.len(), 1);
+        assert!(document.redo());
+        assert!(document.data().components.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().expect("temp root"));
+        let _ = std::fs::remove_dir_all(deleted_path.parent().expect("temp root"));
+    }
+
+    #[test]
+    fn reference_editing_updates_property_instances_and_round_trips() {
+        let mut document = SchematicDocument::from_data(fixture());
+        let id = document.data().components[0].id;
+        assert!(document.select_component(id));
+        assert!(
+            !document.set_selected_component_properties(Some("R1"), None, None).expect("no-op")
+        );
+        assert_eq!(
+            document.set_selected_component_properties(Some("   "), None, None),
+            Err(SchematicEditError::InvalidReference)
+        );
+        assert_eq!(
+            document.set_selected_component_properties(Some("R 2"), None, None),
+            Err(SchematicEditError::InvalidReference)
+        );
+        assert_eq!(
+            document.set_selected_component_properties(
+                Some(&"x".repeat(REFERENCE_MAX_LEN + 1)),
+                None,
+                None
+            ),
+            Err(SchematicEditError::InvalidReference)
+        );
+        assert!(
+            document.set_selected_component_properties(Some(" R7 "), None, None).expect("rename")
+        );
+        let component = &document.data().components[0];
+        assert_eq!(component.reference_designator, "R7");
+        assert!(
+            component
+                .properties
+                .iter()
+                .any(|property| property.name == "Reference" && property.value == "R7")
+        );
+
+        let path = temp_path("renamed.kicad_sch");
+        document.save_path(&path).expect("save renamed");
+        let source = std::fs::read_to_string(&path).expect("read renamed");
+        assert!(source.contains("(property \"Reference\" \"R7\""));
+        assert!(source.contains("(reference \"R7\")"), "instance reference is updated");
+        assert!(!source.contains("(reference \"R1\")"));
+        let reloaded = crate::document::load_schematic(&path).expect("reload renamed").data;
+        assert_eq!(reloaded.components[0].reference_designator, "R7");
+        assert!(document.undo());
+        assert_eq!(document.data().components[0].reference_designator, "R1");
+        let _ = std::fs::remove_dir_all(path.parent().expect("temp root"));
+    }
+
+    #[test]
+    fn move_selected_translates_root_sheet_objects() {
+        let mut document = SchematicDocument::empty();
+        let junction = document.place_junction(Point::new(10.16, 10.16)).expect("junction");
+        document.set_tool(SchematicTool::Select);
+        assert_eq!(
+            document.select_at(Point::new(10.16, 10.16), 0.1),
+            Some(SchematicSelection::Junction(junction))
+        );
+        assert!(document.move_selected(Point::new(1.27, 2.54)).expect("move junction"));
+        assert_eq!(
+            document.root_sheet().expect("root").junctions[0].position,
+            Point::new(11.43, 12.7)
+        );
+        assert!(document.dirty());
+
+        let label =
+            document.place_label(Point::new(20.32, 20.32), LabelType::Local, "NET").expect("label");
+        document.set_tool(SchematicTool::Select);
+        assert_eq!(
+            document.select_at(Point::new(20.32, 20.32), 0.1),
+            Some(SchematicSelection::Label(label))
+        );
+        assert!(document.move_selected(Point::new(-1.27, 0.0)).expect("move label"));
+        let moved = &document.root_sheet().expect("root").labels[0];
+        assert!((moved.position.x - 19.05).abs() < 1e-9);
+        assert!((moved.position.y - 20.32).abs() < 1e-9);
     }
 
     #[test]
@@ -1865,5 +2793,170 @@ mod tests {
             assert_eq!(current.name, before.name);
             assert_eq!(current.value, before.value);
         }
+    }
+
+    #[test]
+    fn component_hit_testing_uses_parsed_symbol_body_and_pins() {
+        let root_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"hit-test-root");
+        let component_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"hit-test-component");
+        let symbol = core::Symbol {
+            name: "Device:R".to_string(),
+            graphics: vec![core::symbol::SymbolGraphic::Rectangle {
+                start: Point::new(-1.0, -2.0),
+                end: Point::new(1.0, 2.0),
+                style: Default::default(),
+            }],
+            pins: vec![core::Pin {
+                number: "1".to_string(),
+                position: core::symbol::PinPosition { x: -5.08, y: 0.0, angle: 0.0 },
+                length: 2.54,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let component = Component {
+            id: component_id,
+            reference_designator: "R1".to_string(),
+            symbol_id: Uuid::nil(),
+            library_id: "Device:R".to_string(),
+            placement: ComponentPlacement {
+                position: Point::new(50.0, 50.0),
+                unit: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let unresolved_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"hit-test-missing");
+        let unresolved = Component {
+            id: unresolved_id,
+            reference_designator: "U1".to_string(),
+            symbol_id: Uuid::nil(),
+            library_id: "Missing:Part".to_string(),
+            placement: ComponentPlacement {
+                position: Point::new(100.0, 50.0),
+                unit: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let data = SchematicData {
+            sheets: vec![Sheet { id: root_id, name: "Root".to_string(), ..Sheet::default() }],
+            symbols: vec![symbol],
+            components: vec![component, unresolved],
+            ..SchematicData::default()
+        };
+        let mut document = SchematicDocument::from_data(data);
+
+        assert_eq!(
+            document.select_at(Point::new(50.0, 50.0), 0.05),
+            Some(SchematicSelection::Component(component_id)),
+            "clicking the rendered body selects the component"
+        );
+        assert_eq!(
+            document.select_at(Point::new(44.92, 50.0), 0.05),
+            Some(SchematicSelection::Component(component_id)),
+            "clicking the pin connection selects the component"
+        );
+        assert_eq!(
+            document.select_at(Point::new(46.0, 50.0), 0.05),
+            Some(SchematicSelection::Component(component_id)),
+            "clicking the pin line selects the component"
+        );
+        assert_eq!(
+            document.select_at(Point::new(47.9, 52.3), 0.05),
+            None,
+            "the old placeholder area outside the symbol and pins is not selectable"
+        );
+        assert_eq!(
+            document.select_at(Point::new(52.5, 50.0), 0.05),
+            None,
+            "empty space beside the body is not selectable"
+        );
+        assert_eq!(
+            document.select_at(Point::new(102.3, 52.1), 0.05),
+            Some(SchematicSelection::Component(unresolved_id)),
+            "unresolved symbols keep the placeholder hit box"
+        );
+        assert_eq!(document.select_at(Point::new(90.0, 90.0), 0.05), None);
+    }
+
+    #[test]
+    fn symbol_arc_sampling_follows_the_mid_point_and_stays_on_the_circle() {
+        let start = Point::new(1.0, 0.0);
+        let mid = Point::new(0.0, 1.0);
+        let end = Point::new(-1.0, 0.0);
+        let points = arc_polyline(start, mid, end);
+        assert!(points.len() >= 18);
+        assert_eq!(points[0], start);
+        assert_eq!(points[points.len() - 1], end);
+        for point in &points {
+            assert!((point.distance_to(&Point::new(0.0, 0.0)) - 1.0).abs() < 1e-6);
+            assert!(point.y >= -1e-9, "the arc must pass through the upper mid point");
+        }
+        assert!(points.iter().any(|point| point.distance_to(&mid) < 0.05));
+
+        let reversed = arc_polyline(end, mid, start);
+        assert_eq!(reversed[0], end);
+        assert_eq!(reversed[reversed.len() - 1], start);
+        assert!(reversed.iter().all(|point| point.y >= -1e-9));
+
+        let collinear = arc_polyline(start, Point::new(0.0, 0.0), end);
+        assert_eq!(collinear, vec![start, Point::new(0.0, 0.0), end]);
+    }
+
+    #[test]
+    fn symbol_bounds_include_arcs_and_pins() {
+        let component = Component {
+            library_id: "Device:A".to_string(),
+            placement: ComponentPlacement {
+                position: Point::new(10.0, 20.0),
+                unit: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let symbol = core::Symbol {
+            name: "Device:A".to_string(),
+            graphics: vec![core::symbol::SymbolGraphic::Arc {
+                start: Point::new(1.0, 0.0),
+                mid: Point::new(0.0, 1.0),
+                end: Point::new(-1.0, 0.0),
+                style: Default::default(),
+            }],
+            pins: vec![core::Pin {
+                position: core::symbol::PinPosition { x: 0.0, y: -5.08, angle: 90.0 },
+                length: 2.54,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bounds = schematic_symbol_bounds(&component, &symbol).expect("bounds");
+        assert!(bounds[0] <= 9.0 + 1e-9 && bounds[0] >= 8.9, "left arc bound {bounds:?}");
+        assert!(bounds[2] >= 11.0 - 1e-9, "right arc bound {bounds:?}");
+        assert!(bounds[1] <= 19.0 + 1e-9, "arc top bound {bounds:?}");
+        assert!(bounds[3] >= 25.08 - 1e-9, "pin connection extends the bottom bound");
+    }
+
+    #[test]
+    fn selection_hit_at_checks_only_the_selected_object_geometry() {
+        let document = SchematicDocument::demo();
+        let component = &document.data().components[0];
+        let component_selection = SchematicSelection::Component(component.id);
+        assert!(document.selection_hit_at(component_selection, component.placement.position, 0.1));
+        assert!(!document.selection_hit_at(component_selection, Point::new(100.0, 150.0), 0.1));
+        assert!(!document.selection_hit_at(component_selection, Point::new(f64::NAN, 0.0), 0.1));
+
+        let root = document.root_sheet().expect("root");
+        let wire = &root.wires[0];
+        let wire_selection = SchematicSelection::Wire(wire.id);
+        let midpoint = Point::new(
+            (wire.points[0].x + wire.points[1].x) / 2.0,
+            (wire.points[0].y + wire.points[1].y) / 2.0,
+        );
+        assert!(document.selection_hit_at(wire_selection, midpoint, 0.1));
+        assert!(!document.selection_hit_at(wire_selection, component.placement.position, 0.1));
+
+        let missing = SchematicSelection::Label(Uuid::nil());
+        assert!(!document.selection_hit_at(missing, midpoint, 0.1));
     }
 }

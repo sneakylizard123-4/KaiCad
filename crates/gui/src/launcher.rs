@@ -47,6 +47,11 @@ impl RecentDocuments {
     pub fn entries(&self) -> &[RecentDocument] {
         &self.entries
     }
+
+    /// Forget every session document entry.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// Maximum number of projects retained by the Project Manager's Open Recent menu.

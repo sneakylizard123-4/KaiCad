@@ -9,9 +9,11 @@
 //! The current shell starts at a launcher for new and recent documents. Its
 //! editors provide board inspection, 2D zoom/pan, track routing, selection
 //! and editing of footprints, tracks and vias, and a schematic workspace with
-//! component/wire selection, Value/Footprint editing, wire deletion and wire
-//! capture. Footprint placement from a library, pad editing, symbol placement
-//! and cross-probing are later increments.
+//! body/pin-aware selection, component transforms and field editing, a KiCad
+//! schematic menu bar, Properties/Search/Schematic Hierarchy/Selection Filter
+//! panels, wire deletion and wire capture. Footprint placement from a library,
+//! pad editing, symbol placement, context menus and cross-probing are later
+//! increments.
 
 mod app;
 mod demo;
@@ -24,6 +26,7 @@ mod launcher_ui;
 mod project_tree;
 mod schematic;
 mod schematic_canvas;
+mod schematic_menu;
 mod schematic_ui;
 pub mod theme;
 pub mod workspace;
@@ -46,6 +49,7 @@ pub use launcher::{
 };
 pub use schematic::{
     MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, NoConnectClick,
-    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSelection, SchematicTool,
-    SchematicTransform, WIRE_GRID, WireClick,
+    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSearchHit,
+    SchematicSearchKind, SchematicSelection, SchematicTool, SchematicTransform, SelectionFilter,
+    WIRE_GRID, WireClick,
 };

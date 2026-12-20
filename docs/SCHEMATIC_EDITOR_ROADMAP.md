@@ -11,12 +11,15 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 - KiCad schematic import/export exists for a supported subset (`.kicad_sch`) with preserved unknown/source constructs.
 - Schematic document model has:
   - root-sheet wire/junction/no-connect/label placement and deletion (undoable),
-  - component selection and existing `Value` / `Footprint` field edits (undoable),
-  - pan/zoom/fit canvas transform, fixed 1.27mm grid, wire preview chain with finish/backspace/cancel.
-- M2 groundwork started:
-  - `core` symbol/component model includes graphics/pins/units/body styles/mirror/placement transforms.
-  - `kicad-parser` parses embedded `lib_symbols` into `SchematicData.symbols`, placed-symbol fields (`lib_name`, pins, body_style/convert, mirror), property placements (position, rotation, font size, justification) and typed child-sheet pins.
-  - GUI renders resolved symbol bodies/pins/labels (rect/polyline/circle + basic pin lines/names/numbers), Reference/Value fields at parsed KiCad placements, read-only child-sheet pin markers/labels and millimetre-sized text that scales with zoom; KiCad-style schematic toolbar shell assets/actions remain (unsupported actions stay visible but disabled).
+  - component selection by parsed body/pin geometry and root-sheet object selection by UUID, component deletion preserving `lib_symbols` (undoable),
+  - atomic `Reference` / `Value` / `Footprint` field edits (undoable), including rewrite of preserved per-symbol and legacy instance references,
+  - component pointer drag-to-move with 1.27 mm grid snap and Shift override (live preview, one undoable commit, Esc cancel), plus nudge (arrow keys/API), CCW/CW rotation and horizontal/vertical mirror with property placements transformed (undoable),
+  - pan/zoom/fit canvas transform, fixed 1.27mm grid, wire preview chain with finish/backspace/cancel,
+  - eight source-aligned KiCad schematic menus with honest enabled/disabled entries, Properties right-dock tab, Search bottom pane, Schematic Hierarchy and automatic Selection Filter panels, Open Recent/Import/Export/Attributes/Variants/External Plugins/Set Language/Help structure, `Ctrl+G`/`Ctrl+H` pane shortcuts and source-aligned action shortcuts (UI-9), and pointer drag-to-move for the selected root-sheet object with preview/commit/cancel and pan fallback (UI-10).
+- M1 landed and M2 is partly landed:
+  - `core` symbol/component model includes graphics (rectangle/polyline/circle/arc/text), pins with decoration styles, units/body styles/mirror/placement transforms and atomic rotate/mirror methods.
+  - `kicad-parser` parses embedded `lib_symbols` into `SchematicData.symbols` (arcs, text, pin styles, nested unit/body-style context), placed-symbol fields (`lib_name`, pins, body_style/convert, mirror), property placements (position, rotation, font size, justification) and typed child-sheet pins; export writes mirror/convert, property rotation and updated instance references.
+  - GUI renders resolved symbol bodies/pins/labels (rect/polyline/circle/arc, symbol text, pin lines/names/numbers and decorations), Reference/Value fields at parsed KiCad placements, read-only child-sheet pin markers/labels and millimetre-sized text that scales with zoom; hit testing uses parsed body figures and visible pin geometry with placeholder fallback; KiCad-style schematic toolbar shell assets/actions remain (unsupported actions stay visible but disabled).
 - Studio is being moved to schematic-only UX; PCB paths/actions should not open a PCB editor in this mode.
 
 ## Constraints / rules
@@ -53,9 +56,9 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 - Supported toolbar actions map to real schematic behavior (new/open/save/undo/redo/zoom/grid/tool select/place actions).
 - Existing GUI tests pass; add/adjust tests for schematic-only launcher/navigation behavior.
 
-**Status note:** largely landed; continue cleanup of dead board-only UI code paths as needed.
+**Status note:** landed. Arc/text symbol graphics, pin decorations, unit/body-style context, filled-shape rendering and body/pin-aware hit testing are implemented; Bezier graphics and exact KiCad pin-decoration geometry remain source-preserved or approximate. UI-9 replaced the generic editor menus with the eight KiCad schematic menus matching `eeschema/menubar.cpp` and added working Properties, Search (bottom pane), Schematic Hierarchy and automatic Selection Filter panels; context menus, Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator, Message and ERC-results panels and disabled menu commands remain open. Continue cleanup of dead board-only UI code paths as needed.
 
-### M1 — Real symbol fidelity + hit testing (next)
+### M1 — Real symbol fidelity + hit testing (landed)
 
 **Goal:** Imported schematics render and select using actual symbol geometry/pins, not placeholder boxes.
 
@@ -72,9 +75,18 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 - No regression to wire/junction/no-connect/label placement/selection.
 - Parser/render tests cover representative symbol graphic + pin transform cases.
 
-### M2 — Core object editing parity (minimum usable editing)
+### M2 — Core object editing parity (minimum usable editing, partial)
 
 **Goal:** Daily schematic edits beyond placement.
+
+**Landed slices (UI-8, UI-10):** arrow-key/API nudge and pointer drag-to-move
+of selected root-sheet objects (1.27 mm grid snap with Shift bypass, live
+preview, Esc cancel and one undoable commit), component CCW/CW rotation and
+horizontal/vertical mirror with transformed property placements, component
+deletion with preserved instance records handled and `lib_symbols` retained,
+and atomic Reference/Value/Footprint editing with instance-reference
+save/reopen coverage. **Remaining:** multi-select, basic copy/paste/duplicate
+and general/custom field dialogs.
 
 **Scope**
 - Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
@@ -108,6 +120,8 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 
 **Goal:** Work across real multi-sheet KiCad projects.
 
+**Status note:** the Schematic Hierarchy pane (menu label Hierarchy Navigator) lists loaded sheets and child-sheet symbols with file names and pin counts, marking the root as active. Recursive child-sheet loading, sheet switching and breadcrumbs are not yet implemented.
+
 **Scope**
 - Load/display sheet hierarchy (root + child sheets) from project/schematic references.
 - Navigate into/out of hierarchical sheets (breadcrumbs/history).
@@ -136,6 +150,8 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 ### M6 — ERC, find, and editor productivity
 
 **Goal:** Trustworthy editing loop.
+
+**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and root-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. ERC UI, find-next/replace, preferences and hotkey editing remain open.
 
 **Scope**
 - ERC UI action + markers panel/navigation (using/expanding existing schematic ERC engine).

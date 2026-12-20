@@ -71,6 +71,102 @@ impl Component {
         }
         true
     }
+
+    /// Rotate the component 90 degrees counter-clockwise.
+    ///
+    /// The placement rotation and all typed property positions/rotations move
+    /// together. Non-cardinal rotations and non-finite property values leave
+    /// the component unchanged and return `false`.
+    pub fn rotate_ccw(&mut self) -> bool {
+        self.rotate_quarter(90.0)
+    }
+
+    /// Rotate the component 90 degrees clockwise.
+    pub fn rotate_cw(&mut self) -> bool {
+        self.rotate_quarter(270.0)
+    }
+
+    fn rotate_quarter(&mut self, degrees: f64) -> bool {
+        let current = self.placement.rotation;
+        if !matches!(current, 0.0 | 90.0 | 180.0 | 270.0) {
+            return false;
+        }
+        let origin = self.placement.position;
+        if !origin.x.is_finite() || !origin.y.is_finite() {
+            return false;
+        }
+        let Some(positions) = self.rotated_property_positions(origin, degrees) else {
+            return false;
+        };
+        for (property, position) in self.property_placements.iter_mut().zip(positions) {
+            property.position = position;
+            property.rotation = (property.rotation + degrees).rem_euclid(360.0);
+        }
+        self.placement.rotation = (current + degrees).rem_euclid(360.0);
+        true
+    }
+
+    fn rotated_property_positions(&self, origin: Point, degrees: f64) -> Option<Vec<Point>> {
+        let mut positions = Vec::with_capacity(self.property_placements.len());
+        for property in &self.property_placements {
+            let position = property.position;
+            if !position.x.is_finite() || !position.y.is_finite() || !property.rotation.is_finite()
+            {
+                return None;
+            }
+            let dx = position.x - origin.x;
+            let dy = position.y - origin.y;
+            let (nx, ny) = match degrees as i32 {
+                90 => (dy, -dx),
+                180 => (-dx, -dy),
+                270 => (-dy, dx),
+                _ => (dx, dy),
+            };
+            let next = Point::new(origin.x + nx, origin.y + ny);
+            if !next.x.is_finite() || !next.y.is_finite() {
+                return None;
+            }
+            positions.push(next);
+        }
+        Some(positions)
+    }
+
+    /// Mirror the component across an axis through its placement position.
+    ///
+    /// `ComponentMirror::X` flips top to bottom; `ComponentMirror::Y` flips
+    /// left to right. Typed property positions mirror with the body; the
+    /// operation is atomic and returns `false` for unsupported placements or
+    /// non-finite values.
+    pub fn mirror_in_place(&mut self, axis: ComponentMirror) -> bool {
+        let origin = self.placement.position;
+        if !origin.x.is_finite() || !origin.y.is_finite() {
+            return false;
+        }
+        let mut placement = self.placement;
+        if !placement.mirror_in_place(axis) {
+            return false;
+        }
+        let mut positions = Vec::with_capacity(self.property_placements.len());
+        for property in &self.property_placements {
+            let position = property.position;
+            if !position.x.is_finite() || !position.y.is_finite() {
+                return false;
+            }
+            let next = match axis {
+                ComponentMirror::X => Point::new(position.x, origin.y - (position.y - origin.y)),
+                ComponentMirror::Y => Point::new(origin.x - (position.x - origin.x), position.y),
+            };
+            if !next.x.is_finite() || !next.y.is_finite() {
+                return false;
+            }
+            positions.push(next);
+        }
+        self.placement = placement;
+        for (property, position) in self.property_placements.iter_mut().zip(positions) {
+            property.position = position;
+        }
+        true
+    }
 }
 
 /// A placed pin's source identity and selected alternate function.
@@ -155,6 +251,48 @@ impl Default for ComponentPlacement {
 }
 
 impl ComponentPlacement {
+    fn linear_transform(&self) -> Option<PlacementTransform> {
+        let mut transform = PlacementTransform::rotation(self.rotation)?;
+        if let Some(mirror) = self.mirror {
+            transform = transform.multiply(PlacementTransform::mirror(mirror));
+        }
+        Some(transform)
+    }
+
+    fn from_linear_transform(
+        transform: PlacementTransform,
+    ) -> Option<(f64, Option<ComponentMirror>)> {
+        for rotation in [0.0, 90.0, 180.0, 270.0] {
+            let base = PlacementTransform::rotation(rotation)?;
+            if base.same(transform) {
+                return Some((rotation, None));
+            }
+            for mirror in [ComponentMirror::X, ComponentMirror::Y] {
+                if base.multiply(PlacementTransform::mirror(mirror)).same(transform) {
+                    return Some((rotation, Some(mirror)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Apply a reflection across a schematic-space axis to this placement.
+    ///
+    /// The result is folded back into the supported rotation and single-mirror
+    /// representation. Unsupported rotations return `false` unchanged.
+    pub fn mirror_in_place(&mut self, axis: ComponentMirror) -> bool {
+        let Some(current) = self.linear_transform() else {
+            return false;
+        };
+        let reflected = PlacementTransform::mirror(axis).multiply(current);
+        let Some((rotation, mirror)) = Self::from_linear_transform(reflected) else {
+            return false;
+        };
+        self.rotation = rotation;
+        self.mirror = mirror;
+        true
+    }
+
     /// Transform a raw KiCad library point into schematic millimetres.
     ///
     /// This matches KiCad's symbol transform: first negate library Y, then
@@ -227,6 +365,13 @@ impl PlacementTransform {
 
     fn apply(self, point: Point) -> Point {
         Point::new(self.x1 * point.x + self.y1 * point.y, self.x2 * point.x + self.y2 * point.y)
+    }
+
+    fn same(self, other: Self) -> bool {
+        (self.x1 - other.x1).abs() < 1e-9
+            && (self.y1 - other.y1).abs() < 1e-9
+            && (self.x2 - other.x2).abs() < 1e-9
+            && (self.y2 - other.y2).abs() < 1e-9
     }
 }
 
@@ -326,5 +471,72 @@ mod tests {
     fn non_cardinal_placement_rotation_is_unsupported() {
         let placement = ComponentPlacement { rotation: 45.0, ..ComponentPlacement::default() };
         assert_eq!(placement.transform_library_point(Point::new(1.0, 2.0)), None);
+    }
+
+    #[test]
+    fn rotation_and_mirror_move_property_placements_with_the_body() {
+        let mut component = Component {
+            placement: ComponentPlacement {
+                position: Point::new(10.0, 20.0),
+                rotation: 0.0,
+                ..Default::default()
+            },
+            property_placements: vec![
+                ComponentPropertyPlacement {
+                    name: "Reference".to_string(),
+                    position: Point::new(12.0, 19.0),
+                    rotation: 0.0,
+                    ..Default::default()
+                },
+                ComponentPropertyPlacement {
+                    name: "Value".to_string(),
+                    position: Point::new(12.0, 21.0),
+                    rotation: 90.0,
+                    ..Default::default()
+                },
+            ],
+            ..Component::default()
+        };
+        let before_point =
+            component.placement.transform_library_point(Point::new(2.0, 1.0)).expect("cardinal");
+
+        assert!(component.rotate_ccw());
+        assert_eq!(component.placement.rotation, 90.0);
+        assert_eq!(component.property_placements[0].position, Point::new(9.0, 18.0));
+        assert_eq!(component.property_placements[0].rotation, 90.0);
+        assert_eq!(component.property_placements[1].position, Point::new(11.0, 18.0));
+        assert_eq!(component.property_placements[1].rotation, 180.0);
+        let rotated_point =
+            component.placement.transform_library_point(Point::new(2.0, 1.0)).expect("cardinal");
+        assert_ne!(before_point, rotated_point);
+
+        assert!(component.rotate_cw());
+        assert_eq!(component.placement.rotation, 0.0);
+        assert_eq!(component.property_placements[0].position, Point::new(12.0, 19.0));
+        assert_eq!(component.property_placements[0].rotation, 0.0);
+
+        assert!(component.mirror_in_place(ComponentMirror::Y));
+        assert_eq!(component.property_placements[0].position, Point::new(8.0, 19.0));
+        assert_eq!(component.property_placements[1].position, Point::new(8.0, 21.0));
+        let mirrored_point =
+            component.placement.transform_library_point(Point::new(2.0, 1.0)).expect("cardinal");
+        assert_eq!(
+            mirrored_point,
+            Point::new(20.0 - before_point.x, before_point.y),
+            "horizontal mirror reflects the rendered geometry"
+        );
+        assert!(component.mirror_in_place(ComponentMirror::X));
+        assert_eq!(component.property_placements[0].position, Point::new(8.0, 21.0));
+        let double_mirrored =
+            component.placement.transform_library_point(Point::new(2.0, 1.0)).expect("cardinal");
+        assert_eq!(double_mirrored, Point::new(20.0 - before_point.x, 40.0 - before_point.y));
+
+        let original = component.clone();
+        component.placement.rotation = 45.0;
+        let before = component.property_placements.clone();
+        assert!(!component.rotate_ccw());
+        assert_eq!(component.placement.rotation, 45.0);
+        assert_eq!(component.property_placements, before);
+        let _ = original;
     }
 }

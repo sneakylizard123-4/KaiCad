@@ -151,6 +151,7 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
         &mut pin_names_visible,
         &mut pin_numbers_visible,
         &mut pin_name_offset,
+        None,
     )?;
 
     Ok(Symbol {
@@ -166,6 +167,7 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
 }
 
 /// Collect symbol graphics and pins, including nested unit/body-style symbols.
+#[allow(clippy::too_many_arguments)]
 fn collect_symbol_body(
     node: &SExpr,
     symbol_id: Uuid,
@@ -174,6 +176,7 @@ fn collect_symbol_body(
     pin_names_visible: &mut bool,
     pin_numbers_visible: &mut bool,
     pin_name_offset: &mut f64,
+    context: Option<(u32, u32)>,
 ) -> Result<(), ParseError> {
     let Some(items) = node.items() else {
         return Ok(());
@@ -181,10 +184,43 @@ fn collect_symbol_body(
 
     for item in items {
         match item.head() {
-            Some("pin") => pins.push(parse_pin(item, symbol_id, pins.len())?),
-            Some("rectangle") => graphics.push(parse_symbol_rectangle(item)?),
-            Some("polyline") => graphics.push(parse_symbol_polyline(item)?),
-            Some("circle") => graphics.push(parse_symbol_circle(item)?),
+            Some("pin") => {
+                let mut pin = parse_pin(item, symbol_id, pins.len())?;
+                if let Some((unit, body_style)) = context {
+                    if item.child("unit").is_none() {
+                        pin.unit = unit;
+                    }
+                    if item.child("convert").is_none() {
+                        pin.body_style = body_style;
+                    }
+                }
+                pins.push(pin);
+            }
+            Some("rectangle") => {
+                let mut graphic = parse_symbol_rectangle(item)?;
+                apply_graphic_context(&mut graphic, item, context);
+                graphics.push(graphic);
+            }
+            Some("polyline") => {
+                let mut graphic = parse_symbol_polyline(item)?;
+                apply_graphic_context(&mut graphic, item, context);
+                graphics.push(graphic);
+            }
+            Some("circle") => {
+                let mut graphic = parse_symbol_circle(item)?;
+                apply_graphic_context(&mut graphic, item, context);
+                graphics.push(graphic);
+            }
+            Some("arc") => {
+                let mut graphic = parse_symbol_arc(item)?;
+                apply_graphic_context(&mut graphic, item, context);
+                graphics.push(graphic);
+            }
+            Some("text") => {
+                let mut graphic = parse_symbol_text(item)?;
+                apply_graphic_context(&mut graphic, item, context);
+                graphics.push(graphic);
+            }
             Some("pin_names") => {
                 if item_has_flag(item, "hide") {
                     *pin_names_visible = false;
@@ -198,20 +234,54 @@ fn collect_symbol_body(
                     *pin_numbers_visible = false;
                 }
             }
-            Some("symbol") => collect_symbol_body(
-                item,
-                symbol_id,
-                pins,
-                graphics,
-                pin_names_visible,
-                pin_numbers_visible,
-                pin_name_offset,
-            )?,
+            Some("symbol") => {
+                let child_context = item
+                    .items()
+                    .and_then(|items| items.get(1))
+                    .and_then(SExpr::atom)
+                    .and_then(symbol_unit_body_style)
+                    .or(context);
+                collect_symbol_body(
+                    item,
+                    symbol_id,
+                    pins,
+                    graphics,
+                    pin_names_visible,
+                    pin_numbers_visible,
+                    pin_name_offset,
+                    child_context,
+                )?;
+            }
             _ => {}
         }
     }
 
     Ok(())
+}
+
+/// Parse the trailing `_<unit>_<body-style>` suffix of a nested symbol name.
+fn symbol_unit_body_style(name: &str) -> Option<(u32, u32)> {
+    let mut parts = name.rsplit('_');
+    let body_style = parts.next()?.parse::<u32>().ok()?;
+    let unit = parts.next()?.parse::<u32>().ok()?;
+    Some((unit, body_style))
+}
+
+fn apply_graphic_context(
+    graphic: &mut core::symbol::SymbolGraphic,
+    node: &SExpr,
+    context: Option<(u32, u32)>,
+) {
+    let Some((unit, body_style)) = context else {
+        return;
+    };
+    let style = graphic.style_mut();
+    if node.child("unit").is_none() {
+        style.unit = unit;
+    }
+    if node.child("convert").is_none() {
+        style.body_style = body_style;
+    }
 }
 
 fn parse_pin(node: &SExpr, symbol_id: Uuid, ordinal: usize) -> Result<Pin, ParseError> {
@@ -244,16 +314,14 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid, ordinal: usize) -> Result<Pin, Parse
     let visible = !item_has_flag(node, "hide");
     let graphic = match graphic_style {
         "line" => core::symbol::PinGraphic::Line,
-        "inverted" | "inverted_clock" | "clock" | "input_low" | "output_low"
-        | "edge_clock_high" | "clock_low" => {
-            // KiCad has more decorations; keep the electrical pin and mark unsupported
-            // decoration for non-line/inverted basics except common inverted mapping.
-            if graphic_style == "inverted" {
-                core::symbol::PinGraphic::Inverted
-            } else {
-                core::symbol::PinGraphic::Unsupported(graphic_style.to_string())
-            }
-        }
+        "inverted" => core::symbol::PinGraphic::Inverted,
+        "clock" => core::symbol::PinGraphic::Clock,
+        "inverted_clock" => core::symbol::PinGraphic::InvertedClock,
+        "input_low" => core::symbol::PinGraphic::InputLow,
+        "clock_low" => core::symbol::PinGraphic::ClockLow,
+        "output_low" => core::symbol::PinGraphic::OutputLow,
+        "edge_clock_high" => core::symbol::PinGraphic::EdgeClockHigh,
+        "non_logic" => core::symbol::PinGraphic::NonLogic,
         other => core::symbol::PinGraphic::Unsupported(other.to_string()),
     };
 
@@ -314,6 +382,93 @@ fn parse_symbol_polyline(node: &SExpr) -> Result<core::symbol::SymbolGraphic, Pa
     }
     let style = parse_graphic_style(node);
     Ok(core::symbol::SymbolGraphic::Polyline { points, style })
+}
+
+fn parse_symbol_arc(node: &SExpr) -> Result<core::symbol::SymbolGraphic, ParseError> {
+    let start = parse_xy_child(node, "start")?;
+    let mid = parse_xy_child(node, "mid")?;
+    let end = parse_xy_child(node, "end")?;
+    let style = parse_graphic_style(node);
+    Ok(core::symbol::SymbolGraphic::Arc { start, mid, end, style })
+}
+
+fn parse_symbol_text(node: &SExpr) -> Result<core::symbol::SymbolGraphic, ParseError> {
+    let items = node.items().unwrap_or_default();
+    let text = items
+        .get(1)
+        .and_then(SExpr::atom)
+        .ok_or_else(|| ParseError::Syntax("symbol text is missing its string".to_string()))?
+        .to_string();
+    let at = node
+        .child("at")
+        .ok_or_else(|| ParseError::Syntax("symbol text is missing its position".to_string()))?;
+    let position = core::Point::new(
+        parse_number_at(at, 1, "symbol text x")?,
+        parse_number_at(at, 2, "symbol text y")?,
+    );
+    // Symbol-library text stores its angle in tenths of a degree.
+    let tenths = at
+        .get(3)
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let rotation = ((tenths / 10.0) % 360.0 + 360.0) % 360.0;
+    let effects = node.child("effects").unwrap_or(&[]);
+    let font_size = effects
+        .iter()
+        .find_map(|item| {
+            let values = item.items()?;
+            (values.first()?.atom()? == "font").then_some(values)
+        })
+        .and_then(|font| {
+            font.iter().find_map(|item| {
+                let values = item.items()?;
+                (values.first()?.atom()? == "size").then_some(values)
+            })
+        })
+        .and_then(|size| {
+            parse_number_at(size, if size.len() > 2 { 2 } else { 1 }, "symbol text size").ok()
+        })
+        .filter(|size| *size > 0.0)
+        .unwrap_or(1.27);
+    let mut justify = [false; 4];
+    if let Some(justify_items) = effects.iter().find_map(|item| {
+        let values = item.items()?;
+        (values.first()?.atom()? == "justify").then_some(values)
+    }) {
+        for token in justify_items.iter().skip(1).filter_map(SExpr::atom) {
+            match token {
+                "left" => justify[0] = true,
+                "right" => justify[1] = true,
+                "top" => justify[2] = true,
+                "bottom" => justify[3] = true,
+                _ => {}
+            }
+        }
+    }
+    let hidden = has_hide_flag(node) || effects.iter().any(|item| item.atom() == Some("hide"));
+    Ok(core::symbol::SymbolGraphic::Text {
+        text,
+        position,
+        rotation,
+        font_size,
+        justify_left: justify[0],
+        justify_right: justify[1],
+        justify_top: justify[2],
+        justify_bottom: justify[3],
+        hidden,
+        style: parse_graphic_style(node),
+    })
+}
+
+fn has_hide_flag(node: &SExpr) -> bool {
+    item_has_flag(node, "hide")
+        || node
+            .child("hide")
+            .and_then(|values| values.get(1))
+            .and_then(SExpr::atom)
+            .is_some_and(|value| matches!(value, "yes" | "true" | "1"))
 }
 
 fn parse_graphic_style(node: &SExpr) -> core::symbol::SymbolGraphicStyle {
@@ -796,5 +951,95 @@ mod tests {
             parse_fixture(r#"(symbol "Device:R" (pin mystery line (name "N") (number "1")))"#);
 
         assert!(matches!(library.symbols[0].pins[0].electrical_type, PinType::Unspecified));
+    }
+
+    #[test]
+    fn symbol_arcs_text_and_pin_styles_keep_graphics_and_context() {
+        use core::symbol::{PinGraphic, SymbolFill, SymbolGraphic};
+
+        let library = parse_fixture(
+            r#"(symbol "Device:U"
+                 (symbol "U_1_1"
+                   (arc (start 1 0) (mid 0 1) (end -1 0)
+                     (stroke (width 0.254) (type default)) (fill (type background)))
+                   (text "CLK" (at 2 3 900)
+                     (effects (font (size 1.27 1.27)) (justify left bottom)))
+                   (text "HIDDEN" (at 0 0 0)
+                     (effects (font (size 1.27 1.27)) hide))
+                   (rectangle (start -1 -1) (end 1 1))
+                   (polyline (pts (xy -1 0) (xy 1 0)))
+                   (pin input inverted_clock (at -5.08 0 0) (length 2.54)
+                     (name "CLK") (number "1"))
+                   (pin output clock (at 5.08 0 180)
+                     (name "Q") (number "2"))
+                   (pin input input_low (at 0 5.08 270)
+                     (name "A") (number "3")))
+                 (symbol "U_0_1"
+                   (rectangle (start -2 -2) (end 2 2))))"#,
+        );
+        let symbol = &library.symbols[0];
+
+        let arc = symbol
+            .graphics
+            .iter()
+            .find_map(|graphic| match graphic {
+                SymbolGraphic::Arc { start, mid, end, style } => Some((*start, *mid, *end, *style)),
+                _ => None,
+            })
+            .expect("arc graphic");
+        assert_eq!(arc.0, core::Point::new(1.0, 0.0));
+        assert_eq!(arc.1, core::Point::new(0.0, 1.0));
+        assert_eq!(arc.2, core::Point::new(-1.0, 0.0));
+        assert!((arc.3.stroke_width - 0.254).abs() < 1e-9);
+        assert_eq!(arc.3.fill, SymbolFill::Background);
+        assert_eq!(arc.3.unit, 1);
+        assert_eq!(arc.3.body_style, 1);
+
+        let text = symbol
+            .graphics
+            .iter()
+            .find_map(|graphic| match graphic {
+                SymbolGraphic::Text {
+                    text,
+                    position,
+                    rotation,
+                    justify_left,
+                    justify_bottom,
+                    hidden,
+                    ..
+                } if text == "CLK" => {
+                    Some((*position, *rotation, *justify_left, *justify_bottom, *hidden))
+                }
+                _ => None,
+            })
+            .expect("text graphic");
+        assert_eq!(text.0, core::Point::new(2.0, 3.0));
+        assert_eq!(text.1, 90.0);
+        assert!(text.2 && text.3);
+        assert!(!text.4);
+        assert!(symbol.graphics.iter().any(|graphic| matches!(
+            graphic,
+            SymbolGraphic::Text { text, hidden: true, .. } if text == "HIDDEN"
+        )));
+
+        assert!(
+            symbol.graphics.iter().any(|graphic| matches!(
+                graphic,
+                SymbolGraphic::Rectangle { style, .. } if style.unit == 0
+            )),
+            "common sub-symbol graphics apply to every unit"
+        );
+        assert!(
+            symbol.graphics.iter().any(|graphic| matches!(
+                graphic,
+                SymbolGraphic::Rectangle { style, .. } if style.unit == 1
+            )),
+            "unit 1 sub-symbol graphics keep their unit"
+        );
+        assert_eq!(symbol.pins.len(), 3);
+        assert_eq!(symbol.pins[0].graphic, PinGraphic::InvertedClock);
+        assert_eq!(symbol.pins[1].graphic, PinGraphic::Clock);
+        assert_eq!(symbol.pins[2].graphic, PinGraphic::InputLow);
+        assert_eq!(symbol.pins[0].unit, 1);
     }
 }

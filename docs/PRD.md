@@ -11,7 +11,7 @@
 **Primary EDA compatibility:** KiCad 10  
 **Secondary EDA compatibility:** KiCad 9  
 **Rendering:** Vulkan target; deterministic software 2D/3D renderer implemented\
-**Status:** Architecture decisions finalized; Phase 1, Weeks 9–15, Phase 2 functional scope, a KiCad 10-style Studio launcher/editor shell, board-object/routing/grid/layer/named-net/DRC workflows, schematic selection/field editing plus wire/junction/no-connect/label placement and `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange implemented, with the P2 KiCad interoperability milestone complete; the integrated schematic/board project document remains a post-beta program; pre-alpha
+**Status:** Architecture decisions finalized; Phase 1, Weeks 9–15, Phase 2 functional scope, a KiCad 10-style Studio launcher/editor shell, board-object/routing/grid/layer/named-net/DRC workflows, schematic parsed-symbol rendering/hit testing, component transforms/deletion, Reference/Value/Footprint editing plus wire/junction/no-connect/label placement and `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange implemented, with the P2 KiCad interoperability milestone complete; the integrated schematic/board project document remains a post-beta program; pre-alpha
 
 ---
 
@@ -175,20 +175,34 @@ and library tables), with only the schematic editor enabled. New/Open Project
 use native OS file dialogs, support upstream folder and extension rules and keep
 persistent recent projects; connected schematic rows open in the schematic
 editor, dirty documents prompt Save/Discard/Cancel before switching, closing or
-quitting, and board rows report the schematic-only build. Compact dark menus, icon toolbars, left tool palettes,
-Appearance/Properties docks and status bars surround KiCad-palette canvases. The
+quitting, and board rows report the schematic-only build. Compact dark menus,
+icon toolbars, left tool palettes, Appearance/Properties docks and status bars
+surround KiCad-palette canvases; the schematic editor uses the eight KiCad
+schematic menus matching `eeschema/menubar.cpp`, a bottom Search pane, and
+Schematic Hierarchy and automatic Selection Filter panels. The
 shell opens and saves `.kicad_pcb` boards, renders 2D/3D views with grid and
 copper-layer visibility controls, reports DRC with clickable location focus,
 and supports undoable named-net/click-to-route editing with DRC preflight. The
 schematic workspace opens and saves `.kicad_sch`, draws a light worksheet with
-resolved symbol bodies/pins, placed Reference/Value fields, read-only child-sheet
-pin labels and zoom-scaled text, selects/deletes supported root-sheet objects,
-edits existing Value/Footprint fields and places wires, junctions, no-connects
-and local/global labels through shared undo/redo. Continuous wire chains commit
-as one edit, Backspace removes preview vertices, Shift bypasses the grid and the
-No-Connect tool toggles markers. Footprint placement, full schematic symbol
-fidelity and placement, editable sheet pins, cross-probing, manufacturing
-outputs and full KiCad project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
+resolved symbol bodies/pins with arcs/text and pin decorations, placed
+Reference/Value fields, read-only child-sheet pin labels and zoom-scaled text,
+selects components by parsed geometry and root-sheet objects by UUID, drag-moves
+selected root-sheet objects with 1.27 mm grid snap (Shift bypasses) and one
+undoable commit, nudges/rotates/mirrors/deletes components while preserving
+instance records, edits existing Reference/Value/Footprint fields atomically
+and places wires, junctions, no-connects and local/global labels through shared
+undo/redo. Continuous wire chains commit as one edit, Backspace removes preview
+vertices, Shift bypasses the grid for wire entry and dragging, and the
+No-Connect tool toggles markers. The schematic
+menu bar exposes implemented commands, while the Search bottom pane (Ctrl+G),
+Schematic Hierarchy pane (Hierarchy Navigator, Ctrl+H) and automatic Selection
+Filter filter symbols/labels, list loaded sheets and control Select-tool object
+types. Footprint placement, full
+schematic symbol fidelity and placement, general field editing, context menus,
+remaining dock panels (Version Control, Net Navigator, Design Blocks, Remote
+Symbols, Simulator, Message, ERC),
+editable sheet pins, cross-probing, manufacturing outputs and full KiCad
+project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper
 arcs, graphics, standard pad shapes and project DRC rules, reads and writes
 library tables, and copies project-local libraries through `project bundle`.

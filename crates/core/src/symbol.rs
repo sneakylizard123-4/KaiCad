@@ -36,6 +36,10 @@ const fn default_stroke_width() -> f64 {
     DEFAULT_SYMBOL_STROKE_WIDTH
 }
 
+const fn default_graphic_text_size() -> f64 {
+    1.27
+}
+
 /// A schematic symbol with pins and visual representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Symbol {
@@ -90,6 +94,35 @@ pub enum SymbolGraphic {
         #[serde(default)]
         style: SymbolGraphicStyle,
     },
+    Arc {
+        start: Point,
+        mid: Point,
+        end: Point,
+        #[serde(default)]
+        style: SymbolGraphicStyle,
+    },
+    Text {
+        text: String,
+        position: Point,
+        /// Text rotation in degrees counter-clockwise in library space.
+        #[serde(default)]
+        rotation: f64,
+        /// Text height in millimetres.
+        #[serde(default = "default_graphic_text_size")]
+        font_size: f64,
+        #[serde(default)]
+        justify_left: bool,
+        #[serde(default)]
+        justify_right: bool,
+        #[serde(default)]
+        justify_top: bool,
+        #[serde(default)]
+        justify_bottom: bool,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        style: SymbolGraphicStyle,
+    },
 }
 
 impl SymbolGraphic {
@@ -98,7 +131,20 @@ impl SymbolGraphic {
         match self {
             Self::Rectangle { style, .. }
             | Self::Polyline { style, .. }
-            | Self::Circle { style, .. } => style,
+            | Self::Circle { style, .. }
+            | Self::Arc { style, .. }
+            | Self::Text { style, .. } => style,
+        }
+    }
+
+    /// Mutable unit, body-style, stroke and fill shared by every draw item.
+    pub fn style_mut(&mut self) -> &mut SymbolGraphicStyle {
+        match self {
+            Self::Rectangle { style, .. }
+            | Self::Polyline { style, .. }
+            | Self::Circle { style, .. }
+            | Self::Arc { style, .. }
+            | Self::Text { style, .. } => style,
         }
     }
 }
@@ -213,6 +259,20 @@ pub enum PinGraphic {
     #[default]
     Line,
     Inverted,
+    /// Clock wedge at the body end of the pin.
+    Clock,
+    /// Inverted bubble with a clock wedge.
+    InvertedClock,
+    /// Low-level input marker.
+    InputLow,
+    /// Clock marker for a low-level clock pin.
+    ClockLow,
+    /// Low-level output marker.
+    OutputLow,
+    /// Clock marker drawn on the pin edge.
+    EdgeClockHigh,
+    /// Non-logic X marker.
+    NonLogic,
     /// A source shape outside the bounded renderer. The pin line and electrical
     /// semantics remain available, but the decoration is not approximated.
     Unsupported(String),

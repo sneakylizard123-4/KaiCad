@@ -21,10 +21,14 @@
 > click-to-route track editing and board-object selection/move/rotate/flip/delete,
 > plus `.kicad_sch`/`.kicad_mod`/`.kicad_pro`
 > file interchange, semantic zones/arcs/graphics/keepouts, library tables and
-> shape-aware DRC, and a KiCad-style schematic workspace with selection, limited
-> field editing, wire/junction/no-connect/local/global-label placement and shared
-> undo/redo. The P2 KiCad
-> interoperability milestone is complete. The workspace has 487 passing tests.
+> shape-aware DRC, and a KiCad-style schematic workspace with parsed symbol
+> arcs/text and pin decorations, body/pin-aware selection, component pointer
+> drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint editing, source-aligned
+> KiCad schematic menus with Properties/Search/Schematic Hierarchy/automatic
+> Selection Filter panes, wire/junction/no-connect/local/global-label placement
+> and shared undo/redo. The
+> P2 KiCad interoperability milestone is complete. The workspace has 509 passing
+> tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
 a deterministic software renderer, an AI subsystem (`kAI`), a collaboration
@@ -128,9 +132,11 @@ it prints a banner, supports `--help`/`--version`, manages plugins, and runs a
 deterministic self-check that calls every subsystem. `kai-cad-gui` is KaiCad
 Studio (`crates/gui/`): a KiCad 10-style native eframe window for board viewing,
 inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
-schematic editor with selection, limited field editing and placement tools.
-Footprint/pad editing, real schematic symbol placement and cross-probing remain
-unimplemented.
+schematic editor with parsed symbol graphics and hit testing, component
+transforms and deletion, field editing, placement tools, the eight KiCad
+schematic menus and Properties/Search/Schematic Hierarchy/automatic Selection
+Filter panes. Footprint/pad editing, real schematic symbol placement, context
+menus and cross-probing remain unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -427,9 +433,13 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
   supported `.kicad_pcb` content into `pcb::PcbDesign`; `PcbImport` carries the
   board and deterministic warnings.
 - `parse_schematic`/`load_schematic` map components (including parsed property
-  placements with position, rotation, font size and justification), wires,
-  labels, junctions, no-connects, sheet symbols and typed child-sheet pins into
-  `core::project::SchematicData`.
+  placements with position, rotation, font size and justification), symbol
+  `arc`/`text` graphics and pin decoration styles with nested unit/body-style
+  context, wires, labels, junctions, no-connects, sheet symbols and typed
+  child-sheet pins into `core::project::SchematicData`.
+- Schematic export rewrites preserved per-symbol `instances` and legacy
+  `symbol_instances` references from component edits, and emits component
+  mirror/convert state and property rotation semantically.
 - `parse_footprint`/`load_footprint` map standalone `.kicad_mod` files into
   `pcb::Footprint`. `ProjectFile::{load, parse, save}` preserves `.kicad_pro`
   JSON and exposes parsed board DRC rules.
@@ -519,8 +529,12 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   through `kicad-parser` (JSON remains available), runs DRC, creates named nets
   as undoable edits and can focus the view on a DRC location. `StudioApp` draws
   KiCad 10-style menus, vector icon toolbars, a narrow left tool palette, a
-  tabbed right Appearance/Properties dock, a coordinate/grid/zoom/units status
-  bar and the central canvas. Board Appearance controls grid display/pitch and
+  tabbed right Appearance/Properties dock, a bottom Search pane, Schematic
+  Hierarchy and automatic Selection Filter panels, a
+  coordinate/grid/zoom/units status bar and the central canvas. The schematic
+  menu bar mirrors `eeschema/menubar.cpp` and the standard Help menu, and pane
+  toggles and `Ctrl+H`/`Ctrl+G` shortcuts update menu checks and toolbar
+  buttons. Selection Filter visibility follows Schematic Hierarchy or Properties. Board Appearance controls grid display/pitch and
   copper-layer visibility; DRC locations navigate the board. The board image is
   a texture populated from `renderer::Renderer` output at a size capped by
   `MAX_VIEWPORT_SIDE` (2048 px). Renders are cached by size, view, layer
@@ -563,20 +577,37 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 - `schematic` — `SchematicDocument` owns `.kicad_sch` data, a shared bounded
   edit history and a `BoardView`-based canvas view. `SchematicTransform` fits
   the sheet content and round-trips schematic millimetres and logical points.
-  Select mode hit-tests component placeholder bounds, root-sheet wires,
-  junctions, no-connects and labels by stable UUID; the inspector edits existing
-  Value/Footprint fields atomically. Wire clicks build a non-document preview
+  Select mode hit-tests resolved component body figures and visible pin geometry
+  (placeholder bounds only for unresolved or geometry-less symbols) and
+  root-sheet wires, junctions, no-connects and labels by stable UUID. A
+  selection filter limits which object types the Select tool can hit, and
+  `search` returns deterministic component/root-sheet-label matches for the
+  Search bottom pane. The Studio canvas previews pointer drag-to-move of the
+  selected root-sheet object with 1.27 mm grid snap (Shift bypasses snap) and
+  commits one undoable move on release; Esc cancels and dragging elsewhere pans.
+  The
+  inspector edits existing Reference/Value/Footprint fields atomically, nudges
+  selected root-sheet objects by one grid step, rotates/mirrors components and
+  deletes components while removing preserved instance records and retaining
+  `lib_symbols`. Wire clicks build a non-document preview
   chain; `finish_wire` commits every segment through one candidate/history edit,
   while `undo_last_wire_point` edits only the preview. Grid resolution is shared
   by preview and commit and can be bypassed with Shift. Junction, no-connect and
   local/global label placement snaps to 1.27 mm and assigns deterministic UUIDv5
   ids; `toggle_no_connect` removes an existing snapped marker or places a new one
   as a single edit. `undo`/`redo` keep bounded snapshots for every supported
-  placement, deletion and field edit. The schematic canvas draws the KiCad
-  worksheet and grid, resolved library symbol bodies and pins, Reference/Value
-  fields at parsed KiCad placements, child-sheet boxes with typed sheet-pin
-  markers/labels, and millimetre-sized text whose size and offsets scale with
-  zoom.
+  placement, deletion, transform and field edit. The schematic canvas draws the
+  KiCad worksheet and grid, resolved library symbol bodies and pins with
+  parsed arcs/text and pin decorations, Reference/Value fields at parsed KiCad
+  placements, child-sheet boxes with typed sheet-pin markers/labels, and
+  millimetre-sized text whose size and offsets scale with zoom.
+- `schematic_menu` — static KiCad 10 schematic menu model matching
+  `eeschema/menubar.cpp` at `d38a98fc41`, including the exact View → Panels
+  order (Properties, Version Control, Search, Hierarchy Navigator, Net
+  Navigator, Design Blocks, Remote Symbols) and the standard Help menu from
+  `common/eda_base_frame.cpp`. Entries map to shared `schematic_ui` actions,
+  menu-only commands, session-local Open Recent and panel toggles with explicit
+  support flags so unsupported commands render disabled.
 - `theme` — compact KiCad 10-style dark egui chrome and the exact default
   schematic/PCB canvas colour constants.
 - `icons` — self-contained vector toolbar and tool-palette icons; no external
@@ -584,22 +615,31 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
 - `workspace` — headless grid presets, unit formatting and copper-layer
   visibility state shared by the GUI shell.
 
-Input and shortcuts: `Ctrl+O` opens the native file picker, `Ctrl+S` saves to the
-current path or opens Save As, `Ctrl+Z`/`Ctrl+Y` undo and redo board or
-schematic edits, `R` toggles board Select/Route, `F5` runs DRC, `Esc` cancels a
+Input and shortcuts: `Ctrl+N` opens a new schematic, `Ctrl+O` opens the native
+file picker, `Ctrl+Shift+S` opens schematic Save As, `Ctrl+S` saves to the
+current path or opens Save As, `Ctrl+Q` requests quit, and
+`Ctrl+Z`/`Ctrl+Shift+Z` undo and redo board or schematic edits (`Ctrl+Y` is
+also accepted). `R` toggles board Select/Route, `F5` runs DRC, `Esc` cancels a
 pending route/wire, leaves the current schematic tool or clears the selection,
 and a dropped file opens by extension. In 2D, the wheel zooms at the pointer,
-middle-drag pans (primary-drag also pans in Select), `+`/`-` zoom and `0` fits
+middle-drag pans (primary-drag pans in Select unless it starts on the selected
+schematic object), `+`/`-` zoom and `0` fits
 the board; the 3D view auto-fits. The schematic uses the same wheel, `+`/`-`
-and `0` controls, `V` for Select, `W` for Wire, `J` for Junction, `Q` for
-No-Connect and `L`/`G` for Local/Global Label. Wire clicks append vertices,
-double-click/Enter finishes the chain, Backspace removes a fixed vertex and Shift
-bypasses snapping. Double-click in another placement tool returns to Select.
-`Delete` removes a selected root-sheet wire, junction, no-connect or label.
-Shortcuts are ignored while a
-text field owns the keyboard. The shell uses native OS file dialogs for
-project, schematic and board open/save and has no footprint/pad/via editing,
-schematic component deletion or Reference editing, real symbol/pin placement,
+and `0`/`Ctrl+0` controls plus `Ctrl+Home` to zoom all objects, `Ctrl+R` to
+refresh, `V` for Edit Value, `W` for Wire, `J` for Junction, `Q` for No-Connect
+and `L`/`Ctrl+L` for Local/Global Label. Wire clicks append vertices,
+double-click/Enter/End finishes the chain, Backspace removes a fixed vertex and
+Shift bypasses snapping. Dragging the selected schematic object moves it with
+1.27 mm grid snap (Shift bypasses), live preview, Esc cancel and one undoable
+commit; dragging elsewhere pans. Double-click in another placement tool returns to
+Select. `Delete` removes a selected component or root-sheet wire, junction,
+no-connect or label. In the schematic, arrow keys nudge the selection by one
+1.27 mm grid step, `R`/`Shift+R` rotate a selected component and `X`/`Y` mirror
+it horizontally/vertically; `Ctrl+Shift+A` clears the selection, `Ctrl+H`
+toggles Schematic Hierarchy and `Ctrl+G` toggles the Search bottom pane.
+Shortcuts are ignored while a text field owns the keyboard. The shell uses native OS file dialogs for project, schematic and
+board open/save and has no footprint/pad/via editing,
+copy/paste/duplicate, context menus, further dock panels, symbol/pin placement,
 connectivity or cross-probing. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
@@ -827,12 +867,15 @@ deterministic software 2D/3D renderer, the `kai-cad` self-check binary, a
 post-Phase-2 Studio shell (`gui`) for board viewing, 2D zoom/pan, inspection,
 DRC, undoable track routing and selection/nudge/rotate/flip/delete of board
 objects, and a schematic workspace for `.kicad_sch` with selection, existing
-Value/Footprint editing, wire/junction/no-connect/local/global-label placement
-and shared undo/redo, plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro`
-file interchange with semantic zones/arcs/graphics, library tables and opaque
-preservation, a five-file corpus and a 19-project template validation pass, CI
-(including a Markdown link check and coverage job), and documentation. The
-workspace has **487 passing tests**.
+Reference/Value/Footprint editing, component pointer drag-to-move,
+nudge/rotate/mirror/delete,
+parsed symbol arcs/text and pin decorations with body/pin hit testing,
+wire/junction/no-connect/local/global-label placement and shared undo/redo,
+plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
+semantic zones/arcs/graphics, library tables and opaque preservation, a
+five-file corpus and a 19-project template validation pass, CI (including a
+Markdown link check and coverage job), and documentation. The workspace has
+**509 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

@@ -169,7 +169,13 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
     }
 
     for head in ["sheet_instances", "symbol_instances", "embedded_fonts"] {
-        write_preserved(&mut output, preserved, head, 2);
+        if head == "symbol_instances" {
+            for node in preserved.iter().filter(|node| node.head == head) {
+                write_symbol_instances_node(&mut output, &node.source, &data.components)?;
+            }
+        } else {
+            write_preserved(&mut output, preserved, head, 2);
+        }
     }
     if !has_head(preserved, "sheet_instances") {
         write_sheet_instances(&mut output, data);
@@ -661,19 +667,38 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
         number(component.placement.rotation),
         component.placement.unit.max(1)
     );
+    if component.placement.body_style != 1 {
+        let _ = writeln!(output, "    (convert {})", component.placement.body_style);
+    }
+    if let Some(mirror) = component.placement.mirror {
+        let _ = writeln!(
+            output,
+            "    (mirror {})",
+            match mirror {
+                ComponentMirror::X => "x",
+                ComponentMirror::Y => "y",
+            }
+        );
+    }
 
     let has_preserved_properties = has_head(&component.preserved, "property");
     let mut emitted_properties = vec![false; component.properties.len()];
     let mut property_occurrences = BTreeMap::<String, usize>::new();
     for node in &component.preserved {
         match node.head.as_str() {
-            "lib_id" | "at" | "unit" => {}
+            "lib_id" | "at" | "unit" | "mirror" | "convert" => {}
             "property" => write_preserved_component_property(
                 output,
                 node,
                 component,
                 &mut emitted_properties,
                 &mut property_occurrences,
+            )?,
+            "instances" => write_rewritten_reference_node(
+                output,
+                &node.source,
+                &component.reference_designator,
+                4,
             )?,
             _ => write_node(output, &node.source, 4),
         }
@@ -779,6 +804,69 @@ fn merge_component_property_source(
     }
     if current_y != Some(placement.position.y) {
         at_items[2] = SExpr::Atom(number(placement.position.y));
+    }
+    if at_items.len() > 3 {
+        let current_rotation = at_items[3].atom().and_then(|value| value.parse::<f64>().ok());
+        if current_rotation != Some(placement.rotation) {
+            at_items[3] = SExpr::Atom(number(placement.rotation));
+        }
+    }
+}
+
+fn rewrite_reference_lists(expression: &mut SExpr, reference: &str) {
+    if let SExpr::List(items) = expression {
+        if items.first().and_then(SExpr::atom) == Some("reference") && items.len() >= 2 {
+            if items[1].atom() != Some(reference) {
+                items[1] = SExpr::Quoted(reference.to_string());
+            }
+            return;
+        }
+        for item in items {
+            rewrite_reference_lists(item, reference);
+        }
+    }
+}
+
+fn write_rewritten_reference_node(
+    output: &mut String,
+    source: &str,
+    reference: &str,
+    indent: usize,
+) -> Result<(), ParseError> {
+    let mut expression = parse_document(source)?;
+    rewrite_reference_lists(&mut expression, reference);
+    write_node(output, &expression.to_source(), indent);
+    Ok(())
+}
+
+fn write_symbol_instances_node(
+    output: &mut String,
+    source: &str,
+    components: &[Component],
+) -> Result<(), ParseError> {
+    let mut expression = parse_document(source)?;
+    rewrite_symbol_instance_references(&mut expression, components);
+    write_node(output, &expression.to_source(), 2);
+    Ok(())
+}
+
+fn rewrite_symbol_instance_references(expression: &mut SExpr, components: &[Component]) {
+    if let SExpr::List(items) = expression {
+        if items.first().and_then(SExpr::atom) == Some("path") {
+            if let Some(path) = items.get(1).and_then(SExpr::atom) {
+                if let Some(component) = components.iter().find(|component| {
+                    let id = component.id.to_string();
+                    path == id || path.ends_with(&format!("/{id}"))
+                }) {
+                    let reference = component.reference_designator.clone();
+                    rewrite_reference_lists(expression, &reference);
+                }
+            }
+            return;
+        }
+        for item in items {
+            rewrite_symbol_instance_references(item, components);
+        }
     }
 }
 
@@ -1053,6 +1141,7 @@ mod tests {
     (property "Reference" "R1" (at 30 20 0) (effects (font (size 1.27 1.27))))
     (property "Value" "10k" (at 30 20 0))
     (pin "1" (uuid "00000000-0000-0000-0000-000000000007"))
+    (instances (project "test" (path "/00000000-0000-0000-0000-000000000001" (reference "R1") (unit 1))))
     (uuid "00000000-0000-0000-0000-000000000008"))
   (sheet (at 100 100) (size 20 10)
     (property "Sheetname" "Power" (at 100 100 0))
@@ -1126,6 +1215,77 @@ mod tests {
                 .map(|property| property.value.as_str()),
             Some("10k")
         );
+    }
+
+    #[test]
+    fn mirrored_rotated_and_restyled_component_fields_round_trip() {
+        let imported = parse_schematic(FIXTURE).expect("fixture parses");
+        let mut data = imported.data;
+        let component = &mut data.components[0];
+        component.placement.rotation = 90.0;
+        component.placement.mirror = Some(core::component::ComponentMirror::Y);
+        component.placement.body_style = 2;
+        component.property_placements[0].position = core::Point::new(31.0, 21.0);
+        component.property_placements[0].rotation = 180.0;
+        component.reference_designator = "R9".to_string();
+        component
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "Reference")
+            .expect("Reference property")
+            .value = "R9".to_string();
+
+        let document = write_schematic(&data).expect("schematic writes");
+        assert!(document.contains("(mirror y)"), "{document}");
+        assert!(document.contains("(convert 2)"), "{document}");
+        assert!(document.contains("(at 31 21 180)"), "{document}");
+        assert!(document.contains("(reference \"R9\")"), "{document}");
+        assert!(!document.contains("(reference \"R1\")"), "{document}");
+
+        let restored = parse_schematic(&document).expect("written schematic parses").data;
+        let restored_component = &restored.components[0];
+        assert_eq!(restored_component.reference_designator, "R9");
+        assert_eq!(restored_component.placement.rotation, 90.0);
+        assert_eq!(restored_component.placement.mirror, Some(core::component::ComponentMirror::Y));
+        assert_eq!(restored_component.placement.body_style, 2);
+        assert_eq!(
+            restored_component.property_placements[0].position,
+            core::Point::new(31.0, 21.0)
+        );
+        assert_eq!(restored_component.property_placements[0].rotation, 180.0);
+
+        let mut cleared = restored;
+        cleared.components[0].placement.mirror = None;
+        let document = write_schematic(&cleared).expect("cleared schematic writes");
+        assert!(!document.contains("(mirror "), "old mirror source is not re-emitted");
+    }
+
+    #[test]
+    fn legacy_symbol_instance_reference_tracks_component_edit() {
+        let legacy = r#"(kicad_sch (version 20211123) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (symbol (lib_id "Device:R") (at 10 10 0) (unit 1)
+    (property "Reference" "R1" (at 10 10 0) (effects (font (size 1.27 1.27))))
+    (uuid "00000000-0000-0000-0000-000000000008"))
+  (symbol_instances
+    (path "/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000008"
+      (reference "R1") (unit 1))))"#;
+        let mut data = parse_schematic(legacy).expect("legacy fixture parses").data;
+        data.components[0].reference_designator = "R5".to_string();
+        data.components[0]
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "Reference")
+            .expect("Reference property")
+            .value = "R5".to_string();
+
+        let document = write_schematic(&data).expect("legacy schematic writes");
+        assert!(document.contains("(symbol_instances"), "{document}");
+        assert!(document.contains("(reference \"R5\")"), "{document}");
+        assert!(!document.contains("(reference \"R1\")"), "{document}");
+        let restored = parse_schematic(&document).expect("rewritten schematic parses").data;
+        assert_eq!(restored.components[0].reference_designator, "R5");
     }
 
     #[test]
