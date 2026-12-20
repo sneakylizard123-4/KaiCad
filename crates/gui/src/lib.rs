@@ -50,6 +50,6 @@ pub use launcher::{
 pub use schematic::{
     MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, NoConnectClick,
     SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSearchHit,
-    SchematicSearchKind, SchematicSelection, SchematicTool, SchematicTransform, SelectionFilter,
-    WIRE_GRID, WireClick,
+    SchematicSearchKind, SchematicSelection, SchematicSelectionMode, SchematicTool,
+    SchematicTransform, SelectionFilter, WIRE_GRID, WireClick, WireLineMode,
 };

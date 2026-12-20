@@ -54,7 +54,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (509 tests across the workspace)
+# Run tests (526 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -213,7 +213,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**509 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**526 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -257,21 +257,25 @@ on release, while dragging elsewhere or middle-drag pans the canvas and Esc
 cancels an active drag. Arrow keys nudge selected root-sheet
 objects, `R`/`Shift+R` rotate and `X`/`Y` mirror components, and Delete removes
 selected components with their instance records (keeping `lib_symbols`) or
-root-sheet wires, junctions, no-connects and labels. Reference, Value and
-Footprint fields edit atomically through the same bounded history. Wire clicks
-build a continuous preview chain; double-click or Enter commits all segments in
-one history step, Backspace removes a fixed vertex and Shift bypasses the grid.
-Clicking an existing no-connect with the No-Connect tool removes it. The
-eight KiCad schematic menus follow the source layout and enable implemented
-commands while showing the rest disabled; View → Panels lists Properties,
-Version Control, Search, Hierarchy Navigator (Ctrl+H), Net Navigator, Design
-Blocks and Remote Symbols, with Properties, Search (bottom pane, Ctrl+G) and
-Schematic Hierarchy working. Selection Filter shows automatically with
-Schematic Hierarchy or Properties and limits Select-tool object types. Search
-filters symbols and root-sheet labels and selects a result. Multi-select,
-copy/paste/duplicate, context menus, Version Control/Net Navigator/Design
-Blocks/Remote Symbols/Simulator/Message/ERC panels and symbol placement are not
-implemented yet.
+root-sheet wires, junctions, no-connects and labels. Reference, Value, Footprint and general/custom fields edit atomically through
+the same bounded history. Shift/Ctrl clicks extend selection, the Rectangle
+tool selects enclosed objects by drag, and Cut/Copy/Paste/Duplicate use fresh
+IDs in one undo step. Wire clicks snap to pins, wire endpoints and junctions,
+build a continuous preview chain with free/90°/45° line modes, add automatic
+junctions at T connections, and commit all segments in one history step;
+double-click or Enter commits, Backspace removes a fixed vertex and Shift
+bypasses snapping. Clicking an existing no-connect with the No-Connect tool
+removes it. Annotate Schematic fills unannotated and duplicate references while
+preserving unique references. The eight KiCad schematic menus follow the source
+layout and enable implemented commands while showing the rest disabled; View →
+Panels lists Properties, Version Control, Search, Hierarchy Navigator (Ctrl+H),
+Net Navigator, Design Blocks and Remote Symbols, with Properties, Search (bottom
+pane, Ctrl+G/Ctrl+F; Enter selects and centers the first match) and Schematic
+Hierarchy working. Selection Filter shows automatically with Schematic
+Hierarchy or Properties and limits Select-tool object types. Context menus,
+Version Control/Net Navigator/Design Blocks/Remote Symbols/Simulator/Message/ERC
+panels, symbol placement and connectivity-derived netlists are not implemented
+yet.
 The CLI can also convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` files with explicit warnings for constructs retained opaquely.
 Zones, keepouts, copper arcs, graphics, standard pad shapes and project DRC
@@ -340,12 +344,14 @@ What each crate provides today:
   text and pin decorations, selects components by parsed body/pin geometry and
   supported root-sheet objects by UUID, drag-moves/nudges/rotates/mirrors/deletes
   components with instance records preserved, edits existing
-  Reference/Value/Footprint fields through KiCad schematic menus and
-  Properties/Search/Schematic Hierarchy/automatic Selection Filter panes, places/deletes
-  objects and draws continuous wire chains with Shift grid override,
-  no-connect toggling, pan/zoom and shared undo/redo. Footprint/pad editing,
-  multi-select, clipboard operations, context menus, remaining schematic panels,
-  symbol placement and cross-probing remain deferred.
+  Reference/Value/Footprint/custom fields through KiCad schematic menus and
+  Properties/Search/Schematic Hierarchy/automatic Selection Filter panes, uses
+  shift/ctrl multi-select and rectangle selection with cut/copy/paste/duplicate,
+  places/deletes objects and draws continuous wire chains with pin/wire snapping,
+  automatic junctions, free/90°/45° line modes, Shift override,
+  no-connect toggling, reference annotation, Find, zoom-to-selection, pan/zoom and
+  shared undo/redo. Footprint/pad editing, context menus, remaining schematic
+  panels, symbol placement and cross-probing remain deferred.
 - 🚧 **ai (kAI)** — configuration, deterministic suggestion validation
   (confidence range, empty changes, no-op changes, negative constraints) and
   atomic `apply_suggestion` with undoable `core::edit` transactions. Every

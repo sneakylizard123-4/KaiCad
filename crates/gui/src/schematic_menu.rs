@@ -236,8 +236,12 @@ impl SchematicMenuCommand {
             self,
             Self::SaveAs
                 | Self::Quit
+                | Self::Cut
+                | Self::Copy
+                | Self::SelectAll
                 | Self::Delete
                 | Self::UnselectAll
+                | Self::ZoomToSelectedObjects
                 | Self::SwitchToProjectManager
                 | Self::About
         )

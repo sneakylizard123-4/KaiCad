@@ -23,9 +23,10 @@ use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
 use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
 use crate::schematic::{
-    NoConnectClick, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSearchKind,
-    SchematicSelection, SchematicTool, SchematicTransform, WIRE_GRID, WireClick, arc_polyline,
-    resolve_schematic_symbol, schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
+    NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSearchKind,
+    SchematicSelection, SchematicSelectionMode, SchematicTool, SchematicTransform, WIRE_GRID,
+    WireClick, WireLineMode, arc_polyline, resolve_schematic_symbol, schematic_symbol_bounds,
+    symbol_graphic_applies, symbol_pin_applies,
 };
 use crate::schematic_menu::{MENUS, MenuEntry, SchematicMenuCommand, SchematicPanel};
 use crate::schematic_ui::{SchematicAction, SchematicAssets};
@@ -979,9 +980,9 @@ enum DirtyPromptChoice {
 }
 
 /// Preview state for dragging the current schematic selection.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct SchematicDrag {
-    selection: SchematicSelection,
+    selections: Vec<SchematicSelection>,
     start: Point,
     delta: Point,
 }
@@ -997,6 +998,9 @@ pub struct StudioApp {
     schematic_reference_input: String,
     schematic_value_input: String,
     schematic_footprint_input: String,
+    schematic_custom_fields: Vec<(String, String)>,
+    schematic_new_field_name: String,
+    schematic_new_field_value: String,
     schematic_label_input: String,
     path_input: String,
     #[allow(dead_code)]
@@ -1026,10 +1030,12 @@ pub struct StudioApp {
     dock_tab: DockTab,
     show_dock: bool,
     search_query: String,
+    search_focus_requested: bool,
     show_hierarchy: bool,
     show_search: bool,
     pointer_mm: Option<Point>,
     schematic_drag: Option<SchematicDrag>,
+    schematic_box_select: Option<(Point, Point)>,
 }
 
 impl StudioApp {
@@ -1068,6 +1074,9 @@ impl StudioApp {
             schematic_reference_input: String::new(),
             schematic_value_input: String::new(),
             schematic_footprint_input: String::new(),
+            schematic_custom_fields: Vec::new(),
+            schematic_new_field_name: String::new(),
+            schematic_new_field_value: String::new(),
             schematic_label_input: "NET".to_string(),
             path_input: String::new(),
             viewport: Viewport::new(),
@@ -1095,10 +1104,12 @@ impl StudioApp {
             dock_tab: DockTab::Properties,
             show_dock: true,
             search_query: String::new(),
+            search_focus_requested: false,
             show_hierarchy: true,
             show_search: false,
             pointer_mm: None,
             schematic_drag: None,
+            schematic_box_select: None,
         };
         app.sync_board_workspace();
         if let Some(path) = initial_path {
@@ -1885,12 +1896,29 @@ impl StudioApp {
         }
 
         if self.mode == StudioMode::Schematic && !typing && self.file_dialog.is_none() {
-            let (hierarchy, search, unselect_all, global_label_shortcut) = ctx.input_mut(|input| {
+            let (
+                hierarchy,
+                search,
+                find,
+                unselect_all,
+                global_label_shortcut,
+                select_all,
+                copy,
+                cut,
+                paste,
+                duplicate,
+            ) = ctx.input_mut(|input| {
                 (
                     input.consume_key(command, egui::Key::H),
                     input.consume_key(command, egui::Key::G),
+                    input.consume_key(command, egui::Key::F),
                     input.consume_key(command_shift, egui::Key::A),
                     input.consume_key(command, egui::Key::L),
+                    input.consume_key(command, egui::Key::A),
+                    input.consume_key(command, egui::Key::C),
+                    input.consume_key(command, egui::Key::X),
+                    input.consume_key(command, egui::Key::V),
+                    input.consume_key(command, egui::Key::D),
                 )
             });
             if hierarchy {
@@ -1898,6 +1926,9 @@ impl StudioApp {
             }
             if search {
                 self.toggle_schematic_panel(SchematicPanel::Search);
+            }
+            if find {
+                self.run_schematic_action(SchematicAction::Find);
             }
             if unselect_all {
                 if let Some(document) = self.schematic.as_mut() {
@@ -1908,6 +1939,21 @@ impl StudioApp {
             }
             if global_label_shortcut {
                 self.set_schematic_tool(SchematicTool::GlobalLabel);
+            }
+            if select_all {
+                self.run_schematic_menu_command(SchematicMenuCommand::SelectAll, ctx);
+            }
+            if copy {
+                self.copy_schematic_selection();
+            }
+            if cut {
+                self.cut_schematic_selection();
+            }
+            if paste {
+                self.paste_schematic_clipboard();
+            }
+            if duplicate {
+                self.duplicate_schematic_selection();
             }
             let (edit_value, wire, junction, no_connect, local_label, delete) =
                 ctx.input(|input| {
@@ -1936,7 +1982,7 @@ impl StudioApp {
                 self.set_schematic_tool(SchematicTool::LocalLabel);
             }
             if delete
-                && self.schematic.as_ref().is_some_and(|document| document.selection().is_some())
+                && self.schematic.as_ref().is_some_and(|document| document.selection_count() > 0)
             {
                 self.delete_schematic_selection();
             }
@@ -1956,7 +2002,7 @@ impl StudioApp {
                     )
                 });
             let has_selection =
-                self.schematic.as_ref().is_some_and(|document| document.selection().is_some());
+                self.schematic.as_ref().is_some_and(|document| document.selection_count() > 0);
             if has_selection {
                 if up {
                     self.move_schematic_selection(Point::new(0.0, -WIRE_GRID));
@@ -2041,6 +2087,9 @@ impl StudioApp {
             } else if self.schematic_drag.take().is_some() {
                 self.schematic_notice = Notice::info("Schematic drag cancelled.");
                 ctx.request_repaint();
+            } else if self.schematic_box_select.take().is_some() {
+                self.schematic_notice = Notice::info("Rectangle selection cancelled.");
+                ctx.request_repaint();
             } else if self.mode == StudioMode::Schematic
                 && self.schematic.as_ref().is_some_and(|doc| doc.pending_start().is_some())
             {
@@ -2053,7 +2102,7 @@ impl StudioApp {
             {
                 self.set_schematic_tool(SchematicTool::Select);
             } else if self.mode == StudioMode::Schematic
-                && self.schematic.as_ref().is_some_and(|document| document.selection().is_some())
+                && self.schematic.as_ref().is_some_and(|document| document.selection_count() > 0)
             {
                 if let Some(document) = self.schematic.as_mut() {
                     document.clear_selection();
@@ -2129,10 +2178,14 @@ impl StudioApp {
 
     fn clear_schematic_property_editor(&mut self) {
         self.schematic_drag = None;
+        self.schematic_box_select = None;
         self.schematic_property_component = None;
         self.schematic_reference_input.clear();
         self.schematic_value_input.clear();
         self.schematic_footprint_input.clear();
+        self.schematic_custom_fields.clear();
+        self.schematic_new_field_name.clear();
+        self.schematic_new_field_value.clear();
     }
 
     fn sync_schematic_property_editor(&mut self) {
@@ -2150,20 +2203,50 @@ impl StudioApp {
                     .find(|property| property.name == "Footprint")
                     .map(|property| property.value.clone())
                     .unwrap_or_default();
-                (component.id, component.reference_designator.clone(), value, footprint)
+                let custom = component
+                    .properties
+                    .iter()
+                    .filter(|property| {
+                        !matches!(property.name.as_str(), "Reference" | "Value" | "Footprint")
+                    })
+                    .map(|property| (property.name.clone(), property.value.clone()))
+                    .collect::<Vec<_>>();
+                (component.id, component.reference_designator.clone(), value, footprint, custom)
             })
         });
         match fields {
-            Some((id, reference, value, footprint)) => {
+            Some((id, reference, value, footprint, custom)) => {
                 if self.schematic_property_component != Some(id) {
                     self.schematic_property_component = Some(id);
                     self.schematic_reference_input = reference;
                     self.schematic_value_input = value;
                     self.schematic_footprint_input = footprint;
+                    self.schematic_custom_fields = custom;
+                    self.schematic_new_field_name.clear();
+                    self.schematic_new_field_value.clear();
                 }
             }
             None => self.clear_schematic_property_editor(),
         }
+    }
+
+    fn set_schematic_line_mode(&mut self, mode: WireLineMode) {
+        if let Some(document) = self.schematic.as_mut() {
+            document.set_line_mode(mode);
+        }
+        self.schematic_notice = Notice::info(format!("Line mode: {}.", mode.label()));
+    }
+
+    fn annotate_schematic(&mut self) {
+        let result = self.schematic.as_mut().map(SchematicDocument::annotate);
+        self.schematic_notice = match result {
+            Some(Ok(0)) => Notice::info("No unannotated or duplicate references found."),
+            Some(Ok(count)) => Notice::info(format!("Annotated {count} reference(s).")),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        self.schematic_property_component = None;
+        self.sync_schematic_property_editor();
     }
 
     fn set_schematic_tool(&mut self, tool: SchematicTool) {
@@ -2278,28 +2361,62 @@ impl StudioApp {
                 )
             })
             .unwrap_or((false, false, false));
-        if !has_reference && !has_value && !has_footprint {
+        let mut edits = Vec::new();
+        if has_reference {
+            edits.push(("Reference".to_string(), self.schematic_reference_input.clone()));
+        }
+        if has_value {
+            edits.push(("Value".to_string(), self.schematic_value_input.clone()));
+        }
+        if has_footprint {
+            edits.push(("Footprint".to_string(), self.schematic_footprint_input.clone()));
+        }
+        edits.extend(self.schematic_custom_fields.iter().cloned());
+        let new_name = self.schematic_new_field_name.trim().to_string();
+        if !new_name.is_empty() {
+            edits.push((new_name, self.schematic_new_field_value.clone()));
+        }
+        if edits.is_empty() {
             self.schematic_notice = Notice::error(
-                "The selected component has no existing Reference, Value or Footprint field to edit.",
+                "The selected component has no editable fields. Enter a field name to add one.",
             );
             return;
         }
-        let reference = has_reference.then_some(self.schematic_reference_input.clone());
-        let value = has_value.then_some(self.schematic_value_input.clone());
-        let footprint = has_footprint.then_some(self.schematic_footprint_input.clone());
-        let result = self.schematic.as_mut().map(|document| {
-            document.set_selected_component_properties(
-                reference.as_deref(),
-                value.as_deref(),
-                footprint.as_deref(),
-            )
-        });
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.set_selected_component_field_edits(&edits));
+        match result {
+            Some(Ok(true)) => {
+                self.schematic_new_field_name.clear();
+                self.schematic_new_field_value.clear();
+                self.schematic_notice = Notice::info("Updated component fields in one edit.");
+                self.schematic_property_component = None;
+                self.sync_schematic_property_editor();
+            }
+            Some(Ok(false)) => {
+                self.schematic_new_field_name.clear();
+                self.schematic_new_field_value.clear();
+                self.schematic_notice = Notice::info("No component field changes to apply.");
+                self.schematic_property_component = None;
+                self.sync_schematic_property_editor();
+            }
+            Some(Err(error)) => self.schematic_notice = Notice::error(error.to_string()),
+            None => self.schematic_notice = Notice::error("No schematic is open."),
+        }
+    }
+
+    fn remove_schematic_custom_field(&mut self, name: &str) {
+        let result =
+            self.schematic.as_mut().map(|document| document.remove_selected_component_field(name));
         self.schematic_notice = match result {
-            Some(Ok(true)) => Notice::info("Updated component Reference/Value/Footprint fields."),
-            Some(Ok(false)) => Notice::info("No component field changes to apply."),
+            Some(Ok(true)) => Notice::info(format!("Removed the field {name}.")),
+            Some(Ok(false)) => Notice::info("The field was not removed."),
             Some(Err(error)) => Notice::error(error.to_string()),
             None => Notice::error("No schematic is open."),
         };
+        self.schematic_property_component = None;
+        self.sync_schematic_property_editor();
     }
 
     fn select_schematic_label(&mut self, id: Uuid) {
@@ -2313,17 +2430,58 @@ impl StudioApp {
     }
 
     fn delete_schematic_selection(&mut self) {
-        let result = self.schematic.as_mut().map(SchematicDocument::delete_selected);
+        let result = self.schematic.as_mut().map(SchematicDocument::delete_selection_set);
         self.schematic_notice = match result {
-            Some(Ok(SchematicSelection::Wire(_))) => Notice::info("Deleted the selected wire."),
-            Some(Ok(SchematicSelection::Component(_))) => {
-                Notice::info("Deleted the selected component.")
+            Some(Ok(removed)) => {
+                Notice::info(format!("Deleted {} selected schematic object(s).", removed.len()))
             }
-            Some(Ok(
-                SchematicSelection::Junction(_)
-                | SchematicSelection::NoConnect(_)
-                | SchematicSelection::Label(_),
-            )) => Notice::info("Deleted the selected schematic object."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        self.clear_schematic_property_editor();
+    }
+
+    fn copy_schematic_selection(&mut self) {
+        let result = self.schematic.as_mut().map(SchematicDocument::copy_selection);
+        self.schematic_notice = match result {
+            Some(Ok(count)) => Notice::info(format!("Copied {count} schematic object(s).")),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn cut_schematic_selection(&mut self) {
+        let result = self.schematic.as_mut().map(SchematicDocument::cut_selection);
+        self.schematic_notice = match result {
+            Some(Ok(count)) => Notice::info(format!("Cut {count} schematic object(s).")),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        self.clear_schematic_property_editor();
+    }
+
+    fn paste_schematic_clipboard(&mut self) {
+        let offset = match (
+            self.pointer_mm,
+            self.schematic.as_ref().and_then(SchematicDocument::clipboard_origin),
+        ) {
+            (Some(pointer), Some(origin)) => Point::new(pointer.x - origin.x, pointer.y - origin.y),
+            _ => PASTE_OFFSET,
+        };
+        let result = self.schematic.as_mut().map(|document| document.paste_clipboard(offset));
+        self.schematic_notice = match result {
+            Some(Ok(count)) => Notice::info(format!("Pasted {count} schematic object(s).")),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        self.clear_schematic_property_editor();
+    }
+
+    fn duplicate_schematic_selection(&mut self) {
+        let result =
+            self.schematic.as_mut().map(|document| document.duplicate_selection(PASTE_OFFSET));
+        self.schematic_notice = match result {
+            Some(Ok(count)) => Notice::info(format!("Duplicated {count} schematic object(s).")),
             Some(Err(error)) => Notice::error(error.to_string()),
             None => Notice::error("No schematic is open."),
         };
@@ -2340,20 +2498,25 @@ impl StudioApp {
             let Some(document) = self.schematic.as_ref() else {
                 return false;
             };
-            if document.tool() != SchematicTool::Select {
+            if document.tool() != SchematicTool::Select || document.selections().is_empty() {
                 return false;
             }
-            let Some(selection) = document.selection() else {
-                return false;
-            };
             let local = pointer - rect.min;
             let [x, y] = transform.screen_to_schematic(local.x as f64, local.y as f64);
             let start = Point::new(x, y);
             let tolerance = 6.0 / transform.scale();
-            if !document.selection_hit_at(selection, start, tolerance) {
+            if !document
+                .selections()
+                .iter()
+                .any(|selection| document.selection_hit_at(*selection, start, tolerance))
+            {
                 return false;
             }
-            SchematicDrag { selection, start, delta: Point::new(0.0, 0.0) }
+            SchematicDrag {
+                selections: document.selections().to_vec(),
+                start,
+                delta: Point::new(0.0, 0.0),
+            }
         };
         self.schematic_drag = Some(drag);
         true
@@ -2547,9 +2710,13 @@ impl StudioApp {
             return false;
         }
         let has_selection =
-            self.schematic.as_ref().is_some_and(|document| document.selection().is_some());
+            self.schematic.as_ref().is_some_and(|document| document.selection_count() > 0);
         match command {
-            SchematicMenuCommand::Delete | SchematicMenuCommand::UnselectAll => has_selection,
+            SchematicMenuCommand::Cut
+            | SchematicMenuCommand::Copy
+            | SchematicMenuCommand::Delete
+            | SchematicMenuCommand::UnselectAll
+            | SchematicMenuCommand::ZoomToSelectedObjects => has_selection,
             _ => true,
         }
     }
@@ -2558,13 +2725,31 @@ impl StudioApp {
         match command {
             SchematicMenuCommand::SaveAs => self.open_save_schematic_dialog(),
             SchematicMenuCommand::Quit => self.request_quit(ctx),
+            SchematicMenuCommand::Cut => self.cut_schematic_selection(),
+            SchematicMenuCommand::Copy => self.copy_schematic_selection(),
             SchematicMenuCommand::Delete => self.delete_schematic_selection(),
+            SchematicMenuCommand::SelectAll => {
+                let count = self.schematic.as_mut().map(SchematicDocument::select_all).unwrap_or(0);
+                self.schematic_property_component = None;
+                self.sync_schematic_property_editor();
+                self.schematic_notice =
+                    Notice::info(format!("Selected {count} schematic object(s)."));
+            }
             SchematicMenuCommand::UnselectAll => {
                 if let Some(document) = self.schematic.as_mut() {
                     document.clear_selection();
                 }
                 self.clear_schematic_property_editor();
                 self.schematic_notice = Notice::info("Schematic selection cleared.");
+            }
+            SchematicMenuCommand::ZoomToSelectedObjects => {
+                let zoomed =
+                    self.schematic.as_mut().is_some_and(SchematicDocument::zoom_to_selection);
+                self.schematic_notice = if zoomed {
+                    Notice::info("Zoomed to the selected schematic objects.")
+                } else {
+                    Notice::error("Select one or more schematic objects to zoom.")
+                };
             }
             SchematicMenuCommand::SwitchToProjectManager => self.show_launcher(),
             SchematicMenuCommand::About => self.show_about = true,
@@ -2604,7 +2789,12 @@ impl StudioApp {
                     self.dock_tab = DockTab::Properties;
                 }
             }
-            SchematicPanel::Search => self.show_search = !self.show_search,
+            SchematicPanel::Search => {
+                self.show_search = !self.show_search;
+                if !self.show_search {
+                    self.search_focus_requested = false;
+                }
+            }
             SchematicPanel::HierarchyNavigator => self.show_hierarchy = !self.show_hierarchy,
             SchematicPanel::VersionControl
             | SchematicPanel::NetNavigator
@@ -2654,12 +2844,25 @@ impl StudioApp {
             | SchematicAction::Properties
             | SchematicAction::EditValue
             | SchematicAction::Finish
+            | SchematicAction::AnnotateSchematic
+            | SchematicAction::Find
+            | SchematicAction::LineModeFree
+            | SchematicAction::LineMode90
+            | SchematicAction::LineMode45
             | SchematicAction::Refresh => true,
+            SchematicAction::Paste => {
+                self.schematic.as_ref().is_some_and(SchematicDocument::has_clipboard)
+            }
             SchematicAction::RotateCounterclockwise
             | SchematicAction::RotateClockwise
             | SchematicAction::MirrorVertically
             | SchematicAction::MirrorHorizontally => {
-                self.schematic.as_ref().and_then(SchematicDocument::selected_component).is_some()
+                self.schematic.as_ref().is_some_and(|document| {
+                    document
+                        .selections()
+                        .iter()
+                        .any(|selection| matches!(selection, SchematicSelection::Component(_)))
+                })
             }
             _ => meta.supported,
         }
@@ -2668,11 +2871,18 @@ impl StudioApp {
     fn schematic_action_selected(&self, action: SchematicAction) -> bool {
         let tool =
             self.schematic.as_ref().map(SchematicDocument::tool).unwrap_or(SchematicTool::Select);
+        let selection_mode = self
+            .schematic
+            .as_ref()
+            .map(SchematicDocument::selection_mode)
+            .unwrap_or(SchematicSelectionMode::Cursor);
         match action {
             SchematicAction::ShowGrid => self.grid.visible,
             SchematicAction::Properties => self.show_dock && self.dock_tab == DockTab::Properties,
             SchematicAction::HierarchyNavigator => self.show_hierarchy,
-            SchematicAction::RectangleSelection => tool == SchematicTool::Select,
+            SchematicAction::RectangleSelection => {
+                tool == SchematicTool::Select && selection_mode == SchematicSelectionMode::Rectangle
+            }
             SchematicAction::DrawWires => tool == SchematicTool::Wire,
             SchematicAction::PlaceJunctions => tool == SchematicTool::Junction,
             SchematicAction::PlaceNoConnectFlags => tool == SchematicTool::NoConnect,
@@ -2680,6 +2890,15 @@ impl StudioApp {
             SchematicAction::PlaceGlobalLabels => tool == SchematicTool::GlobalLabel,
             SchematicAction::Millimeters => self.units == Units::Millimetres,
             SchematicAction::Mils => self.units == Units::Mils,
+            SchematicAction::LineModeFree => {
+                self.schematic.as_ref().is_some_and(|d| d.line_mode() == WireLineMode::Free)
+            }
+            SchematicAction::LineMode90 => {
+                self.schematic.as_ref().is_some_and(|d| d.line_mode() == WireLineMode::Orthogonal)
+            }
+            SchematicAction::LineMode45 => {
+                self.schematic.as_ref().is_some_and(|d| d.line_mode() == WireLineMode::Diagonal45)
+            }
             _ => false,
         }
     }
@@ -2704,10 +2923,56 @@ impl StudioApp {
             SchematicAction::ZoomIn => self.zoom_active(SCHEMATIC_ZOOM_STEP),
             SchematicAction::ZoomOut => self.zoom_active(1.0 / SCHEMATIC_ZOOM_STEP),
             SchematicAction::ZoomToFit | SchematicAction::ZoomToAllObjects => self.fit_active(),
+            SchematicAction::Find => {
+                if self.schematic.is_some() {
+                    self.show_search = true;
+                    self.search_focus_requested = true;
+                    self.schematic_notice =
+                        Notice::info("Search pane opened. Type to filter symbols and labels.");
+                } else {
+                    self.schematic_notice = Notice::error("No schematic is open.");
+                }
+            }
+            SchematicAction::LineModeFree => self.set_schematic_line_mode(WireLineMode::Free),
+            SchematicAction::LineMode90 => self.set_schematic_line_mode(WireLineMode::Orthogonal),
+            SchematicAction::LineMode45 => self.set_schematic_line_mode(WireLineMode::Diagonal45),
+            SchematicAction::AnnotateSchematic => self.annotate_schematic(),
             SchematicAction::ShowGrid => self.grid.visible = !self.grid.visible,
             SchematicAction::Millimeters => self.units = Units::Millimetres,
             SchematicAction::Mils => self.units = Units::Mils,
-            SchematicAction::RectangleSelection => self.set_schematic_tool(SchematicTool::Select),
+            SchematicAction::RectangleSelection => {
+                let switched_tool = self
+                    .schematic
+                    .as_ref()
+                    .is_some_and(|document| document.tool() != SchematicTool::Select);
+                if switched_tool {
+                    if let Some(document) = self.schematic.as_mut() {
+                        document.set_tool(SchematicTool::Select);
+                    }
+                    self.clear_schematic_property_editor();
+                }
+                let next =
+                    self.schematic.as_ref().map(SchematicDocument::selection_mode).map(|mode| {
+                        if mode == SchematicSelectionMode::Rectangle {
+                            SchematicSelectionMode::Cursor
+                        } else {
+                            SchematicSelectionMode::Rectangle
+                        }
+                    });
+                if let (Some(document), Some(next)) = (self.schematic.as_mut(), next) {
+                    document.set_selection_mode(next);
+                }
+                if let Some(next) = next {
+                    self.schematic_notice = Notice::info(
+                        if next == SchematicSelectionMode::Rectangle {
+                            "Rectangle selection enabled: drag empty canvas to select enclosed objects."
+                        } else {
+                            "Cursor selection enabled: drag empty canvas to pan."
+                        },
+                    );
+                }
+            }
+            SchematicAction::Paste => self.paste_schematic_clipboard(),
             SchematicAction::DrawWires => self.set_schematic_tool(SchematicTool::Wire),
             SchematicAction::PlaceJunctions => self.set_schematic_tool(SchematicTool::Junction),
             SchematicAction::PlaceNoConnectFlags => {
@@ -3281,6 +3546,30 @@ impl StudioApp {
 
     fn schematic_selection_editor(&mut self, ui: &mut egui::Ui) {
         self.sync_schematic_property_editor();
+        let count = self.schematic.as_ref().map(SchematicDocument::selection_count).unwrap_or(0);
+        if count > 1 {
+            ui.heading(format!("{count} selected objects"));
+            ui.label(
+                RichText::new("Drag any selected object to move the set by one grid step or freely with Shift. Arrow keys nudge all selected objects.")
+                    .weak()
+                    .small(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Copy (Ctrl+C)").clicked() {
+                    self.copy_schematic_selection();
+                }
+                if ui.button("Cut (Ctrl+X)").clicked() {
+                    self.cut_schematic_selection();
+                }
+                if ui.button("Duplicate (Ctrl+D)").clicked() {
+                    self.duplicate_schematic_selection();
+                }
+                if ui.button("Delete (Del)").clicked() {
+                    self.delete_schematic_selection();
+                }
+            });
+            return;
+        }
         let selection = self.schematic.as_ref().and_then(SchematicDocument::selection);
         match selection {
             None => {
@@ -3390,18 +3679,48 @@ impl StudioApp {
                         || footprint_response
                             .as_ref()
                             .is_some_and(|response| response.has_focus() || response.lost_focus()));
-                if ui
-                    .add_enabled(
-                        has_reference || has_value || has_footprint,
-                        egui::Button::new("Apply fields"),
-                    )
-                    .clicked()
-                    || enter_apply
-                {
+                ui.separator();
+                ui.label(RichText::new("Custom fields").strong());
+                let mut remove_field = None;
+                for (name, value) in self.schematic_custom_fields.iter_mut() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name.as_str()).small());
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .hint_text("Value")
+                                .desired_width(105.0),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            remove_field = Some(name.clone());
+                        }
+                    });
+                }
+                if self.schematic_custom_fields.is_empty() {
+                    ui.label(RichText::new("No custom fields yet.").weak().small());
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schematic_new_field_name)
+                            .hint_text("Field name")
+                            .desired_width(90.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schematic_new_field_value)
+                            .hint_text("Value")
+                            .desired_width(90.0),
+                    );
+                });
+                if let Some(name) = remove_field {
+                    self.remove_schematic_custom_field(&name);
+                    return;
+                }
+                if ui.button("Apply fields").clicked() || enter_apply {
                     self.apply_schematic_fields();
                 }
                 ui.label(
-                    RichText::new("Apply updates all fields in one undoable edit.").weak().small(),
+                    RichText::new("Apply updates all core and custom fields in one undoable edit. Enter a new field name to add it.")
+                        .weak()
+                        .small(),
                 );
             }
             Some(
@@ -4145,11 +4464,16 @@ impl StudioApp {
             ui.label(RichText::new("No schematic open.").weak().small());
             return;
         }
-        ui.add(
+        let response = ui.add(
             egui::TextEdit::singleline(&mut self.search_query)
                 .hint_text("Filter symbols and labels")
                 .desired_width(f32::INFINITY),
         );
+        if self.search_focus_requested {
+            self.search_focus_requested = false;
+            response.request_focus();
+        }
+        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let hits = self
             .schematic
             .as_ref()
@@ -4161,7 +4485,7 @@ impl StudioApp {
                 .small(),
         );
         ui.separator();
-        let mut request = None;
+        let mut request = if enter { hits.first().map(|hit| (hit.kind, hit.id)) } else { None };
         for hit in hits.iter().take(MAX_SEARCH_RESULTS) {
             if ui.selectable_label(false, RichText::new(&hit.description).small()).clicked() {
                 request = Some((hit.kind, hit.id));
@@ -4181,6 +4505,9 @@ impl StudioApp {
             match kind {
                 SchematicSearchKind::Component => self.select_schematic_component(id),
                 SchematicSearchKind::Label => self.select_schematic_label(id),
+            }
+            if let Some(document) = self.schematic.as_mut() {
+                document.center_on_selection();
             }
         }
     }
@@ -4452,10 +4779,21 @@ impl StudioApp {
                 .as_ref()
                 .map(SchematicDocument::tool)
                 .unwrap_or(SchematicTool::Select);
+            let selection_mode = self
+                .schematic
+                .as_ref()
+                .map(SchematicDocument::selection_mode)
+                .unwrap_or(SchematicSelectionMode::Cursor);
             let cursor = if self.schematic_drag.is_some() {
                 egui::CursorIcon::Grabbing
             } else if schematic_tool == SchematicTool::Select {
-                egui::CursorIcon::Grab
+                if selection_mode == SchematicSelectionMode::Rectangle
+                    || self.schematic_box_select.is_some()
+                {
+                    egui::CursorIcon::Crosshair
+                } else {
+                    egui::CursorIcon::Grab
+                }
             } else {
                 egui::CursorIcon::Crosshair
             };
@@ -4475,7 +4813,14 @@ impl StudioApp {
                         .input(|input| input.pointer.press_origin())
                         .or_else(|| response.interact_pointer_pos());
                     if let (Some(transform), Some(start)) = (transform, start) {
-                        self.begin_schematic_drag(&transform, start, rect);
+                        if !self.begin_schematic_drag(&transform, start, rect)
+                            && selection_mode == SchematicSelectionMode::Rectangle
+                        {
+                            let local = start - rect.min;
+                            let [x, y] =
+                                transform.screen_to_schematic(local.x as f64, local.y as f64);
+                            self.schematic_box_select = Some((Point::new(x, y), Point::new(x, y)));
+                        }
                     }
                 }
                 if self.schematic_drag.is_some() {
@@ -4496,12 +4841,41 @@ impl StudioApp {
                         }
                     }
                 }
+                if self.schematic_box_select.is_some() {
+                    let pointer = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+                    if let (Some(transform), Some(pointer)) = (transform, pointer) {
+                        let local = pointer - rect.min;
+                        let [x, y] =
+                            transform.screen_to_schematic(local.x as f64, local.y as f64);
+                        if let Some((_, end)) = self.schematic_box_select.as_mut() {
+                            *end = Point::new(x, y);
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let Some((start, end)) = self.schematic_box_select.take() {
+                            let count = self
+                                .schematic
+                                .as_mut()
+                                .map(|document| document.select_in_rect(start, end))
+                                .unwrap_or(0);
+                            self.schematic_property_component = None;
+                            self.sync_schematic_property_editor();
+                            self.schematic_notice = Notice::info(format!(
+                                "Selected {count} object(s) inside the rectangle."
+                            ));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
             }
 
             if response.dragged_by(egui::PointerButton::Middle)
                 || (schematic_tool == SchematicTool::Select
                     && response.dragged_by(egui::PointerButton::Primary)
-                    && self.schematic_drag.is_none())
+                    && self.schematic_drag.is_none()
+                    && self.schematic_box_select.is_none())
             {
                 let delta = ui.input(|input| input.pointer.delta());
                 if let Some(transform) = transform {
@@ -4555,8 +4929,10 @@ impl StudioApp {
                 self.pointer_mm = Some(Point::new(x, y));
             }
 
-            let drag_preview =
-                self.schematic_drag.map(|drag| (drag.selection, drag.delta));
+            let drag_preview = self
+                .schematic_drag
+                .as_ref()
+                .map(|drag| (drag.selections.clone(), drag.delta));
             match (&self.schematic, transform) {
                 (Some(document), Some(transform)) => {
                     draw_schematic(
@@ -4565,7 +4941,9 @@ impl StudioApp {
                         transform,
                         document,
                         self.grid.visible,
-                        drag_preview,
+                        drag_preview
+                            .as_ref()
+                            .map(|(selections, delta)| (selections.as_slice(), *delta)),
                     );
                 }
                 _ => {
@@ -4577,6 +4955,25 @@ impl StudioApp {
                         ui.visuals().weak_text_color(),
                     );
                 }
+            }
+
+            if let (Some((start, end)), Some(transform)) = (self.schematic_box_select, transform) {
+                let map = |point: Point| {
+                    let [x, y] = transform.schematic_to_screen(point.x, point.y);
+                    rect.min + egui::vec2(x as f32, y as f32)
+                };
+                let box_rect = egui::Rect::from_two_pos(map(start), map(end));
+                ui.painter().rect_filled(
+                    box_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(58, 150, 221, 36),
+                );
+                ui.painter().rect_stroke(
+                    box_rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
             }
 
             if let (Some(document), Some(transform)) = (self.schematic.as_ref(), transform) {
@@ -4609,7 +5006,7 @@ impl StudioApp {
                             local.y as f64,
                         );
                         let snap_to_grid = !ui.input(|input| input.modifiers.shift);
-                        if let Ok(end_point) = document.resolve_wire_point(
+                        if let Ok(end_point) = document.resolve_wire_preview(
                             Point::new(hover_x, hover_y),
                             snap_to_grid,
                         ) {
@@ -4639,31 +5036,51 @@ impl StudioApp {
                     let [x, y] = transform
                         .screen_to_schematic(local.x as f64, local.y as f64);
                     let mut placement = None;
+                    let additive = ui.input(|input| {
+                        input.modifiers.shift || input.modifiers.command
+                    });
+                    let mut refresh_editor = false;
                     if let Some(document) = self.schematic.as_mut() {
                         match document.tool() {
                             SchematicTool::Select => {
-                                let selected = document.select_at(
-                                    Point::new(x, y),
-                                    6.0 / transform.scale(),
-                                );
-                                let text = match selected {
-                                    Some(SchematicSelection::Component(_)) => document
-                                        .selected_component()
-                                        .map(|component| {
-                                            format!("Selected {}.", component.reference_designator)
-                                        })
-                                        .unwrap_or_else(|| "Selected component.".to_string()),
-                                    Some(SchematicSelection::Wire(id)) => {
-                                        format!("Selected wire {}.", &id.simple().to_string()[..8])
+                                let tolerance = 6.0 / transform.scale();
+                                let point = Point::new(x, y);
+                                let selected = if additive {
+                                    document.select_at_additive(point, tolerance)
+                                } else {
+                                    document.select_at(point, tolerance)
+                                };
+                                let count = document.selection_count();
+                                let text = if selected.is_none() && additive {
+                                    "Schematic selection unchanged.".to_string()
+                                } else if count == 0 {
+                                    "Schematic selection cleared.".to_string()
+                                } else if count > 1 {
+                                    format!("Selected {count} schematic objects.")
+                                } else {
+                                    match selected {
+                                        Some(SchematicSelection::Component(_)) => document
+                                            .selected_component()
+                                            .map(|component| {
+                                                format!("Selected {}.", component.reference_designator)
+                                            })
+                                            .unwrap_or_else(|| "Selected component.".to_string()),
+                                        Some(SchematicSelection::Wire(id)) => {
+                                            format!(
+                                                "Selected wire {}.",
+                                                &id.simple().to_string()[..8]
+                                            )
+                                        }
+                                        Some(
+                                            SchematicSelection::Junction(_)
+                                            | SchematicSelection::NoConnect(_)
+                                            | SchematicSelection::Label(_),
+                                        ) => "Selected schematic object.".to_string(),
+                                        None => "Schematic selection cleared.".to_string(),
                                     }
-                                    Some(
-                                        SchematicSelection::Junction(_)
-                                        | SchematicSelection::NoConnect(_)
-                                        | SchematicSelection::Label(_),
-                                    ) => "Selected schematic object.".to_string(),
-                                    None => "Schematic selection cleared.".to_string(),
                                 };
                                 self.schematic_notice = Notice::info(text);
+                                refresh_editor = true;
                                 ctx.request_repaint();
                             }
                             SchematicTool::Wire => {
@@ -4696,6 +5113,10 @@ impl StudioApp {
                                 placement = Some(Point::new(x, y));
                             }
                         }
+                    }
+                    if refresh_editor {
+                        self.schematic_property_component = None;
+                        self.sync_schematic_property_editor();
                     }
                     if let Some(point) = placement {
                         self.place_schematic_at(point);
@@ -5173,6 +5594,51 @@ fn draw_pin_decoration(
     }
 }
 
+/// Rotate a schematic-space vector counter-clockwise, matching KiCad's `RotatePoint`.
+fn rotate_schematic_vector(vector: Point, degrees: f64) -> Point {
+    let radians = degrees.to_radians();
+    let (sin, cos) = radians.sin_cos();
+    Point::new(vector.x * cos + vector.y * sin, vector.y * cos - vector.x * sin)
+}
+
+fn effective_property_rotation(
+    symbol: &core::component::ComponentPlacement,
+    stored_rotation: f64,
+) -> f64 {
+    let mut angle = stored_rotation.rem_euclid(180.0);
+    if symbol.swaps_field_orientation() {
+        angle = if angle < 45.0 { 90.0 } else { 0.0 };
+    }
+    if angle >= 45.0 { 90.0 } else { 0.0 }
+}
+
+/// KiCad flips field justification when the symbol transform reverses that axis.
+fn property_axis_flipped(
+    symbol: &core::component::ComponentPlacement,
+    stored_rotation: f64,
+    draw_rotation: f64,
+    axis: Point,
+) -> bool {
+    let mut placed = rotate_schematic_vector(axis, stored_rotation);
+    if let Some(transformed) = symbol.transform_vector(placed) {
+        placed = transformed;
+    }
+    let drawn = if draw_rotation.rem_euclid(180.0) >= 45.0 {
+        rotate_schematic_vector(axis, 90.0)
+    } else {
+        axis
+    };
+    placed.x * drawn.x + placed.y * drawn.y < 0.0
+}
+
+fn flip_alignment(alignment: egui::Align) -> egui::Align {
+    match alignment {
+        egui::Align::Min => egui::Align::Max,
+        egui::Align::Max => egui::Align::Min,
+        egui::Align::Center => egui::Align::Center,
+    }
+}
+
 fn draw_symbol_component(
     painter: &egui::Painter,
     origin: egui::Pos2,
@@ -5402,24 +5868,44 @@ fn draw_symbol_component(
         let Some(placement) = component.property_placements.iter().find(|p| p.name == name) else {
             return false;
         };
-        let align = egui::Align2([
-            if placement.justify_left {
-                egui::Align::Min
-            } else if placement.justify_right {
-                egui::Align::Max
-            } else {
-                egui::Align::Center
-            },
-            if placement.justify_top {
-                egui::Align::Min
-            } else if placement.justify_bottom {
-                egui::Align::Max
-            } else {
-                egui::Align::Center
-            },
-        ]);
+        let draw_rotation = effective_property_rotation(&component.placement, placement.rotation);
+        let mut horizontal = if placement.justify_left {
+            egui::Align::Min
+        } else if placement.justify_right {
+            egui::Align::Max
+        } else {
+            egui::Align::Center
+        };
+        let mut vertical = if placement.justify_top {
+            egui::Align::Min
+        } else if placement.justify_bottom {
+            egui::Align::Max
+        } else {
+            egui::Align::Center
+        };
+        if horizontal != egui::Align::Center
+            && property_axis_flipped(
+                &component.placement,
+                placement.rotation,
+                draw_rotation,
+                Point::new(1.0, 0.0),
+            )
+        {
+            horizontal = flip_alignment(horizontal);
+        }
+        if vertical != egui::Align::Center
+            && property_axis_flipped(
+                &component.placement,
+                placement.rotation,
+                draw_rotation,
+                Point::new(0.0, 1.0),
+            )
+        {
+            vertical = flip_alignment(vertical);
+        }
+        let align = egui::Align2([horizontal, vertical]);
         let font = crate::schematic_canvas::text_size(transform, placement.font_size);
-        let angle = -placement.rotation.to_radians() as f32;
+        let angle = -draw_rotation.to_radians() as f32;
         draw_anchored_text(painter, map(placement.position), align, angle, text, font, color);
         true
     };
@@ -5463,7 +5949,7 @@ fn draw_schematic(
     transform: SchematicTransform,
     document: &SchematicDocument,
     grid_visible: bool,
-    preview: Option<(SchematicSelection, Point)>,
+    preview: Option<(&[SchematicSelection], Point)>,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     let map = |x: f64, y: f64| {
@@ -5473,11 +5959,11 @@ fn draw_schematic(
     let map_point = |point: Point, offset: Point| map(point.x + offset.x, point.y + offset.y);
     let preview_offset = |selection: SchematicSelection| {
         preview
-            .filter(|(target, _)| *target == selection)
+            .filter(|(targets, _)| targets.contains(&selection))
             .map_or_else(|| Point::new(0.0, 0.0), |(_, delta)| delta)
     };
     let data = document.data();
-    let selection = document.selection();
+    let selections = document.selections();
     let selection_color = Color32::from_rgb(255, 215, 90);
 
     painter.rect_filled(rect, 0.0, theme::schematic::BACKGROUND);
@@ -5539,7 +6025,7 @@ fn draw_schematic(
     }
 
     for component in &data.components {
-        let selected = selection == Some(SchematicSelection::Component(component.id));
+        let selected = selections.contains(&SchematicSelection::Component(component.id));
         let offset = preview_offset(SchematicSelection::Component(component.id));
         let symbol = resolve_schematic_symbol(data, component);
         if let Some(symbol) = symbol {
@@ -5609,7 +6095,7 @@ fn draw_schematic(
     if let Some(root) = document.root_sheet() {
         let wire_stroke = egui::Stroke::new(1.5_f32, theme::schematic::WIRE);
         for wire in &root.wires {
-            let selected = selection == Some(SchematicSelection::Wire(wire.id));
+            let selected = selections.contains(&SchematicSelection::Wire(wire.id));
             let offset = preview_offset(SchematicSelection::Wire(wire.id));
             let stroke =
                 if selected { egui::Stroke::new(3.0_f32, selection_color) } else { wire_stroke };
@@ -5626,7 +6112,7 @@ fn draw_schematic(
             }
         }
         for junction in &root.junctions {
-            let selected = selection == Some(SchematicSelection::Junction(junction.id));
+            let selected = selections.contains(&SchematicSelection::Junction(junction.id));
             let offset = preview_offset(SchematicSelection::Junction(junction.id));
             let center = map_point(junction.position, offset);
             if selected {
@@ -5635,7 +6121,7 @@ fn draw_schematic(
             painter.circle_filled(center, 3.5, theme::schematic::JUNCTION);
         }
         for no_connect in &root.no_connects {
-            let selected = selection == Some(SchematicSelection::NoConnect(no_connect.id));
+            let selected = selections.contains(&SchematicSelection::NoConnect(no_connect.id));
             let offset = preview_offset(SchematicSelection::NoConnect(no_connect.id));
             let center = map_point(no_connect.position, offset);
             if selected {
@@ -5659,7 +6145,7 @@ fn draw_schematic(
                 LabelType::Global | LabelType::Power => theme::schematic::LABEL_GLOBAL,
                 LabelType::Hierarchical => theme::schematic::LABEL_HIERARCHICAL,
             };
-            let selected = selection == Some(SchematicSelection::Label(label.id));
+            let selected = selections.contains(&SchematicSelection::Label(label.id));
             let offset = preview_offset(SchematicSelection::Label(label.id));
             let center = map_point(Point::new(label.position.x, label.position.y), offset);
             if selected {
@@ -7193,6 +7679,230 @@ mod tests {
     }
 
     #[test]
+    fn schematic_property_text_matches_kicad_transform_justify_and_font() {
+        fn visit_shape(
+            shape: &egui::Shape,
+            texts: &mut Vec<(egui::Pos2, f32, egui::Vec2, String)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => texts.push((
+                    text.pos,
+                    text.angle,
+                    text.galley.size(),
+                    text.galley.text().to_string(),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit_shape(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let root_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"property-text-root");
+        let component = |reference: &str,
+                         placement: core::component::ComponentPlacement,
+                         property_placements: Vec<core::component::ComponentPropertyPlacement>,
+                         value: Option<&str>| core::component::Component {
+            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, reference.as_bytes()),
+            reference_designator: reference.to_string(),
+            library_id: "Device:R".to_string(),
+            placement,
+            properties: value
+                .map(|value| {
+                    vec![core::component::ComponentProperty {
+                        name: "Value".to_string(),
+                        value: value.to_string(),
+                    }]
+                })
+                .unwrap_or_default(),
+            property_placements,
+            ..Default::default()
+        };
+        let field = |name: &str, x: f64, y: f64, rotation: f64, font_size: f64| {
+            core::component::ComponentPropertyPlacement {
+                name: name.to_string(),
+                position: Point::new(x, y),
+                rotation,
+                font_size,
+                ..Default::default()
+            }
+        };
+        let left_field = |name: &str, x: f64, y: f64, rotation: f64, font_size: f64| {
+            core::component::ComponentPropertyPlacement {
+                justify_left: true,
+                ..field(name, x, y, rotation, font_size)
+            }
+        };
+        let right_field = |name: &str, x: f64, y: f64, rotation: f64, font_size: f64| {
+            core::component::ComponentPropertyPlacement {
+                justify_right: true,
+                ..field(name, x, y, rotation, font_size)
+            }
+        };
+        let top_field = |name: &str, x: f64, y: f64, rotation: f64, font_size: f64| {
+            core::component::ComponentPropertyPlacement {
+                justify_top: true,
+                ..field(name, x, y, rotation, font_size)
+            }
+        };
+        let placement =
+            |x: f64, y: f64, rotation: f64, mirror: Option<core::component::ComponentMirror>| {
+                core::component::ComponentPlacement {
+                    position: Point::new(x, y),
+                    rotation,
+                    mirror,
+                    unit: 1,
+                    ..Default::default()
+                }
+            };
+        let default_size = core::component::DEFAULT_PROPERTY_FONT_SIZE;
+
+        let data = core::project::SchematicData {
+            sheets: vec![core::sheet::Sheet {
+                id: root_id,
+                name: "Root".to_string(),
+                ..Default::default()
+            }],
+            symbols: vec![core::Symbol {
+                name: "Device:R".to_string(),
+                graphics: vec![core::symbol::SymbolGraphic::Rectangle {
+                    start: Point::new(-1.0, -2.0),
+                    end: Point::new(1.0, 2.0),
+                    style: Default::default(),
+                }],
+                ..Default::default()
+            }],
+            components: vec![
+                // C24-like horizontal field with left justification.
+                component(
+                    "C24",
+                    placement(110.0, 95.0, 0.0, None),
+                    vec![
+                        left_field("Reference", 114.0, 93.6, 0.0, default_size),
+                        left_field("Value", 114.0, 96.4, 0.0, default_size),
+                    ],
+                    Some("0.1uF"),
+                ),
+                // D1-like rotated symbol and right-justified field flipped to left.
+                component(
+                    "D1",
+                    placement(130.0, 95.0, 90.0, None),
+                    vec![
+                        right_field("Reference", 134.0, 95.0, 90.0, default_size),
+                        right_field("Value", 134.0, 98.0, 90.0, default_size),
+                    ],
+                    Some("LED_D1"),
+                ),
+                // SW1-like rotated symbol with left justification and larger font.
+                component(
+                    "SW1",
+                    placement(150.0, 95.0, 270.0, None),
+                    vec![left_field("Reference", 154.0, 93.0, 90.0, 2.54)],
+                    None,
+                ),
+                // Vertical text for an unrotated symbol.
+                component(
+                    "VREF",
+                    placement(170.0, 95.0, 0.0, None),
+                    vec![left_field("Reference", 172.0, 95.0, 90.0, default_size)],
+                    None,
+                ),
+                // Mirrored symbol flips top justification to bottom.
+                component(
+                    "M1",
+                    placement(120.0, 115.0, 0.0, Some(core::component::ComponentMirror::X)),
+                    vec![top_field("Reference", 123.0, 113.0, 0.0, default_size)],
+                    None,
+                ),
+                // Missing placements keep the bounds-based fallback.
+                component("R9", placement(145.0, 115.0, 0.0, None), Vec::new(), Some("22k")),
+            ],
+            ..Default::default()
+        };
+        let document = SchematicDocument::from_data(data);
+        let origin = egui::Pos2::new(230.0, 40.0);
+        let size = [700.0, 500.0];
+        let rect = egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32));
+        let transform = SchematicTransform::for_view(
+            document.data(),
+            size[0],
+            size[1],
+            BoardView { zoom: 1.0, ..Default::default() },
+        )
+        .expect("transform");
+        let map = |point: Point| {
+            let [x, y] = transform.schematic_to_screen(point.x, point.y);
+            origin + egui::vec2(x as f32, y as f32)
+        };
+        let context = egui::Context::default();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_schematic(ui, rect, transform, &document, false, None);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            visit_shape(&clipped.shape, &mut texts);
+        }
+        let find = |label: &str| {
+            texts
+                .iter()
+                .find(|(_, _, _, text)| text == label)
+                .unwrap_or_else(|| panic!("missing property text {label}"))
+        };
+        let anchor_of = |entry: &(egui::Pos2, f32, egui::Vec2, String), align: egui::Align2| {
+            entry.0
+                + egui::emath::Rot2::from_angle(entry.1)
+                    * align
+                        .pos_in_rect(&egui::Rect::from_min_size(egui::Pos2::ZERO, entry.2))
+                        .to_vec2()
+        };
+        let assert_anchor = |label: &str, align: egui::Align2, expected: egui::Pos2, angle: f32| {
+            let entry = find(label);
+            assert!(
+                (anchor_of(entry, align) - expected).length() < 0.05
+                    && (entry.1 - angle).abs() < 0.001,
+                "{label} has the wrong anchor or angle: pos {:?}, angle {}, expected anchor {expected:?} at {angle}",
+                entry.0,
+                entry.1
+            );
+        };
+
+        assert_anchor("C24", egui::Align2::LEFT_CENTER, map(Point::new(114.0, 93.6)), 0.0);
+        assert_anchor("0.1uF", egui::Align2::LEFT_CENTER, map(Point::new(114.0, 96.4)), 0.0);
+        assert_anchor("D1", egui::Align2::LEFT_CENTER, map(Point::new(134.0, 95.0)), 0.0);
+        assert_anchor("LED_D1", egui::Align2::LEFT_CENTER, map(Point::new(134.0, 98.0)), 0.0);
+        assert_anchor("SW1", egui::Align2::LEFT_CENTER, map(Point::new(154.0, 93.0)), 0.0);
+        assert_anchor(
+            "VREF",
+            egui::Align2::LEFT_CENTER,
+            map(Point::new(172.0, 95.0)),
+            -std::f32::consts::FRAC_PI_2,
+        );
+        assert_anchor("M1", egui::Align2::CENTER_BOTTOM, map(Point::new(123.0, 113.0)), 0.0);
+        assert_anchor("R9", egui::Align2::CENTER_BOTTOM, map(Point::new(145.0, 112.0)), 0.0);
+        assert_anchor("22k", egui::Align2::CENTER_TOP, map(Point::new(145.0, 118.0)), 0.0);
+
+        let small_height = find("C24").2.y;
+        let large_height = find("SW1").2.y;
+        assert!(
+            ((large_height / small_height) - 2.0).abs() < 0.35,
+            "property font size must scale text height ({small_height} vs {large_height})"
+        );
+    }
+
+    #[test]
     fn viewport_sizes_keep_aspect_ratio_and_respect_the_cap() {
         assert_eq!(viewport_size([800.0, 600.0], 1.0), [800, 600]);
         assert_eq!(viewport_size([800.0, 600.0], 2.0), [1600, 1200]);
@@ -7294,8 +8004,8 @@ mod tests {
         );
 
         let expected = Point::new(WIRE_GRID * 2.0, WIRE_GRID * 1.0);
-        let preview = app.schematic_drag.expect("drag preview is active");
-        assert_eq!(preview.selection, SchematicSelection::Component(component_id));
+        let preview = app.schematic_drag.clone().expect("drag preview is active");
+        assert_eq!(preview.selections, vec![SchematicSelection::Component(component_id)]);
         assert!(
             (preview.delta.x - expected.x).abs() < 1e-9
                 && (preview.delta.y - expected.y).abs() < 1e-9,
@@ -7386,7 +8096,7 @@ mod tests {
             vec![egui::Event::PointerMoved(target)],
             shift,
         );
-        let preview = app.schematic_drag.expect("drag preview is active");
+        let preview = app.schematic_drag.clone().expect("drag preview is active");
         assert!(
             (preview.delta.x - raw_delta.x).abs() < 1e-3
                 && (preview.delta.y - raw_delta.y).abs() < 1e-3,
@@ -7581,5 +8291,309 @@ mod tests {
         assert_eq!(document.selection(), Some(SchematicSelection::Component(component_id)));
         assert_eq!(document.undo_len(), 0);
         assert!(!document.dirty());
+    }
+
+    #[test]
+    fn schematic_shortcuts_select_copy_paste_duplicate_and_cut_share_history() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        let command_key = |key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..egui::RawInput::default()
+        };
+
+        let _ = context.run(command_key(egui::Key::A), |context| app.handle_input(context));
+        assert_eq!(app.schematic.as_ref().expect("schematic").selection_count(), 9);
+        let _ = context.run(command_key(egui::Key::C), |context| app.handle_input(context));
+        assert!(app.schematic.as_ref().expect("schematic").has_clipboard());
+        assert!(app.schematic_action_enabled(SchematicAction::Paste));
+        let _ = context.run(command_key(egui::Key::V), |context| app.handle_input(context));
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            assert_eq!(document.data().components.len(), 2);
+            assert_eq!(document.root_sheet().expect("root").wires.len(), 8);
+            assert_eq!(document.selection_count(), 9);
+            assert_eq!(document.undo_len(), 1);
+        }
+        let _ = context.run(command_key(egui::Key::Z), |context| app.handle_input(context));
+        assert_eq!(app.schematic.as_ref().expect("schematic").data().components.len(), 1);
+
+        app.select_schematic_component(component_id);
+        let _ = context.run(command_key(egui::Key::D), |context| app.handle_input(context));
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            assert_eq!(document.data().components.len(), 2);
+            assert_eq!(document.selection_count(), 1);
+            assert_eq!(document.undo_len(), 1);
+        }
+        let _ = context.run(command_key(egui::Key::X), |context| app.handle_input(context));
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            assert_eq!(document.data().components.len(), 1);
+            assert_eq!(document.selection_count(), 0);
+            assert!(document.has_clipboard());
+            assert_eq!(document.undo_len(), 2);
+        }
+        assert!(!app.schematic_menu_command_enabled(SchematicMenuCommand::Cut));
+        assert!(!app.schematic_menu_command_enabled(SchematicMenuCommand::Copy));
+        assert!(app.schematic_menu_command_enabled(SchematicMenuCommand::SelectAll));
+        let _ = context.run(command_key(egui::Key::Z), |context| app.handle_input(context));
+        assert_eq!(app.schematic.as_ref().expect("schematic").data().components.len(), 2);
+    }
+
+    #[test]
+    fn schematic_inspector_adds_and_removes_custom_fields_with_undo() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.schematic_new_field_name = "MPN".to_string();
+        app.schematic_new_field_value = "ABC-123".to_string();
+        app.apply_schematic_fields();
+        {
+            let component =
+                app.schematic.as_ref().expect("schematic").selected_component().expect("selected");
+            assert!(
+                component
+                    .properties
+                    .iter()
+                    .any(|property| { property.name == "MPN" && property.value == "ABC-123" })
+            );
+            assert_eq!(
+                app.schematic_custom_fields,
+                vec![("MPN".to_string(), "ABC-123".to_string())]
+            );
+            assert!(app.schematic_new_field_name.is_empty());
+            assert!(app.schematic_new_field_value.is_empty());
+        }
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+        app.undo_schematic();
+        app.sync_schematic_property_editor();
+        assert!(
+            !app.schematic.as_ref().expect("schematic").data().components[0]
+                .properties
+                .iter()
+                .any(|property| property.name == "MPN")
+        );
+        app.redo_schematic();
+        app.sync_schematic_property_editor();
+        assert_eq!(app.schematic_custom_fields.len(), 1);
+        app.remove_schematic_custom_field("MPN");
+        assert!(
+            !app.schematic.as_ref().expect("schematic").data().components[0]
+                .properties
+                .iter()
+                .any(|property| property.name == "MPN")
+        );
+        assert!(app.schematic_custom_fields.is_empty());
+        app.undo_schematic();
+        assert!(
+            app.schematic.as_ref().expect("schematic").data().components[0]
+                .properties
+                .iter()
+                .any(|property| property.name == "MPN")
+        );
+    }
+
+    #[test]
+    fn schematic_rectangle_drag_selects_enclosed_objects_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.run_schematic_action(SchematicAction::RectangleSelection);
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").selection_mode(),
+            SchematicSelectionMode::Rectangle
+        );
+        let transform = {
+            let document = app.schematic.as_ref().expect("schematic");
+            SchematicTransform::for_view(document.data(), 1184.0, 784.0, document.view())
+                .expect("transform")
+        };
+        let start = schematic_canvas_point(&transform, Point::new(50.0, 44.0));
+        let target = schematic_canvas_point(&transform, Point::new(63.0, 56.0));
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(start, true, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(target)],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.schematic_box_select.is_some());
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(target, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.schematic_box_select.is_none());
+        let document = app.schematic.as_ref().expect("schematic");
+        assert_eq!(document.selection_count(), 1);
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(component_id)));
+        assert_eq!(document.undo_len(), 0);
+        assert!(app.schematic_notice.text.contains("Selected 1 object"));
+    }
+
+    #[test]
+    fn pointer_drag_moves_a_multi_selection_together_in_one_edit() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        let wire_id = app
+            .schematic
+            .as_mut()
+            .expect("schematic")
+            .select_at_additive(Point::new(35.0, 50.0), 0.5)
+            .expect("wire toggled into selection");
+        assert!(matches!(wire_id, SchematicSelection::Wire(_)));
+        assert_eq!(app.schematic.as_ref().expect("schematic").selection_count(), 2);
+        let original_component =
+            app.schematic.as_ref().expect("schematic").data().components[0].placement.position;
+        let original_wire =
+            app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0].points
+                [0];
+        let transform = {
+            let document = app.schematic.as_ref().expect("schematic");
+            SchematicTransform::for_view(document.data(), 1184.0, 784.0, document.view())
+                .expect("transform")
+        };
+        let start = schematic_canvas_point(&transform, original_component);
+        let target = start + egui::vec2(60.0, -40.0);
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(start, true, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(target)],
+            egui::Modifiers::NONE,
+        );
+        let preview = app.schematic_drag.clone().expect("drag preview");
+        assert_eq!(preview.selections.len(), 2);
+        assert!(preview.delta.x != 0.0 || preview.delta.y != 0.0);
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(target, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        let document = app.schematic.as_ref().expect("schematic");
+        let moved_component = document.data().components[0].placement.position;
+        let moved_wire = document.root_sheet().expect("root").wires[0].points[0];
+        assert_eq!(
+            Point::new(
+                moved_component.x - original_component.x,
+                moved_component.y - original_component.y
+            ),
+            Point::new(moved_wire.x - original_wire.x, moved_wire.y - original_wire.y)
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert_eq!(document.selection_count(), 2);
+    }
+
+    #[test]
+    fn annotation_find_line_modes_and_zoom_to_selection_work_through_the_app() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.schematic
+            .as_mut()
+            .expect("schematic")
+            .duplicate_selection(PASTE_OFFSET)
+            .expect("duplicate reference");
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+        app.run_schematic_action(SchematicAction::AnnotateSchematic);
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let references: Vec<&str> = document
+                .data()
+                .components
+                .iter()
+                .map(|component| component.reference_designator.as_str())
+                .collect();
+            assert_eq!(references, ["R1", "R2"]);
+            assert_eq!(document.undo_len(), 2);
+        }
+        assert_eq!(app.schematic_notice.text, "Annotated 1 reference(s).");
+        assert_eq!(app.schematic_reference_input, "R2");
+        assert!(app.schematic_menu_command_enabled(SchematicMenuCommand::ZoomToSelectedObjects));
+        app.run_schematic_menu_command(SchematicMenuCommand::ZoomToSelectedObjects, &context);
+        assert!(app.schematic.as_ref().expect("schematic").view().zoom > 1.0);
+        assert!(app.schematic_notice.text.contains("Zoomed"));
+
+        app.run_schematic_action(SchematicAction::LineMode90);
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").line_mode(),
+            WireLineMode::Orthogonal
+        );
+        assert!(app.schematic_action_selected(SchematicAction::LineMode90));
+        assert!(!app.schematic_action_selected(SchematicAction::LineModeFree));
+        app.run_schematic_action(SchematicAction::LineMode45);
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").line_mode(),
+            WireLineMode::Diagonal45
+        );
+        app.run_schematic_action(SchematicAction::LineModeFree);
+        assert_eq!(app.schematic.as_ref().expect("schematic").line_mode(), WireLineMode::Free);
+
+        app.show_search = false;
+        app.run_schematic_action(SchematicAction::Find);
+        assert!(app.show_search);
+        assert!(app.search_focus_requested);
+        app.show_search = false;
+        app.search_focus_requested = false;
+        let _ = context.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..egui::RawInput::default()
+            },
+            |context| app.handle_input(context),
+        );
+        assert!(app.show_search);
+        assert!(app.search_focus_requested);
+
+        app.schematic.as_mut().expect("schematic").clear_selection();
+        assert!(!app.schematic_menu_command_enabled(SchematicMenuCommand::ZoomToSelectedObjects));
+        app.run_schematic_menu_command(SchematicMenuCommand::ZoomToSelectedObjects, &context);
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
+        assert!(SchematicAction::AnnotateSchematic.metadata().supported);
+        assert!(SchematicAction::Find.metadata().supported);
+        assert!(SchematicAction::LineMode90.metadata().supported);
+        assert!(SchematicMenuCommand::ZoomToSelectedObjects.supported());
     }
 }

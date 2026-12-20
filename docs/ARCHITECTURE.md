@@ -27,7 +27,7 @@
 > KiCad schematic menus with Properties/Search/Schematic Hierarchy/automatic
 > Selection Filter panes, wire/junction/no-connect/local/global-label placement
 > and shared undo/redo. The
-> P2 KiCad interoperability milestone is complete. The workspace has 509 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 526 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -875,7 +875,7 @@ plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
 semantic zones/arcs/graphics, library tables and opaque preservation, a
 five-file corpus and a 19-project template validation pass, CI (including a
 Markdown link check and coverage job), and documentation. The workspace has
-**509 passing tests**.
+**526 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

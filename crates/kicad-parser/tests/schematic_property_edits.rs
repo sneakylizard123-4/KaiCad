@@ -1,4 +1,5 @@
 use core::component::{Component, ComponentProperty};
+use core::sheet::Wire;
 use core::{Point, PreservedNode};
 use kicad_parser::{parse_schematic, write_schematic};
 
@@ -209,4 +210,75 @@ fn semantic_merge_also_supports_legacy_components_without_placement_metadata() {
         component.properties.iter().filter(|property| property.name == "Footprint").count(),
         1
     );
+}
+
+#[test]
+fn removed_property_is_dropped_and_generated_property_keeps_its_placement() {
+    let imported = parse_schematic(FIXTURE).expect("fixture imports");
+    let mut data = imported.data;
+    data.components[0].properties.retain(|property| property.name != "Datasheet");
+    data.components[0].property_placements.retain(|placement| placement.name != "Datasheet");
+    data.components[0]
+        .properties
+        .push(ComponentProperty { name: "MPN".to_string(), value: "ABC \"123\"".to_string() });
+    data.components[0].property_placements.push(core::component::ComponentPropertyPlacement {
+        name: "MPN".to_string(),
+        position: Point::new(55.0, 52.0),
+        rotation: 90.0,
+        font_size: 1.5,
+        justify_left: true,
+        ..Default::default()
+    });
+
+    let document = write_schematic(&data).expect("edited schematic exports");
+    assert_eq!(
+        document.matches("(property \"Datasheet\" ").count(),
+        0,
+        "the removed component property is not written"
+    );
+    assert!(document.contains("(property \"MPN\" \"ABC \\\"123\\\"\" (at 55 52 90)"));
+    assert!(document.contains("(effects (font (size 1.5 1.5)) (justify left))"));
+    let reopened = parse_schematic(&document).expect("edited schematic reimports");
+    let component = &reopened.data.components[0];
+    assert_eq!(property(component, "MPN").value, "ABC \"123\"");
+    assert!(!component.properties.iter().any(|property| property.name == "Datasheet"));
+    let placement = component
+        .property_placements
+        .iter()
+        .find(|placement| placement.name == "MPN")
+        .expect("generated placement round-trips");
+    assert_eq!(placement.position, Point::new(55.0, 52.0));
+    assert_eq!(placement.rotation, 90.0);
+    assert_eq!(placement.font_size, 1.5);
+    assert!(placement.justify_left);
+    assert_eq!(write_schematic(&reopened.data).expect("stable export"), document);
+}
+
+#[test]
+fn export_uses_typed_object_uuids_for_wires_and_components() {
+    let imported = parse_schematic(FIXTURE).expect("fixture imports");
+    let mut data = imported.data;
+    let old_wire = uuid::Uuid::from_u128(0xcccc_cccc_cccc_cccc_cccc_cccc_cccc_cccc);
+    let new_wire = uuid::Uuid::from_u128(0xdddd_dddd_dddd_dddd_dddd_dddd_dddd_dddd);
+    data.sheets[0].wires.push(Wire {
+        id: old_wire,
+        points: vec![Point::new(10.0, 10.0), Point::new(20.0, 10.0)],
+        preserved: vec![PreservedNode {
+            head: "uuid".to_string(),
+            source: format!("(uuid \"{old_wire}\")"),
+        }],
+    });
+    data.sheets[0].wires[0].id = new_wire;
+    let old_component = data.components[0].id;
+    let new_component = uuid::Uuid::from_u128(0xeeee_eeee_eeee_eeee_eeee_eeee_eeee_eeee);
+    data.components[0].id = new_component;
+
+    let document = write_schematic(&data).expect("edited schematic exports");
+    assert!(document.contains(&new_wire.to_string()));
+    assert!(!document.contains(&old_wire.to_string()));
+    assert!(document.contains(&new_component.to_string()));
+    assert!(!document.contains(&old_component.to_string()));
+    let reopened = parse_schematic(&document).expect("edited schematic reimports");
+    assert_eq!(reopened.data.sheets[0].wires[0].id, new_wire);
+    assert_eq!(reopened.data.components[0].id, new_component);
 }

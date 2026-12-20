@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (509 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (526 tests, clippy/fmt/doc/release all clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -151,15 +151,15 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **509 tests**, all passing:
+`cargo test --workspace` currently runs **526 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
-| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 70 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 123 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 50 |
+| `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 136 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 53 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 24 |
@@ -292,20 +292,25 @@ component bodies and pins, root-sheet wires, junctions, no-connects and labels
 by stable UUID. The Selection Filter has no visibility toggle and shows while
 the Schematic Hierarchy pane or Properties is visible; it limits which object
 types the Select tool can hit.
-The Properties dock edits existing component Reference/Value/Footprint fields
-with one-step Apply; missing fields are not created. Arrow keys nudge selected
-root-sheet objects by 1.27 mm, `R`/`Shift+R` rotate components, `X`/`Y` mirror
-them and `Delete` removes a selected component (keeping `lib_symbols`) or
-root-sheet wire, junction, no-connect or label. Placement uses the same
-1.27 mm snap as wires, and all supported edits share bounded
-`Ctrl+Z`/`Ctrl+Shift+Z` document history (`Ctrl+Y` is also accepted). `.kicad_sch`
-is saved through `kicad-parser`, retaining unmodelled nodes. The menu bar mirrors
-`eeschema/menubar.cpp` and lists enabled commands with their active shortcuts;
-the Search bottom pane filters symbols and root-sheet labels and selects a
-clicked result. Symbol placement, connectivity, multi-select, clipboard
-operations, context menus, further panels (Version Control, Net Navigator,
-Design Blocks, Remote Symbols, Simulator, Message, ERC), editable sheet pins
-and cross-probing are not implemented.
+The Properties dock edits existing component Reference/Value/Footprint and
+general/custom fields with one-step Apply and supports adding/removing custom
+fields; missing core fields are not created. Shift/Ctrl clicks extend selection,
+Rectangle mode drags a selection box, and Cut/Copy/Paste/Duplicate create fresh
+IDs in one undo step; Annotate fills unannotated and duplicate references.
+Arrow keys nudge selected root-sheet objects by 1.27 mm, `R`/`Shift+R` rotate
+components, `X`/`Y` mirror them and `Delete` removes the selection (keeping
+`lib_symbols` when components are deleted). Wire drawing snaps to pins, wire
+endpoints and junctions, adds automatic junctions at T connections and supports
+free/90°/45° line modes. Placement uses the same 1.27 mm snap as wires, and all
+supported edits share bounded `Ctrl+Z`/`Ctrl+Shift+Z` document history (`Ctrl+Y`
+is also accepted). `.kicad_sch` is saved through `kicad-parser`, retaining
+unmodelled nodes. The menu bar mirrors `eeschema/menubar.cpp` and lists enabled
+commands with their active shortcuts; the Search bottom pane filters symbols and
+root-sheet labels and Enter selects and centers the first result; Zoom to
+Selected Objects fits the selection. Symbol placement, connectivity-derived
+netlists/ERC, context menus, further panels (Version Control, Net Navigator,
+Design Blocks, Remote Symbols, Simulator, Message, ERC), editable sheet pins and
+cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its

@@ -403,7 +403,7 @@ fn parse_component(
 
     let mut preserved = Vec::new();
     for child in items.iter().skip(1) {
-        if matches!(child.head(), Some("lib_id" | "at" | "unit")) {
+        if matches!(child.head(), Some("lib_id" | "at" | "unit" | "uuid")) {
             continue;
         }
         if let Some(node) = preserved_node(child) {
@@ -521,7 +521,7 @@ fn parse_wire(node: &SExpr, warnings: &mut Warnings) -> Result<Wire, ParseError>
     if node.child("stroke").is_none() {
         warnings.note("wire has no stroke; export will use KiCad's default");
     }
-    Ok(Wire { id, points: wire_points, preserved: preserved_children(node, &["pts"]) })
+    Ok(Wire { id, points: wire_points, preserved: preserved_children(node, &["pts", "uuid"]) })
 }
 
 fn parse_junction(node: &SExpr) -> Result<Junction, ParseError> {
@@ -686,14 +686,16 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
     let mut property_occurrences = BTreeMap::<String, usize>::new();
     for node in &component.preserved {
         match node.head.as_str() {
-            "lib_id" | "at" | "unit" | "mirror" | "convert" => {}
-            "property" => write_preserved_component_property(
-                output,
-                node,
-                component,
-                &mut emitted_properties,
-                &mut property_occurrences,
-            )?,
+            "lib_id" | "at" | "unit" | "mirror" | "convert" | "uuid" => {}
+            "property" => {
+                write_preserved_component_property(
+                    output,
+                    node,
+                    component,
+                    &mut emitted_properties,
+                    &mut property_occurrences,
+                )?;
+            }
             "instances" => write_rewritten_reference_node(
                 output,
                 &node.source,
@@ -706,7 +708,7 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
 
     for (index, property) in component.properties.iter().enumerate() {
         if !emitted_properties[index] {
-            write_generated_component_property(output, property);
+            write_generated_component_property(output, component, index, property);
         }
     }
     if !has_preserved_properties
@@ -718,9 +720,7 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
             quote(&component.reference_designator)
         );
     }
-    if !has_head(&component.preserved, "uuid") {
-        let _ = writeln!(output, "    (uuid {})", quote(&component.id.to_string()));
-    }
+    let _ = writeln!(output, "    (uuid {})", quote(&component.id.to_string()));
     output.push_str("  )\n");
     Ok(())
 }
@@ -759,11 +759,13 @@ fn write_preserved_component_property(
         .enumerate()
         .find(|(index, property)| !emitted_properties[*index] && property.name == name)
         .map(|(index, _)| index);
-    let property = property_index.map(|index| &component.properties[index]);
-    merge_component_property_source(&mut expression, property, placement);
-    if let Some(index) = property_index {
-        emitted_properties[index] = true;
-    }
+    let Some(property_index) = property_index else {
+        // A removed custom field is not resurrected from preserved source.
+        return Ok(());
+    };
+    let property = &component.properties[property_index];
+    merge_component_property_source(&mut expression, Some(property), placement);
+    emitted_properties[property_index] = true;
     write_node(output, &expression.to_source(), 4);
     Ok(())
 }
@@ -870,12 +872,61 @@ fn rewrite_symbol_instance_references(expression: &mut SExpr, components: &[Comp
     }
 }
 
-fn write_generated_component_property(output: &mut String, property: &ComponentProperty) {
+fn write_generated_component_property(
+    output: &mut String,
+    component: &Component,
+    index: usize,
+    property: &ComponentProperty,
+) {
+    let occurrence = component.properties[..index]
+        .iter()
+        .filter(|earlier| earlier.name == property.name)
+        .count();
+    let placement = component
+        .property_placements
+        .iter()
+        .filter(|placement| placement.name == property.name)
+        .nth(occurrence);
+    let Some(placement) = placement else {
+        let _ = writeln!(
+            output,
+            "    (property {} {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+            quote(&property.name),
+            quote(&property.value)
+        );
+        return;
+    };
+    let mut justify = String::new();
+    if placement.justify_left {
+        justify.push_str(" left");
+    }
+    if placement.justify_right {
+        justify.push_str(" right");
+    }
+    if placement.justify_top {
+        justify.push_str(" top");
+    }
+    if placement.justify_bottom {
+        justify.push_str(" bottom");
+    }
+    let effects = if justify.is_empty() {
+        format!("(effects (font (size {0} {0}))) ", number(placement.font_size))
+    } else {
+        format!(
+            "(effects (font (size {0} {0})) (justify{1})) ",
+            number(placement.font_size),
+            justify
+        )
+    };
     let _ = writeln!(
         output,
-        "    (property {} {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+        "    (property {} {} (at {} {} {}) {})",
         quote(&property.name),
-        quote(&property.value)
+        quote(&property.value),
+        number(placement.position.x),
+        number(placement.position.y),
+        number(placement.rotation),
+        effects.trim_end()
     );
 }
 
@@ -891,9 +942,7 @@ fn write_wire(output: &mut String, wire: &Wire) {
             output.push_str(&node.source);
         }
     }
-    if !has_head(&wire.preserved, "uuid") {
-        let _ = write!(output, " (uuid {})", quote(&wire.id.to_string()));
-    }
+    let _ = write!(output, " (uuid {})", quote(&wire.id.to_string()));
     output.push_str(")\n");
 }
 
@@ -910,9 +959,7 @@ fn write_junction(output: &mut String, junction: &Junction) {
             output.push_str(&node.source);
         }
     }
-    if !has_head(&junction.preserved, "uuid") {
-        let _ = write!(output, " (uuid {})", quote(&junction.id.to_string()));
-    }
+    let _ = write!(output, " (uuid {})", quote(&junction.id.to_string()));
     output.push_str(")\n");
 }
 
@@ -929,9 +976,7 @@ fn write_no_connect(output: &mut String, no_connect: &NoConnect) {
             output.push_str(&node.source);
         }
     }
-    if !has_head(&no_connect.preserved, "uuid") {
-        let _ = write!(output, " (uuid {})", quote(&no_connect.id.to_string()));
-    }
+    let _ = write!(output, " (uuid {})", quote(&no_connect.id.to_string()));
     output.push_str(")\n");
 }
 
@@ -955,9 +1000,7 @@ fn write_label(output: &mut String, label: &Label) {
             output.push_str(&node.source);
         }
     }
-    if !has_head(&label.preserved, "uuid") {
-        let _ = write!(output, " (uuid {})", quote(&label.id.to_string()));
-    }
+    let _ = write!(output, " (uuid {})", quote(&label.id.to_string()));
     output.push_str(")\n");
 }
 
@@ -987,9 +1030,7 @@ fn write_sheet(output: &mut String, sheet: &Sheet) {
             quote(&sheet.file_name)
         );
     }
-    if !has_head(&sheet.preserved, "uuid") {
-        let _ = writeln!(output, "    (uuid {})", quote(&sheet.id.to_string()));
-    }
+    let _ = writeln!(output, "    (uuid {})", quote(&sheet.id.to_string()));
     output.push_str("  )\n");
 }
 
@@ -1190,6 +1231,45 @@ mod tests {
             uuid::Uuid::parse_str("00000000-0000-0000-0000-00000000000b").expect("pin uuid")
         );
         assert!(imported.warnings.iter().any(|warning| warning.contains("text")));
+    }
+
+    #[test]
+    fn component_property_text_effects_parse_and_default() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A4")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (symbol (lib_id "Device:R") (at 30 20 90) (unit 1)
+    (property "Reference" "R1" (at 32 18 90)
+      (effects (font (size 2.5 2.5)) (justify right top bottom)))
+    (property "Value" "10k" (at 32 22 0))
+    (pin "1" (uuid "00000000-0000-0000-0000-000000000002"))
+    (uuid "00000000-0000-0000-0000-000000000003"))
+  (sheet_instances (path "/" (page "1")))
+)"#;
+        let imported = parse_schematic(fixture).expect("fixture parses");
+        let placements = &imported.data.components[0].property_placements;
+        let reference = placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("Reference placement");
+        assert_eq!(reference.position, core::Point::new(32.0, 18.0));
+        assert_eq!(reference.rotation, 90.0);
+        assert_eq!(reference.font_size, 2.5);
+        assert!(!reference.justify_left);
+        assert!(reference.justify_right);
+        assert!(reference.justify_top);
+        assert!(reference.justify_bottom);
+
+        let value =
+            placements.iter().find(|placement| placement.name == "Value").expect("Value placement");
+        assert_eq!(value.position, core::Point::new(32.0, 22.0));
+        assert_eq!(value.rotation, 0.0);
+        assert_eq!(value.font_size, core::component::DEFAULT_PROPERTY_FONT_SIZE);
+        assert!(!value.justify_left);
+        assert!(!value.justify_right);
+        assert!(!value.justify_top);
+        assert!(!value.justify_bottom);
     }
 
     #[test]

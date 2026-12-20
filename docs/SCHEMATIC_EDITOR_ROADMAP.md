@@ -79,14 +79,16 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 
 **Goal:** Daily schematic edits beyond placement.
 
-**Landed slices (UI-8, UI-10):** arrow-key/API nudge and pointer drag-to-move
-of selected root-sheet objects (1.27 mm grid snap with Shift bypass, live
-preview, Esc cancel and one undoable commit), component CCW/CW rotation and
-horizontal/vertical mirror with transformed property placements, component
-deletion with preserved instance records handled and `lib_symbols` retained,
-and atomic Reference/Value/Footprint editing with instance-reference
-save/reopen coverage. **Remaining:** multi-select, basic copy/paste/duplicate
-and general/custom field dialogs.
+**Landed slices (UI-8, UI-10, UI-11):** arrow-key/API nudge and pointer
+drag-to-move of selected root-sheet objects (1.27 mm grid snap with Shift
+bypass, live preview, Esc cancel and one undoable commit), component CCW/CW
+rotation and horizontal/vertical mirror with transformed property placements,
+component deletion with preserved instance records handled and `lib_symbols`
+retained, atomic Reference/Value/Footprint editing with instance-reference
+save/reopen coverage, Shift/Ctrl additive selection, Rectangle box selection,
+multi-object move/delete, Cut/Copy/Paste/Duplicate with fresh deterministic
+UUIDs and general/custom field add/edit/remove. **Remaining:** lasso selection,
+field style/position/visibility dialogs and wire-preserving drag semantics.
 
 **Scope**
 - Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
@@ -103,6 +105,8 @@ and general/custom field dialogs.
 ### M3 — Connectivity-aware wiring
 
 **Goal:** Wire tool behaves like KiCad for practical capture.
+
+**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references. Wire segment editing, 45-degree doglegs, net highlight and geometry-derived connectivity inspection remain open.
 
 **Scope**
 - Endpoint snapping to pin endpoints/junctions/wire endpoints (not grid-only).
@@ -151,7 +155,7 @@ and general/custom field dialogs.
 
 **Goal:** Trustworthy editing loop.
 
-**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and root-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. ERC UI, find-next/replace, preferences and hotkey editing remain open.
+**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and root-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. UI-13 added Find (`Ctrl+F`) pane focus, Enter/click select-and-center and Zoom to Selected Objects. ERC UI, connectivity-derived nets, find-next/replace, preferences and hotkey editing remain open.
 
 **Scope**
 - ERC UI action + markers panel/navigation (using/expanding existing schematic ERC engine).

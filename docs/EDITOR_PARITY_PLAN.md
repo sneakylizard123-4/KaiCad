@@ -4,11 +4,12 @@
 
 **Status:** M0, M1, the bounded UI-1/UI-2/UI-3/UI-4/UI-5/UI-6 increments, the
 UI-7/UI-8 symbol-graphics, hit-testing, transform, deletion and Reference
-editing slices, the source-aligned UI-9 schematic menu/panel slice, and the
-UI-10 pointer drag-to-move slice are implemented and verified (509 workspace
-tests). Remaining M2 work (clipboard, multi-select, general field dialogs) is
-the next schematic increment; a bounded standalone PCB slice can proceed in
-parallel.
+editing slices, the source-aligned UI-9 schematic menu/panel slice, the UI-10
+pointer drag-to-move slice, and the UI-11/UI-12/UI-13 multi-selection,
+clipboard/custom-field, connectivity-aware wire, line-mode, annotation and
+Find/zoom-to-selection slices are implemented and verified (526 workspace
+tests). Symbol placement, geometry-derived connectivity/ERC and child-sheet
+navigation remain open; a bounded standalone PCB slice can proceed in parallel.
 This plan does not claim KiCad feature parity.
 
 This document breaks the editor portions of the
@@ -74,7 +75,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 509.
+the current verified workspace total is 526.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -320,8 +321,10 @@ polyline/circle graphics and pin lines.
   The parser exporter rewrites preserved per-symbol `instances` and legacy
   `symbol_instances` references, writes mirror/convert semantically and merges
   property placement rotation.
-- Pointer drag, multi-select, copy/paste/duplicate and general/custom field
-  dialogs remain for later M2 slices.
+- Pointer drag landed in UI-10; multi-select, copy/paste/duplicate and
+  general/custom field editing landed in UI-11; wire snapping/auto-junctions
+  and line modes landed in UI-12; annotation and Find/zoom-to-selection landed
+  in UI-13.
 
 **Verified evidence:** 497 workspace tests pass. New tests cover core
 rotate/mirror transforms, parser export/reopen round trip and legacy instance
@@ -385,21 +388,82 @@ shortcut toggles and headless rendering of the panels.
   Shift override, empty-space pan fallback, Esc cancellation, undo/redo and
   read-only selection hit checks.
 
-**Verified evidence:** 509 workspace tests pass (6 new GUI tests since UI-9).
+**Verified evidence:** 509 workspace tests passed at that increment (6 new GUI
+tests since UI-9).
+
+### UI-11 — Multi-selection, clipboard and general/custom fields
+
+**Status: complete for the documented standalone/root-sheet subset (M2 slice).**
+
+- Selection is a `Vec` of components, root-sheet wires, junctions, no-connects and
+  labels. Shift/Ctrl clicks add or toggle objects, `Ctrl+A`/Select All selects
+  every enabled object type, and the Rectangle selection mode drags a box that
+  selects fully enclosed geometry; default Cursor mode keeps empty-space drag
+  as pan. Multi-object delete and grid-snapped move commit one undo step, and
+  dragging any selected object moves the whole selection together.
+- `Ctrl+C`/`Ctrl+X`/`Ctrl+V`/`Ctrl+D` and menu Cut/Copy/Paste work through a
+  document-owned clipboard. Pasted and duplicated objects get deterministic
+  fresh UUIDs (including preserved S-expression UUID tokens and property
+  nodes), copy property placements and preserved records, select the copies and
+  commit one undo step. The exporter now writes typed object UUIDs and skips
+  preserved duplicate UUID nodes.
+- The Properties dock lists general/custom fields, edits them in one Apply,
+  adds new fields with derived placements and removes non-core fields. Field
+  names are validated; core Reference/Value/Footprint fields cannot be removed.
+  Batch edits validate atomically before history changes and round-trip through
+  save/reopen, including placement rotation, font size and justification.
+
+**Verified evidence:** 523 workspace tests pass. GUI tests cover additive/toggle
+selection, select-all, rectangle drag and filtered rectangle selection, one-step
+multi move/delete, copy/paste/duplicate/cut with fresh UUID save/reopen, custom
+field add/edit/remove and batch atomicity, and headless app shortcut histories.
+
+### UI-12 — Connectivity-aware wire snapping, auto-junctions and line modes
+
+**Status: complete for the documented root-sheet subset (M3 slice).**
+
+- Wire preview and clicks resolve nearby parsed pin connection points, root-sheet
+  wire endpoints and junctions inside a connection tolerance before falling back
+  to the 1.27 mm grid; Shift bypasses snapping.
+- Finished wire chains add an automatic junction where wire ends meet an existing
+  wire interior or where three or more wire ends meet. Existing junctions and
+  no-connect markers at the point suppress duplicate or automatic junctions.
+- Free, 90-degree and 45-degree line modes constrain preview, clicks and legacy
+  wire add from the last fixed vertex; the left toolbar shows the active mode.
+
+**Verified evidence:** covered in the 523-test total with pin/wire-anchor snap,
+free/90/45 constraints and auto-junction suppression tests.
+
+### UI-13 — Reference annotation, Find and zoom-to-selection
+
+**Status: complete for the documented root-sheet subset (M3/M6 slices).**
+
+- Tools → Annotate Schematic fills unannotated (`R?`) and duplicate references
+  with the next free number per prefix while keeping first occurrences and all
+  unique annotated references unchanged; changes commit in one undo step and
+  update Reference properties and export instance records.
+- Edit → Find (`Ctrl+F`) opens and focuses the Search pane. Pressing Enter or
+  clicking a result selects the symbol/label and centers the canvas. Edit →
+  Zoom to Selected Objects fits the view to the selection's geometry bounds and
+  is disabled with an empty selection.
+
+**Verified evidence:** covered in the 523-test total with annotation numbering,
+no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
-**Partial groundwork implemented in UI-6/UI-7/UI-8/UI-10:** parsed
+**Partial groundwork implemented in UI-6/UI-7/UI-8/UI-10/UI-11:** parsed
 rectangle/polyline/circle/arc graphics, symbol text, pin lines/names/numbers,
 pin decorations, nested unit/body-style context, Reference/Value field
 placement/font/justify, read-only sheet-pin rendering, zoom-scaled text and
 body/pin-aware hit testing with placeholder fallback. Component move, pointer
 drag-to-move, rotate, mirror, deletion and Reference editing are implemented,
-UI-9 adds an automatic Selection Filter panel for object-type filtering and
-UI-10 adds live grid-snapped drag with one undoable commit. Rectangle/lasso
-multi-select, clipboard copy/paste/duplicate and general/custom field dialogs
-remain; Bezier graphics and exact KiCad pin-decoration geometry remain
-source-preserved or approximate.
+UI-9 adds an automatic Selection Filter panel for object-type filtering,
+UI-10 adds live grid-snapped drag with one undoable commit, and UI-11 adds
+Shift/Ctrl additive selection, rectangle multi-select, clipboard
+cut/copy/paste/duplicate and general/custom field editing. Lasso selection,
+symbol placement/chooser workflows, Bezier graphics and exact KiCad
+pin-decoration geometry remain open or source-preserved/approximate.
 
 - Parse/port the embedded `lib_symbols` definitions needed by rendering,
   including units/body styles, symbol transforms and the supported pin
@@ -421,6 +485,11 @@ source-preserved or approximate.
 library definition and pin geometry that will be used by later connectivity.
 
 ### M3 — Placement, drawing and annotation basics
+
+**Partial status:** UI-12 landed pin/wire-endpoint/junction snapping,
+automatic T junctions and free/90/45 line modes; UI-13 landed prefix-based
+annotation that preserves unique references and resolves duplicates. Symbol
+chooser/placement, power symbols and multi-segment constrained doglegs remain.
 
 - Add a symbol chooser backed by an explicit `.kicad_sym` file or a project
   library table. Scope the first browser honestly; global/system library

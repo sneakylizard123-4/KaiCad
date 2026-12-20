@@ -299,13 +299,19 @@ impl ComponentPlacement {
     /// apply the cardinal rotation and optional mirror matrix, then translate
     /// to the component origin. Non-cardinal rotations return `None`.
     pub fn transform_library_point(&self, point: Point) -> Option<Point> {
-        let mut transform = PlacementTransform::rotation(self.rotation)?;
-        if let Some(mirror) = self.mirror {
-            // SCH_SYMBOL::SetOrientation composes old_transform * mirror.
-            transform = transform.multiply(PlacementTransform::mirror(mirror));
-        }
+        let transform = self.linear_transform()?;
         let local = transform.apply(Point::new(point.x, -point.y));
         Some(Point::new(self.position.x + local.x, self.position.y + local.y))
+    }
+
+    /// Apply this placement's rotation and mirror to a schematic-space direction.
+    pub fn transform_vector(&self, vector: Point) -> Option<Point> {
+        self.linear_transform().map(|transform| transform.apply(vector))
+    }
+
+    /// Whether the symbol transform swaps horizontal and vertical field text.
+    pub fn swaps_field_orientation(&self) -> bool {
+        self.linear_transform().is_some_and(|transform| transform.y1 != 0.0)
     }
 
     /// Transform a library pin's electrical connection point.
@@ -465,6 +471,40 @@ mod tests {
             assert_eq!(placement.pin_connection(&pin), Some(connection));
             assert_eq!(placement.pin_root(&pin), Some(root));
         }
+    }
+
+    #[test]
+    fn placement_transforms_vectors_and_reports_field_orientation_swaps() {
+        let cases = [
+            (0.0, None, false, Point::new(1.0, 0.0), Point::new(0.0, 1.0)),
+            (90.0, None, true, Point::new(0.0, -1.0), Point::new(1.0, 0.0)),
+            (180.0, None, false, Point::new(-1.0, 0.0), Point::new(0.0, -1.0)),
+            (270.0, None, true, Point::new(0.0, 1.0), Point::new(-1.0, 0.0)),
+            (0.0, Some(ComponentMirror::X), false, Point::new(1.0, 0.0), Point::new(0.0, -1.0)),
+            (0.0, Some(ComponentMirror::Y), false, Point::new(-1.0, 0.0), Point::new(0.0, 1.0)),
+            (90.0, Some(ComponentMirror::X), true, Point::new(0.0, -1.0), Point::new(-1.0, 0.0)),
+            (90.0, Some(ComponentMirror::Y), true, Point::new(0.0, 1.0), Point::new(1.0, 0.0)),
+        ];
+
+        for (rotation, mirror, swaps, horizontal, vertical) in cases {
+            let placement =
+                ComponentPlacement { rotation, mirror, ..ComponentPlacement::default() };
+            assert_eq!(placement.swaps_field_orientation(), swaps, "{rotation} {mirror:?}");
+            assert_eq!(
+                placement.transform_vector(Point::new(1.0, 0.0)),
+                Some(horizontal),
+                "{rotation} {mirror:?}"
+            );
+            assert_eq!(
+                placement.transform_vector(Point::new(0.0, 1.0)),
+                Some(vertical),
+                "{rotation} {mirror:?}"
+            );
+        }
+
+        let unsupported = ComponentPlacement { rotation: 45.0, ..ComponentPlacement::default() };
+        assert_eq!(unsupported.transform_vector(Point::new(1.0, 0.0)), None);
+        assert!(!unsupported.swaps_field_orientation());
     }
 
     #[test]
