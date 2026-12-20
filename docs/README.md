@@ -28,6 +28,9 @@ known limitations are documented explicitly in each guide.
   schematic editor capabilities, gaps against KiCad 10 and recommended priorities.
 - [PCB editor comparison](PCB_EDITOR_COMPARISON.md) — current PCB editor
   capabilities, gaps against KiCad 10 and recommended priorities.
+- [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md) — source-level inventory
+  of unported KiCad applications, editors, engines, formats, automation and
+  shared infrastructure against the local KiCad checkout.
 - [Editor parity implementation plan](EDITOR_PARITY_PLAN.md) — proposed
   vertical-slice sequence, dependencies and acceptance gates for closing the
   schematic/PCB editing and project-workflow gaps.

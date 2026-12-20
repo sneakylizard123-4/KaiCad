@@ -19,7 +19,7 @@ EDA tool**.
 - Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing; the schematic editor has the eight KiCad schematic menus plus a bottom Search pane, Schematic Hierarchy and automatic Selection Filter panels (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
-- Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire chains with double-click/Enter finish and one-step undo, Shift grid override, no-connect toggling, UUID-based selection, pointer drag-to-move with grid snap, component nudge/rotate/mirror/delete, atomic Reference/Value/Footprint editing, KiCad schematic menus and Properties/Search/Schematic Hierarchy/automatic Selection Filter panes with 64-step history (symbol placement, connectivity, hierarchy navigation and cross-probing planned)
+- Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire chains with pin/wire/junction snapping, automatic T junctions, free/90°/45° line modes, Shift grid override, no-connect toggling, UUID-based selection, Shift/Ctrl and rectangle multi-select, Cut/Copy/Paste/Duplicate, pointer drag-to-move with grid snap, component nudge/rotate/mirror/delete, atomic Reference/Value/Footprint/custom-field editing, reference annotation, Find select-and-center, zoom-to-selection, parsed Reference/Value placement typography, KiCad schematic menus and Properties/Search/Schematic Hierarchy/automatic Selection Filter panes with 64-step history (symbol placement, full connectivity, child-sheet navigation and cross-probing planned)
 - Full schematic and PCB design capabilities target (not complete)
 - Integrated design-rule and electrical-rule checking
 - Advanced PCB routing and engineering analysis
@@ -187,6 +187,7 @@ KaiCad/
     ├── TODO.md                 # tasks, plans, parity program and historical records
     ├── SCHEMATIC_EDITOR_COMPARISON.md # schematic editor gaps vs KiCad 10
     ├── PCB_EDITOR_COMPARISON.md # PCB editor gaps vs KiCad 10
+    ├── KICAD_SOURCE_AUDIT.md   # KiCad source-tree coverage audit and unported subsystems
     ├── EDITOR_PARITY_PLAN.md     # editor-parity vertical slices and gates
     └── SCHEMATIC_EDITOR_ROADMAP.md # schematic-only porting sequence
 ```
@@ -206,6 +207,7 @@ Start with the [documentation index](docs/README.md).
 - [`docs/TODO.md`](docs/TODO.md) — completed work, upcoming tasks, housekeeping, implementation plan, KiCad parity program, Week 16 brief and historical Phase 1/Week 1 records
 - [`docs/SCHEMATIC_EDITOR_COMPARISON.md`](docs/SCHEMATIC_EDITOR_COMPARISON.md) — schematic editor capabilities and missing features versus KiCad 10
 - [`docs/PCB_EDITOR_COMPARISON.md`](docs/PCB_EDITOR_COMPARISON.md) — PCB editor capabilities and missing features versus KiCad 10
+- [`docs/KICAD_SOURCE_AUDIT.md`](docs/KICAD_SOURCE_AUDIT.md) — source-level audit of KiCad subsystems, tools and infrastructure not yet ported to KaiCad
 - [`docs/EDITOR_PARITY_PLAN.md`](docs/EDITOR_PARITY_PLAN.md) — dependency-ordered editor-parity increments and acceptance gates
 - [`docs/SCHEMATIC_EDITOR_ROADMAP.md`](docs/SCHEMATIC_EDITOR_ROADMAP.md) — schematic-only porting sequence, milestones and acceptance gates
 

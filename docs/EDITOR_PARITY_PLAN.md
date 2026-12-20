@@ -10,7 +10,9 @@ clipboard/custom-field, connectivity-aware wire, line-mode, annotation and
 Find/zoom-to-selection slices are implemented and verified (526 workspace
 tests). Symbol placement, geometry-derived connectivity/ERC and child-sheet
 navigation remain open; a bounded standalone PCB slice can proceed in parallel.
-This plan does not claim KiCad feature parity.
+This plan does not claim KiCad feature parity. For the broader source-tree
+inventory of unported KiCad applications, engines, job/API infrastructure and
+shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 
 This document breaks the editor portions of the
 [KiCad parity program](TODO.md#kicad-parity-program) into testable vertical slices. The gap

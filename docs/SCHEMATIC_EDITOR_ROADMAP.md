@@ -4,7 +4,7 @@
 
 This roadmap defines the next porting sequence for making KaiCad a usable KiCad-compatible **schematic editor** (schematic-only for now). It is grounded in the current codebase state on `main` and the read-only fixture projects under `/home/sneak/KicadProjects/` (primary reference: `mesh_hand`).
 
-This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema parity. PCB editor porting comes later.
+This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema parity. PCB editor porting comes later. For the full source-tree inventory of KiCad subsystems and tools not yet ported, including areas outside the schematic editor, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 
 ## Current baseline (already in code)
 
@@ -15,12 +15,14 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
   - atomic `Reference` / `Value` / `Footprint` field edits (undoable), including rewrite of preserved per-symbol and legacy instance references,
   - component pointer drag-to-move with 1.27 mm grid snap and Shift override (live preview, one undoable commit, Esc cancel), plus nudge (arrow keys/API), CCW/CW rotation and horizontal/vertical mirror with property placements transformed (undoable),
   - pan/zoom/fit canvas transform, fixed 1.27mm grid, wire preview chain with finish/backspace/cancel,
-  - eight source-aligned KiCad schematic menus with honest enabled/disabled entries, Properties right-dock tab, Search bottom pane, Schematic Hierarchy and automatic Selection Filter panels, Open Recent/Import/Export/Attributes/Variants/External Plugins/Set Language/Help structure, `Ctrl+G`/`Ctrl+H` pane shortcuts and source-aligned action shortcuts (UI-9), and pointer drag-to-move for the selected root-sheet object with preview/commit/cancel and pan fallback (UI-10).
+  - eight source-aligned KiCad schematic menus with honest enabled/disabled entries, Properties right-dock tab, Search bottom pane, Schematic Hierarchy and automatic Selection Filter panels, Open Recent/Import/Export/Attributes/Variants/External Plugins/Set Language/Help structure, `Ctrl+G`/`Ctrl+H` pane shortcuts and source-aligned action shortcuts (UI-9), and pointer drag-to-move for the selected root-sheet object with preview/commit/cancel and pan fallback (UI-10),
+  - Shift/Ctrl and rectangle multi-selection, clipboard cut/copy/paste/duplicate with fresh UUIDs, custom-field add/edit/remove (UI-11), snapping to pins/wire endpoints/junctions with automatic T junctions and free/90°/45° line modes (UI-12), reference annotation, Find select-and-center and zoom-to-selection (UI-13),
+  - field typography honoring parsed absolute positions, rotation, font size and effective justification under symbol rotation/mirror, scaled with zoom.
 - M1 landed and M2 is partly landed:
   - `core` symbol/component model includes graphics (rectangle/polyline/circle/arc/text), pins with decoration styles, units/body styles/mirror/placement transforms and atomic rotate/mirror methods.
   - `kicad-parser` parses embedded `lib_symbols` into `SchematicData.symbols` (arcs, text, pin styles, nested unit/body-style context), placed-symbol fields (`lib_name`, pins, body_style/convert, mirror), property placements (position, rotation, font size, justification) and typed child-sheet pins; export writes mirror/convert, property rotation and updated instance references.
   - GUI renders resolved symbol bodies/pins/labels (rect/polyline/circle/arc, symbol text, pin lines/names/numbers and decorations), Reference/Value fields at parsed KiCad placements, read-only child-sheet pin markers/labels and millimetre-sized text that scales with zoom; hit testing uses parsed body figures and visible pin geometry with placeholder fallback; KiCad-style schematic toolbar shell assets/actions remain (unsupported actions stay visible but disabled).
-- Studio is being moved to schematic-only UX; PCB paths/actions should not open a PCB editor in this mode.
+- Studio is being moved to schematic-only UX; the Project Manager launcher enables schematic rows and leaves board rows disabled for the schematic-only build, while direct `.kicad_pcb` launch and the standalone PCB surface remain available. For unported KiCad source breadth outside this roadmap, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 
 ## Constraints / rules
 

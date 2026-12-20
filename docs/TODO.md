@@ -339,6 +339,7 @@ Finish earlier tools before starting later ones, except for shared plumbing
 (project model, library tables, file interchange) needed by the active tool.
 Gap inventories: [schematic comparison](SCHEMATIC_EDITOR_COMPARISON.md),
 [PCB comparison](PCB_EDITOR_COMPARISON.md),
+[KiCad source coverage audit](KICAD_SOURCE_AUDIT.md),
 [editor parity plan](EDITOR_PARITY_PLAN.md) and
 [schematic porting roadmap](SCHEMATIC_EDITOR_ROADMAP.md).
 
@@ -358,7 +359,7 @@ their tool exists.
 - [x] Open connected schematic documents from the launcher and prompt on dirty documents before switch, close and exit (board rows report schematic-only build)
 - [x] Native file picker for New/Open Project and schematic/board open/save
 - [ ] Backup/autosave and persistent per-project display settings
-- [ ] Enable the remaining launcher rows as their tools land: schematic editor, PCB editor, symbol editor, footprint editor, Gerber viewer, calculator tools, drawing sheet editor, plugins
+- [ ] Enable the remaining launcher rows as their tools land: PCB editor, symbol editor, footprint editor, Gerber viewer, calculator tools, drawing sheet editor, plugins (schematic editor rows are enabled)
 
 ### 2. Schematic editor
 
@@ -367,25 +368,35 @@ an eight-menu KiCad schematic menu bar matching `eeschema/menubar.cpp`;
 Properties, Search, Schematic Hierarchy (Hierarchy Navigator) and automatic
 Selection Filter dock panels; root-sheet selection by parsed symbol
 body/pin geometry and by UUID for wires, junctions, no-connects and labels;
-parsed symbol arcs/text, pin decorations, Reference/Value/system fields and
-read-only child-sheet sheet-pin labels; atomic Reference/Value/Footprint
-editing, component pointer drag/nudge/rotate/mirror/delete (dragging a selected
-root-sheet object previews and commits one grid-snapped move; Shift bypasses
-snap) with KiCad instance records preserved; placement/deletion of wires,
-junctions, no-connects and local/global
-labels, continuous wire chains, zoom-scaled millimetre text and shared
-undo/redo. Unsupported toolbar and menu actions are visible but disabled.
+Shift/Ctrl additive and rectangle multi-selection, Select All/Unselect,
+Cut/Copy/Paste/Duplicate with fresh UUIDs, annotation and Find select-and-center;
+parsed symbol arcs/text, pin decorations, Reference/Value/system fields with
+KiCad effective placement/rotation/font-size/justification typography and
+read-only child-sheet sheet-pin labels; atomic Reference/Value/Footprint/custom
+field editing and add/remove, component pointer drag/nudge/rotate/mirror/delete
+(dragging a selected root-sheet object previews and commits one grid-snapped
+move; Shift bypasses snap) with KiCad instance records preserved;
+placement/deletion of wires, junctions, no-connects and local/global labels,
+continuous wire chains with free/90°/45° line modes, pin/wire/junction snapping,
+automatic T junctions, zoom-scaled millimetre text and shared undo/redo.
+Unsupported toolbar and menu actions are visible but disabled. For the full
+source-level inventory beyond the editor, see the
+[KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 
 - [x] Real symbol fidelity and hit testing (roadmap M1): parsed rectangle/polyline/circle/arc graphics, symbol text, pin names/numbers, pin decorations and Reference/Value field placement/font/rotation/justify render; nested unit/body-style context and body/pin-aware hit testing work on parsed geometry, with placeholder fallback for unresolved symbols. Bezier graphics, exact pin-decoration shapes and hidden power pins remain unconverted
 - [x] Component transforms, deletion and Reference editing (M2 slice): arrow-key/API move of selected root-sheet objects with property placements, CCW/CW rotate and horizontal/vertical mirror with layout preserved, component deletion removing preserved instance records while keeping `lib_symbols`, and atomic Reference/Value/Footprint edits that rewrite per-symbol and legacy instance references
 - [x] Schematic menus and dock panels (UI-9): eight source-accurate KiCad schematic menus with Open Recent, Import/Export, Attributes, Variants, External Plugins, Set Language and standard Help entries; supported commands enabled and the rest disabled; View → Panels lists Properties, Version Control, Search, Hierarchy Navigator, Net Navigator, Design Blocks and Remote Symbols with Properties/Search/Hierarchy working; Search is a bottom pane toggled by `Ctrl+G`; Schematic Hierarchy uses `Ctrl+H`; Selection Filter shows automatically with Schematic Hierarchy or Properties; Search filters symbols/root-sheet labels and selects results; Selection Filter limits which object types the Select tool hits; Schematic Hierarchy lists loaded sheets and child-sheet symbols
 - [x] Pointer drag-to-move (UI-10): dragging the currently selected root-sheet object previews with 1.27 mm grid snap (Shift bypasses), commits one undoable edit on release and cancels on Esc; dragging elsewhere still pans the canvas
+- [x] Multi-selection, clipboard and custom fields (UI-11): Shift/Ctrl additive selection, Rectangle box selection, Select All/Unselect, multi-object move/delete, Cut/Copy/Paste/Duplicate with fresh deterministic UUIDs and custom field add/edit/remove
+- [x] Wire snapping, automatic junctions and line modes (UI-12): pin/wire-endpoint/junction snapping, automatic T junctions, free/90°/45° wire modes and Shift bypass
+- [x] Annotation, Find and zoom-to-selection (UI-13): prefix-based annotation preserving unique references, Find pane focus with Enter/click select-and-center and Zoom to Selected Objects
+- [x] Property text placement follow-up: Reference/Value fields render at parsed positions with effective rotation/justification under symbol transforms, font-size scaling and bounds fallback
 - [ ] Core object editing remaining (roadmap M2 / parity M2–M3): lasso selection, general property dialogs, direct field position/style/visibility editing and wire-preserving drag semantics
-- [ ] Symbol placement and remaining annotation scope (parity M3): symbol chooser/browser from an explicit `.kicad_sym` or project library table, placement, power symbols, manual/scope/ordering annotation controls and undoable compound placement
-- [ ] Connectivity-aware wiring (roadmap M3 / parity M4): snap wire endpoints to pins, junctions and wire endpoints; automatic junctions; wire geometry drag/edit; configurable 45°/90° modes; net highlight and connectivity inspection
+- [ ] Symbol placement and remaining annotation scope (parity M3): symbol chooser/browser from an explicit `.kicad_sym` or project library table, placement, power symbols, multi-unit/body-style selection and manual/scope/ordering annotation controls beyond the existing prefix annotation command
+- [ ] Complete connectivity-aware wiring (roadmap M3 / parity M4): wire geometry drag/edit, connectivity-preserving drag and junction maintenance during later edits, net highlight and connectivity inspection
 - [ ] Geometry-derived connectivity and integrated ERC (parity M4): deterministic net identity from semantic anchors, pin-conflict and connectivity rules, ERC action/markers panel/navigation, severity and exclusions
 - [ ] Hierarchy and multi-sheet support (roadmap M4): recursive child-sheet loading, navigable hierarchy tree/breadcrumbs and top-level sheet creation, hierarchical labels and editable/synchronized sheet pins, cross-sheet global/power connectivity, sheet settings/title block (the Schematic Hierarchy pane, menu label Hierarchy Navigator, lists loaded sheets and child-sheet symbols read-only)
-- [ ] Buses, bus entries/members, directive labels, net/component classes and general drawing objects/text
+- [ ] Buses, bus entries/members, directive labels, net/component classes, rule areas and general drawing objects/text/tables/images
 - [ ] Symbol Fields Table, find/replace tool, general property dialogs, configurable grid/snapping, preferences and keyboard workflow
 - [ ] Remaining schematic shell: Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator, Message and ERC-results panels; panel close buttons and saved panel layout; right-click canvas context menus; Open Recent persistence, Import/Export actions and disabled menu commands
 - [ ] Footprint assignment, forward/back annotation, cross-probing and ratsnest together with the PCB editor (parity M5)
@@ -401,7 +412,9 @@ arcs/text/pin decorations with body/pin hit testing, component nudge,
 rotate/mirror, deletion and Reference editing were completed in UI-7/UI-8; the
 source-aligned KiCad schematic menu bar and the Properties, Search, Schematic
 Hierarchy and automatic Selection Filter panels were completed in UI-9; pointer
-drag-to-move was completed in UI-10 (see Done above). **Partial**
+drag-to-move was completed in UI-10; multi-selection/clipboard/custom fields in
+UI-11; snapping/auto-junctions/line modes in UI-12; annotation/Find/zoom-to-
+selection in UI-13 (see Done above). **Partial**
 means a lower-level engine or a narrow subset exists; **Missing** means Studio
 exposes no such workflow.
 
@@ -415,9 +428,9 @@ exposes no such workflow.
 6. **General and custom field editing** — Partial: Reference/Value/Footprint and general/custom fields edit atomically, with custom-field add/remove and placement round-trip; field visibility/style/position editing, datasheet semantics and general wire/label/sheet property dialogs are missing.
 7. **Symbol Fields Table** — Missing: no bulk multi-symbol field editor.
 8. **Remaining symbol path and pin fidelity** — Partial: arcs/text/pin decorations and body/pin hit tests exist; Bezier curves, exact KiCad pin-decoration geometry, hidden power pins, unconnected-pin markers and text variables/hyperlinks remain.
-9. **Pin, wire and junction snapping while wiring** — Missing: wire points only snap to the grid or bypass it with Shift.
-10. **Automatic junctions and connectivity-preserving drag** — Partial: junction placement and no-connect toggle exist; no junction creation on T-connections or maintenance during edits.
-11. **Wire geometry and routing modes** — Partial: continuous chain entry only; no configurable 90°/45°/any-angle modes or editing of existing wire geometry.
+9. **Pin, wire and junction snapping while wiring** — Partial: wire entry clicks snap to nearby pins, wire endpoints and junctions before the 1.27 mm grid, finished chains add automatic T junctions and Shift bypasses snapping. Grid-free snapping to labels, sheets/buses and configurable snap thresholds are missing.
+10. **Automatic junctions and connectivity-preserving drag** — Partial: junction placement, no-connect toggle and automatic T junctions for newly drawn wire chains exist; existing-object junction cleanup and connectivity-preserving drag are missing.
+11. **Wire geometry and routing modes** — Partial: continuous chain entry with free, 90° and 45° line modes exists; editing or dragging existing wire geometry and richer routing options remain missing.
 12. **Canvas-derived connectivity and net inspection** — Partial: schematic engine has netlist/graph APIs, but the GUI does not derive nets from canvas geometry; no net highlight or navigator.
 13. **Interactive ERC and pin-conflict rules** — Partial: a five-rule backend exists; the GUI has no ERC action, markers/navigation, severity/exclusions or configurable pin-conflict map.
 14. **Multi-sheet loading and hierarchy navigator** — Partial: the Schematic Hierarchy pane (Hierarchy Navigator) lists loaded sheets and child-sheet symbols with file names and pin counts; no recursive child-sheet loading, top-level sheet creation, tree actions or breadcrumbs.
@@ -452,7 +465,7 @@ exposes no such workflow.
 
 **Menus, panels and shell**
 
-37. **Context menus and full menu commands** — Partial: the eight KiCad schematic menus now mirror `eeschema/menubar.cpp` with Open Recent, Import/Export, Attributes, Variants, External Plugins, Set Language and standard Help entries, but there are no right-click canvas/object context menus, Open Recent is session-local only, Import/Export and most menu commands are disabled placeholders, and menus cannot be configured.
+37. **Context menus and full menu commands** — Partial: the eight KiCad schematic menus now mirror `eeschema/menubar.cpp` with Open Recent, Import/Export, Attributes, Variants, External Plugins, Set Language and standard Help entries; implemented commands (Save As/Quit, clipboard/Delete, Select All/Unselect All, Find, Zoom to Selected Objects, Switch to Project Manager, About and tool actions) are enabled, while Import/Export, compare, setup/page/print/plot, attributes, sheet navigation, display toggles, ERC, board transfer, calculator, variants, plugins, preferences/language and most Help entries remain disabled placeholders. There are no right-click canvas/object context menus, Open Recent is session-local only, and menus cannot be configured.
 38. **Remaining dock panels and message panel** — Partial: Properties (right dock with Appearance), Search (bottom pane, with Enter/click select-and-center), Schematic Hierarchy and automatic Selection Filter work; Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator, ERC-results and Message panels, panel close buttons or saved panel layout, and search hidden-field/metadata/wildcard/regex options are missing.
 
 ### 3. PCB editor
@@ -462,7 +475,9 @@ software viewport with pan/zoom/fit, grid and copper-layer visibility, named
 board-local nets, click-to-route track editing with through vias, board-object
 selection/nudge/rotate/flip/delete with undo/redo, event-driven DRC with
 clickable locations, and `.kicad_pcb` subset interchange with source
-preservation.
+preservation. For the source-level gap inventory covering routing, DRC
+providers, exporters/importers, footprint editing and companion tools, see the
+[KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 
 - [ ] Standalone board editing foundation (PCB-1): stable footprint UUID identity replacing vector indices, validated board-local nets with pad net assignment, explicit `.kicad_mod` file placement with preview/commit/cancel, shared placed-pad transform for rotated/back-side footprints, DRC preflight and undo for every edit
 - [ ] Core object and route editing (PCB-2): numeric footprint/pad/track/via properties, mouse-centric move/drag, multi-object selection and filters, clipboard/copy/paste/duplicate, align/distribute; expose track width/layer controls; live preview/commit/cancel routing, mitring, arc corners, layer/via switching and delete-and-reroute
@@ -814,10 +829,15 @@ not yet have a complete EDA workflow. Detailed interactive gap audits are in the
 canonical project-wide interoperability and delivery reference. The
 [editor parity implementation plan](EDITOR_PARITY_PLAN.md) breaks the interactive
 work into bounded increments with explicit acceptance gates. The M0 baseline,
-M1 standalone schematic selection/field/wire-editing slice and the bounded
-UI-6 schematic rendering fixes (parsed field placement, sheet-pin labels and
-zoom-scaled text) are complete and verified; the remaining M2 symbol
-fidelity/hit testing and the planned standalone PCB-1 slice are next.
+M1 standalone schematic selection/field/wire-editing slice, UI-1 through UI-13
+increments (launcher hardening, schematic shell/menus/panels, symbol graphics
+and hit testing, component editing, pointer drag, multi-selection/clipboard,
+connectivity-aware wiring, annotation, Find and zoom-to-selection) and the
+schematic property-text placement follow-up are complete and verified (526
+workspace tests). Symbol placement, hierarchy, geometry-derived connectivity/ERC
+and integrated PCB work remain open. For the source-tree inventory of
+unported KiCad applications, formats, automation and shared infrastructure, see
+the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 This is not full KiCad parity. The current Studio shell additionally adopts
 KiCad 10's dark chrome, light schematic worksheet, exact default canvas colours,
 tool/dock layout and code-drawn vector icons. That visual alignment is not a
@@ -825,13 +845,13 @@ claim of pixel-identical widgets or complete editing workflows.
 
 | Area | Implemented now | Missing for parity |
 |------|-----------------|--------------------|
-| **Project model** | `core::Project` with schematic and board metadata; `PcbDesign` JSON; SQLite project/board persistence; `.kicad_pro` JSON preserved; recursive project-bundle load/save with `sym-lib-table`/`fp-lib-table` and `${KIPRJMOD}` library copying | One project document that owns schematic and board together; project manager and installed-library discovery |
+| **Project model** | `core::Project` with schematic and board metadata; `PcbDesign` JSON; SQLite project/board persistence; `.kicad_pro` JSON preserved; recursive project-bundle load/save with `sym-lib-table`/`fp-lib-table` and `${KIPRJMOD}` library copying; ported Project Manager launcher with Project Files tree, connected schematic opening, dirty prompts, persistent recents and native file dialogs | One project document that owns schematic and board together; board opening from the launcher; installed-library discovery, project settings, jobsets, local history and autosave/recovery |
 | **Schematic** | Symbols, sheets, nets, wires/labels data types; netlist generation; connectivity graph; five ERC rules; KiCad netlist export; `.kicad_sch` subset read/write with opaque source preservation; Studio Select/Wire/Junction/No-Connect/Local Label/Global Label tools, continuous wire-chain preview/commit with pin/wire-endpoint/junction snapping, automatic T junctions, free/90/45 line modes and Shift override, no-connect toggling, parsed symbol body/pin geometry, shift/ctrl and rectangle multi-select, clipboard cut/copy/paste/duplicate with fresh UUIDs, root-sheet object move/delete, pointer drag-to-move, component nudge/rotate/mirror/delete, atomic Reference/Value/Footprint and custom-field editing with instance-reference rewriting, annotation, Find/select-and-center and zoom-to-selection, parsed arcs/text/pin decorations and field placement, source-aligned eight KiCad schematic menus, Properties/Search/Schematic Hierarchy/automatic Selection Filter panes, shared undo/redo, pan/zoom and 1.27 mm placement | Symbol placement and chooser; hierarchical label placement, editable sheet pins, recursive child-sheet loading and hierarchy navigation; bus drawing; geometry-based connectivity and integrated ERC; context menus; Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator and Message panels; exports/plotting |
-| **PCB** | Outline geometry; layer stack validation; footprint libraries; pads, tracks, vias, copper arcs, zones, keepouts and board graphics; shape-aware DRC; single/multi-layer A* routing; push-and-shove; blind/buried vias; click-to-route track editor with undo; selection, nudging, footprint rotation/flipping and deletion | Footprint placement from a library; pad/via editing; zone editing and pouring; net classes and impedance rules; differential pairs; length matching; ratsnest; stackup editor; measurement |
+| **PCB** | Outline geometry; layer stack validation; footprint libraries; pads, tracks, vias, copper arcs, zones, keepouts and board graphics; shape-aware DRC; single/multi-layer A* routing; push-and-shove; blind/buried vias; standalone Studio board editor with click-to-route track/through-via editing and undo, selection, nudging, footprint rotation/flipping, deletion, event-driven clickable DRC report and basic software 2D/3D preview | Footprint placement from a library; pad/via editing; zone editing and pouring; stackup editor; interactive router modes; net classes and impedance/custom rules; differential pairs; length matching; full DRC providers; ratsnest; measurement; fab/mechanical output; 3D models |
 | **Manufacturing** | None | Gerber, Excellon drill, BOM, pick-and-place, 3D models and enclosure/manufacturing packages |
 | **Libraries** | KiCad `.kicad_sym` import; `.kicad_mod` import/export; KaiCad JSON footprint libraries; `sym-lib-table`/`fp-lib-table` parsing and rewriting | Symbol and footprint editors; global library discovery, versioned libraries and library management UI |
 | **Board compatibility** | `.kicad_pcb` subset import/export; semantic zones, keepouts, arcs, graphics, pad shapes and project DRC rules; unknown constructs retained and re-emitted; footprint rotation and side preserved; explicit warnings; `kai-cad pcb import|export` | Full-fidelity round trip for custom pad primitives, dimensions and every setup field; broader third-party project corpus |
-| **User interface** | Native Studio window with a ported KiCad 10.99 Project Manager launcher using original assets, eight editor/utility entries, New/Open Project, persistent recent projects, a `ProjectBundle`-backed Project Files tree, connected schematic opening, dirty-document prompts and native OS file dialogs; compact editor menus, code-drawn vector toolbars, source-aligned KiCad schematic menu bar, left tool palettes, Appearance/Properties right dock, Search bottom pane, Schematic Hierarchy and automatic Selection Filter panels and coordinate/grid/zoom/units status bars; KiCad default PCB/schematic canvas palettes; board 2D/3D viewport, layer visibility, named-net creation, navigable DRC, track routing and object editing; schematic placement/selection/deletion and existing field editing with shared undo/redo | Unified project workspace; real schematic symbol editor and placement; footprint placement from a library; copy/paste; context menus; Version Control/Net Navigator/Design Blocks/Remote Symbols/Simulator panels; preferences; complete editing commands and keyboard workflow |
+| **User interface** | Native Studio window with a ported KiCad 10.99 Project Manager launcher using original assets, eight editor/utility entries, New/Open Project, persistent recent projects, a `ProjectBundle`-backed Project Files tree, connected schematic opening, dirty-document prompts and native OS file dialogs; compact editor menus, code-drawn vector toolbars, source-aligned KiCad schematic menu bar, left tool palettes, Appearance/Properties right dock, Search bottom pane, Schematic Hierarchy and automatic Selection Filter panels and coordinate/grid/zoom/units status bars; KiCad default PCB/schematic canvas palettes; board 2D/3D viewport, layer visibility, named-net creation, navigable DRC, track routing and object editing; schematic placement/selection/multi-select/clipboard/annotation/find/field editing with shared undo/redo and source-aligned disabled placeholders | Unified project workspace; real schematic symbol editor and placement; footprint placement from a library; context menus; Version Control/Net Navigator/Design Blocks/Remote Symbols/Simulator/ERC panels; preferences; complete editing commands and keyboard workflow; companion tools (CvPcb, GerbView, 3D viewer, calculator, page layout) and automation |
 | **Compatibility** | Export-only KiCad netlist; `.kicad_sym` import; `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` read/write; unknown-node preservation; five-fixture corpus; all 19 installed template boards and 19 project hierarchies with schematics validated through KiCad 10.0.6 | Full semantic `.kicad_sch` support, custom pad primitives, dimensions and a broader third-party project corpus |
 | **Ecosystem** | kAI suggestion validation; collaboration data structures; local plugin metadata registry | Model-backed kAI generation; network sync transport; plugin execution and sandboxing; Python/scripting compatibility; SPICE/simulation integration |
 | **Rendering** | Deterministic CPU 2D/3D rasterizer | Vulkan GPU backend and larger-scene performance work |

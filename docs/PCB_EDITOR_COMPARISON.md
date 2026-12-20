@@ -7,7 +7,9 @@ The largest gaps are library-driven schematic integration, direct board-object
 editing, manufacturing output and advanced routing/manufacturing rules.
 
 For wider compatibility claims, see the
-[KiCad parity program](TODO.md#kicad-parity-program). The bounded implementation sequence,
+[KiCad parity program](TODO.md#kicad-parity-program). For the full source-tree
+inventory of unported KiCad applications, engines, formats and infrastructure,
+see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md). The bounded implementation sequence,
 including the planned standalone PCB-1 slice, is in the
 [editor parity plan](EDITOR_PARITY_PLAN.md). The schematic-specific comparison
 is in [Schematic Editor vs KiCad 10](SCHEMATIC_EDITOR_COMPARISON.md).
@@ -22,6 +24,10 @@ especially:
 - `crates/gui/src/document.rs`: board loading, saving and retained source.
 - `crates/pcb/src/`: board model, DRC and routing engines.
 - `crates/renderer/src/`: the deterministic software 2D/3D renderer.
+
+The full source-tree inventory of unported KiCad tools, engines, exporters and
+shared infrastructure is in the
+[KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 
 The reference is the official
 [KiCad 10 PCB Editor manual](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html),
@@ -59,7 +65,7 @@ has no corresponding user-facing workflow.
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Unified schematic/PCB project | **Missing** | The launcher opens standalone documents; there is no project workspace linking schematic, PCB, libraries and settings. |
+| Unified schematic/PCB project | **Partial** | The launcher loads a `ProjectBundle` Project Files tree, opens connected schematics and prompts on dirty documents; board rows report the schematic-only build and Studio still opens `.kicad_pcb` directly as an independent document. There is no unified in-memory project linking schematic, board, libraries and settings. |
 | Update PCB from schematic | **Missing** | No forward annotation, automatic footprint/net creation, reference matching, removal/update preview or error report. |
 | Back annotation | **Missing** | No update of schematic references/fields from board changes or geographical re-annotation workflow. |
 | Netlist/ratsnest workflow | **Missing** | No schematic-derived connectivity, dynamic ratsnest, connection-line controls or live update as nets are routed. |
