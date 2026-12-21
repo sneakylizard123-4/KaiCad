@@ -21,7 +21,8 @@ use core::component::{
     Component, ComponentMirror, ComponentPlacement, ComponentProperty, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::project::SchematicData;
-use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire};
+use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire};
+use core::symbol::PinType;
 use renderer::BoardView;
 use uuid::Uuid;
 
@@ -73,6 +74,12 @@ pub enum SchematicTool {
     LocalLabel,
     /// Place a global net label on the grid.
     GlobalLabel,
+    /// Place a hierarchical net label on the active child sheet.
+    HierarchicalLabel,
+    /// Place a library symbol from the active symbol catalog.
+    PlaceSymbol,
+    /// Place a power symbol from the active symbol catalog.
+    PlacePower,
 }
 
 /// Selected root-sheet object, identified independently of list positions.
@@ -279,8 +286,12 @@ pub enum SchematicEditError {
     CannotRemoveCoreField,
     /// The clipboard has no objects to paste.
     EmptyClipboard,
-    /// The requested label type has no toolbar placement tool (hierarchical or power).
+    /// The requested label type has no toolbar placement tool (power labels).
     UnsupportedLabelType,
+    /// A symbol definition is empty or has no pins for the requested unit.
+    InvalidSymbol,
+    /// A sheet name, file name or size is not valid.
+    InvalidSheet,
 }
 
 impl fmt::Display for SchematicEditError {
@@ -328,7 +339,16 @@ impl fmt::Display for SchematicEditError {
             }
             Self::EmptyClipboard => write!(formatter, "the schematic clipboard is empty"),
             Self::UnsupportedLabelType => {
-                write!(formatter, "only local and global labels can be placed from the toolbar")
+                write!(
+                    formatter,
+                    "power labels are placed by power symbols; use local, global or hierarchical labels"
+                )
+            }
+            Self::InvalidSymbol => {
+                write!(formatter, "the symbol has no library id or no pins for the selected unit")
+            }
+            Self::InvalidSheet => {
+                write!(formatter, "the sheet name, file name or size is not valid")
             }
         }
     }
@@ -430,6 +450,9 @@ pub struct SchematicDocument {
     redo_stack: Vec<SchematicData>,
     dirty: bool,
     warnings: Vec<String>,
+    active_sheet: Uuid,
+    sheet_history: Vec<Uuid>,
+    sheet_history_index: usize,
 }
 
 impl SchematicDocument {
@@ -541,6 +564,13 @@ impl SchematicDocument {
 
     /// Wrap existing schematic data, discarding any previous path and history.
     pub fn from_data(data: SchematicData) -> Self {
+        let active_sheet = data
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_none())
+            .or_else(|| data.sheets.first())
+            .map(|sheet| sheet.id)
+            .unwrap_or_else(Uuid::nil);
         Self {
             data,
             path: None,
@@ -557,6 +587,9 @@ impl SchematicDocument {
             redo_stack: Vec::new(),
             dirty: false,
             warnings: Vec::new(),
+            active_sheet,
+            sheet_history: vec![active_sheet],
+            sheet_history_index: 0,
         }
     }
 
@@ -587,6 +620,12 @@ impl SchematicDocument {
     /// The current schematic data.
     pub fn data(&self) -> &SchematicData {
         &self.data
+    }
+
+    /// Write the current hierarchy to a snapshot path without changing the
+    /// document path or dirty flag. Used for autosave and recovery files.
+    pub fn save_snapshot(&self, path: impl AsRef<Path>) -> Result<(), DocumentError> {
+        crate::document::save_schematic(&self.data, path)
     }
 
     /// File path when opened or previously saved.
@@ -640,6 +679,104 @@ impl SchematicDocument {
     /// The root sheet, if there is one.
     pub fn root_sheet(&self) -> Option<&Sheet> {
         self.root_sheet_index().map(|index| &self.data.sheets[index])
+    }
+
+    /// The sheet currently shown and edited.
+    pub fn active_sheet(&self) -> Option<&Sheet> {
+        self.active_sheet_index().map(|index| &self.data.sheets[index])
+    }
+
+    /// Stable ID of the sheet currently shown and edited.
+    pub fn active_sheet_id(&self) -> Option<Uuid> {
+        self.active_sheet_index().map(|index| self.data.sheets[index].id)
+    }
+
+    /// Switch the active edit sheet and record it in navigation history.
+    pub fn set_active_sheet(&mut self, id: Uuid) -> bool {
+        if !self.data.sheets.iter().any(|sheet| sheet.id == id) {
+            return false;
+        }
+        if self.active_sheet != id {
+            self.sheet_history.truncate(self.sheet_history_index + 1);
+            if self.sheet_history.len() >= 64 {
+                self.sheet_history.remove(0);
+            } else {
+                self.sheet_history_index += 1;
+            }
+            self.sheet_history.push(id);
+            self.active_sheet = id;
+        }
+        self.selections.clear();
+        self.pending_points.clear();
+        self.tool = SchematicTool::Select;
+        true
+    }
+
+    /// Whether sheet back navigation has an earlier entry.
+    pub fn can_navigate_back(&self) -> bool {
+        self.sheet_history_index > 0
+    }
+
+    /// Whether sheet forward navigation has a later entry.
+    pub fn can_navigate_forward(&self) -> bool {
+        self.sheet_history_index + 1 < self.sheet_history.len()
+    }
+
+    /// Navigate to the previous sheet in history.
+    pub fn navigate_back(&mut self) -> bool {
+        if !self.can_navigate_back() {
+            return false;
+        }
+        self.sheet_history_index -= 1;
+        let id = self.sheet_history[self.sheet_history_index];
+        self.show_sheet(id)
+    }
+
+    /// Navigate to the next sheet in history.
+    pub fn navigate_forward(&mut self) -> bool {
+        if !self.can_navigate_forward() {
+            return false;
+        }
+        self.sheet_history_index += 1;
+        let id = self.sheet_history[self.sheet_history_index];
+        self.show_sheet(id)
+    }
+
+    /// Navigate to the parent of the active sheet.
+    pub fn navigate_up(&mut self) -> bool {
+        let Some(parent) = self.active_sheet().and_then(|sheet| sheet.parent) else {
+            return false;
+        };
+        self.set_active_sheet(parent)
+    }
+
+    fn show_sheet(&mut self, id: Uuid) -> bool {
+        if !self.data.sheets.iter().any(|sheet| sheet.id == id) {
+            return false;
+        }
+        self.active_sheet = id;
+        self.selections.clear();
+        self.pending_points.clear();
+        self.tool = SchematicTool::Select;
+        true
+    }
+
+    /// Sheet chain from root to the active sheet, for breadcrumbs.
+    pub fn active_sheet_chain(&self) -> Vec<Uuid> {
+        let mut chain = Vec::new();
+        let mut current = self.active_sheet_id();
+        while let Some(id) = current {
+            if chain.contains(&id) {
+                break;
+            }
+            let Some(sheet) = self.data.sheets.iter().find(|sheet| sheet.id == id) else {
+                break;
+            };
+            chain.push(id);
+            current = sheet.parent;
+        }
+        chain.reverse();
+        chain
     }
 
     /// Zoom by `factor` around the current centre.
@@ -779,7 +916,7 @@ impl SchematicDocument {
                 }
                 SchematicSelection::Wire(id) => {
                     let Some(wire) = self
-                        .root_sheet()
+                        .active_sheet()
                         .and_then(|root| root.wires.iter().find(|wire| wire.id == id))
                     else {
                         continue;
@@ -797,7 +934,7 @@ impl SchematicDocument {
                 }
                 SchematicSelection::Junction(id) => {
                     if let Some(junction) = self
-                        .root_sheet()
+                        .active_sheet()
                         .and_then(|root| root.junctions.iter().find(|junction| junction.id == id))
                     {
                         let position = junction.position;
@@ -806,7 +943,7 @@ impl SchematicDocument {
                 }
                 SchematicSelection::NoConnect(id) => {
                     if let Some(no_connect) = self
-                        .root_sheet()
+                        .active_sheet()
                         .and_then(|root| root.no_connects.iter().find(|marker| marker.id == id))
                     {
                         let position = no_connect.position;
@@ -815,7 +952,7 @@ impl SchematicDocument {
                 }
                 SchematicSelection::Label(id) => {
                     if let Some(label) = self
-                        .root_sheet()
+                        .active_sheet()
                         .and_then(|root| root.labels.iter().find(|label| label.id == id))
                     {
                         include([
@@ -868,6 +1005,11 @@ impl SchematicDocument {
         if !self.data.components.iter().any(|component| component.id == id) {
             return false;
         }
+        if let Some(sheet_id) = self.sheet_of_component(id)
+            && Some(sheet_id) != self.active_sheet_id()
+        {
+            self.set_active_sheet(sheet_id);
+        }
         self.pending_points.clear();
         self.tool = SchematicTool::Select;
         self.selections = vec![SchematicSelection::Component(id)];
@@ -891,7 +1033,8 @@ impl SchematicDocument {
 
     /// Select a root-sheet label by stable ID without changing document data.
     pub fn select_label(&mut self, id: Uuid) -> bool {
-        if !self.root_sheet().is_some_and(|root| root.labels.iter().any(|label| label.id == id)) {
+        if !self.active_sheet().is_some_and(|sheet| sheet.labels.iter().any(|label| label.id == id))
+        {
             return false;
         }
         self.pending_points.clear();
@@ -900,7 +1043,38 @@ impl SchematicDocument {
         true
     }
 
-    /// Find components and root-sheet labels whose names or fields contain `query`.
+    /// The currently selected label on the active sheet.
+    pub fn selected_label(&self) -> Option<&Label> {
+        let SchematicSelection::Label(id) = self.selection()? else {
+            return None;
+        };
+        self.active_sheet()?.labels.iter().find(|label| label.id == id)
+    }
+
+    /// Rename the selected label as one undoable edit.
+    pub fn set_selected_label_name(&mut self, name: &str) -> Result<bool, SchematicEditError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > LABEL_NAME_MAX_LEN {
+            return Err(SchematicEditError::InvalidLabelName);
+        }
+        let Some(SchematicSelection::Label(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let Some(label) = candidate.sheets[index].labels.iter_mut().find(|label| label.id == id)
+        else {
+            return Err(SchematicEditError::MissingComponent);
+        };
+        if label.name == name {
+            return Ok(false);
+        }
+        label.name = name.to_string();
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Find components and active-sheet labels whose names or fields contain `query`.
     ///
     /// Matching is case-insensitive substring matching. An empty query lists
     /// every component and root-sheet label in document order. Child-sheet
@@ -940,8 +1114,8 @@ impl SchematicDocument {
                 });
             }
         }
-        if let Some(root) = self.root_sheet() {
-            for label in &root.labels {
+        if let Some(sheet) = self.active_sheet() {
+            for label in &sheet.labels {
                 if needle.is_empty() || label.name.to_lowercase().contains(&needle) {
                     let kind = match label.label_type {
                         LabelType::Local => "local",
@@ -1020,11 +1194,17 @@ impl SchematicDocument {
         self.pending_points.clear();
         self.tool = SchematicTool::Select;
         let mut selections = Vec::new();
+        let active_id = self.active_sheet_id();
         if self.filter.components {
-            selections
-                .extend(self.data.components.iter().map(|c| SchematicSelection::Component(c.id)));
+            selections.extend(
+                self.data
+                    .components
+                    .iter()
+                    .filter(|component| self.sheet_of_component(component.id) == active_id)
+                    .map(|c| SchematicSelection::Component(c.id)),
+            );
         }
-        if let Some(root) = self.root_sheet() {
+        if let Some(root) = self.active_sheet() {
             if self.filter.wires {
                 selections.extend(root.wires.iter().map(|w| SchematicSelection::Wire(w.id)));
             }
@@ -1065,8 +1245,12 @@ impl SchematicDocument {
             point.x >= min_x && point.x <= max_x && point.y >= min_y && point.y <= max_y
         };
         let mut selections = Vec::new();
+        let active_id = self.active_sheet_id();
         if self.filter.components {
             for component in &self.data.components {
+                if self.sheet_of_component(component.id) != active_id {
+                    continue;
+                }
                 let symbol = resolve_schematic_symbol(&self.data, component);
                 let bounds = component_bounds(component, symbol);
                 if bounds.is_some_and(|[x0, y0, x1, y1]| {
@@ -1076,7 +1260,7 @@ impl SchematicDocument {
                 }
             }
         }
-        if let Some(root) = self.root_sheet() {
+        if let Some(root) = self.active_sheet() {
             if self.filter.wires {
                 for wire in &root.wires {
                     if !wire.points.is_empty() && wire.points.iter().all(inside) {
@@ -1140,26 +1324,26 @@ impl SchematicDocument {
                     },
                 )
             }
-            SchematicSelection::Wire(id) => self.root_sheet().is_some_and(|root| {
+            SchematicSelection::Wire(id) => self.active_sheet().is_some_and(|root| {
                 root.wires.iter().find(|wire| wire.id == id).is_some_and(|wire| {
                     wire.points.windows(2).any(|segment| {
                         point.distance_to_segment(&segment[0], &segment[1]) <= tolerance
                     })
                 })
             }),
-            SchematicSelection::Junction(id) => self.root_sheet().is_some_and(|root| {
+            SchematicSelection::Junction(id) => self.active_sheet().is_some_and(|root| {
                 root.junctions
                     .iter()
                     .find(|junction| junction.id == id)
                     .is_some_and(|junction| point.distance_to(&junction.position) <= tolerance)
             }),
-            SchematicSelection::NoConnect(id) => self.root_sheet().is_some_and(|root| {
+            SchematicSelection::NoConnect(id) => self.active_sheet().is_some_and(|root| {
                 root.no_connects
                     .iter()
                     .find(|no_connect| no_connect.id == id)
                     .is_some_and(|no_connect| point.distance_to(&no_connect.position) <= tolerance)
             }),
-            SchematicSelection::Label(id) => self.root_sheet().is_some_and(|root| {
+            SchematicSelection::Label(id) => self.active_sheet().is_some_and(|root| {
                 root.labels.iter().find(|label| label.id == id).is_some_and(|label| {
                     point.distance_to(&Point::new(label.position.x, label.position.y)) <= tolerance
                 })
@@ -1186,7 +1370,7 @@ impl SchematicDocument {
         if self.selections.is_empty() {
             return Err(SchematicEditError::NoSelection);
         }
-        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let selections = self.selections.clone();
         let mut candidate = self.data.clone();
         let mut removed = Vec::with_capacity(selections.len());
@@ -1256,7 +1440,7 @@ impl SchematicDocument {
         if delta.x == 0.0 && delta.y == 0.0 {
             return Ok(false);
         }
-        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let selections = self.selections.clone();
         let mut candidate = self.data.clone();
         for selection in selections {
@@ -1710,7 +1894,7 @@ impl SchematicDocument {
         if self.selections.is_empty() {
             return Err(SchematicEditError::NoSelection);
         }
-        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let sheet = &self.data.sheets[root];
         let mut clipboard = SchematicClipboard::default();
         let mut origin: Option<Point> = None;
@@ -1814,7 +1998,7 @@ impl SchematicDocument {
         if clipboard.is_empty() {
             return Err(SchematicEditError::EmptyClipboard);
         }
-        let root = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let mut candidate = self.data.clone();
         let root_id = candidate.sheets[root].id;
         let population = candidate.components.len()
@@ -1976,7 +2160,11 @@ impl SchematicDocument {
                 best = Some((distance, anchor));
             }
         };
+        let active_id = self.active_sheet_id();
         for component in &self.data.components {
+            if self.sheet_of_component(component.id) != active_id {
+                continue;
+            }
             let Some(symbol) = resolve_schematic_symbol(&self.data, component) else {
                 continue;
             };
@@ -1989,7 +2177,7 @@ impl SchematicDocument {
                 }
             }
         }
-        if let Some(root) = self.root_sheet() {
+        if let Some(root) = self.active_sheet() {
             for wire in &root.wires {
                 for endpoint in &wire.points {
                     consider(*endpoint);
@@ -2018,7 +2206,7 @@ impl SchematicDocument {
         point: Point,
         snap_to_grid: bool,
     ) -> Result<WireClick, SchematicEditError> {
-        if self.root_sheet_index().is_none() {
+        if self.active_sheet_index().is_none() {
             return Err(SchematicEditError::NoRootSheet);
         }
         let point = self.resolve_wire_point(point, snap_to_grid)?;
@@ -2099,7 +2287,7 @@ impl SchematicDocument {
     }
 
     fn commit_wire_points(&mut self, points: &[Point]) -> Result<usize, SchematicEditError> {
-        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let mut candidate = self.data.clone();
         let sheet = &mut candidate.sheets[index];
         for segment in points.windows(2) {
@@ -2137,7 +2325,7 @@ impl SchematicDocument {
     /// the snapped position and the current junction count, so repeating the
     /// same placement produces the same id.
     pub fn place_junction(&mut self, point: Point) -> Result<Uuid, SchematicEditError> {
-        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let position = self.snap_wire_point(point)?;
         let mut candidate = self.data.clone();
         let sheet = &mut candidate.sheets[index];
@@ -2164,7 +2352,7 @@ impl SchematicDocument {
     /// The returned UUID is derived from the root-sheet id, the object kind,
     /// the snapped position and the current no-connect count.
     pub fn place_no_connect(&mut self, point: Point) -> Result<Uuid, SchematicEditError> {
-        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let position = self.snap_wire_point(point)?;
         let mut candidate = self.data.clone();
         let sheet = &mut candidate.sheets[index];
@@ -2194,7 +2382,7 @@ impl SchematicDocument {
         &mut self,
         point: Point,
     ) -> Result<NoConnectClick, SchematicEditError> {
-        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let position = self.snap_wire_point(point)?;
         let existing = self.data.sheets[index]
             .no_connects
@@ -2229,20 +2417,20 @@ impl SchematicDocument {
         let tool = match label_type {
             LabelType::Local => SchematicTool::LocalLabel,
             LabelType::Global => SchematicTool::GlobalLabel,
-            LabelType::Hierarchical | LabelType::Power => {
-                return Err(SchematicEditError::UnsupportedLabelType);
-            }
+            LabelType::Hierarchical => SchematicTool::HierarchicalLabel,
+            LabelType::Power => return Err(SchematicEditError::UnsupportedLabelType),
         };
         let name = name.trim();
         if name.is_empty() || name.chars().count() > LABEL_NAME_MAX_LEN {
             return Err(SchematicEditError::InvalidLabelName);
         }
-        let index = self.root_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let position = self.snap_wire_point(point)?;
         let kind = match label_type {
             LabelType::Local => "local",
             LabelType::Global => "global",
-            LabelType::Hierarchical | LabelType::Power => unreachable!("validated label type"),
+            LabelType::Hierarchical => "hierarchical",
+            LabelType::Power => unreachable!("validated label type"),
         };
         let mut candidate = self.data.clone();
         let sheet = &mut candidate.sheets[index];
@@ -2268,6 +2456,453 @@ impl SchematicDocument {
         self.selections.clear();
         self.tool = tool;
         Ok(id)
+    }
+
+    /// Place a library symbol on the active sheet as one undoable edit.
+    ///
+    /// The definition is embedded in the schematic cache when missing. A free
+    /// reference is allocated from the symbol's Reference prefix; power symbols
+    /// get hidden references and a visible value name.
+    pub fn place_symbol(
+        &mut self,
+        source: &core::Symbol,
+        library_id: &str,
+        position: Point,
+        unit: u32,
+        body_style: u32,
+    ) -> Result<Uuid, SchematicEditError> {
+        let library_id = library_id.trim();
+        if library_id.is_empty()
+            || !position.x.is_finite()
+            || !position.y.is_finite()
+            || unit == 0
+            || body_style == 0
+        {
+            return Err(SchematicEditError::InvalidSymbol);
+        }
+        if !source.pins.is_empty()
+            && !source.pins.iter().any(|pin| {
+                (pin.unit == 0 || pin.unit == unit)
+                    && (pin.body_style == 0 || pin.body_style == body_style)
+            })
+        {
+            return Err(SchematicEditError::InvalidSymbol);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let position = snap_point(position, WIRE_GRID);
+        let mut candidate = self.data.clone();
+        let sheet_id = candidate.sheets[index].id;
+        let template = source
+            .properties
+            .iter()
+            .find(|property| property.name == "Reference")
+            .map(|property| property.value.as_str())
+            .unwrap_or(if source.power { "#PWR" } else { "U" });
+        let prefix = symbol_reference_prefix(template, source.power);
+        let reference = next_free_reference(&prefix, source.power, &candidate.components);
+        if !candidate.symbols.iter().any(|symbol| symbol.name == library_id) {
+            let mut embedded = source.clone();
+            embedded.name = library_id.to_string();
+            embedded.library = library_id.split(':').next().unwrap_or(library_id).to_string();
+            embedded.id = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("kaicad-library-symbol|{library_id}").as_bytes(),
+            );
+            candidate.symbols.push(embedded);
+        }
+        let id = Uuid::new_v5(
+            &sheet_id,
+            format!(
+                "kaicad-place-symbol|{library_id}|{}|{}|{unit}|{body_style}|{}",
+                position.x,
+                position.y,
+                candidate.sheets[index].components.len()
+            )
+            .as_bytes(),
+        );
+        let extent = symbol_extent(source, unit, body_style);
+        let mut properties = source.properties.clone();
+        set_or_insert_property(&mut properties, "Reference", &reference);
+        if !properties.iter().any(|property| property.name == "Value") {
+            properties
+                .push(ComponentProperty { name: "Value".to_string(), value: source.name.clone() });
+        }
+        if !properties.iter().any(|property| property.name == "Footprint") {
+            properties
+                .push(ComponentProperty { name: "Footprint".to_string(), value: String::new() });
+        }
+        let mut property_placements = Vec::with_capacity(properties.len());
+        let mut extra_index = 0usize;
+        for property in &properties {
+            let (y, visible) = match property.name.as_str() {
+                "Reference" => (position.y + extent + 1.27, !source.power),
+                "Value" => (position.y - extent - 1.27, true),
+                "Footprint" | "Datasheet" => {
+                    extra_index += 1;
+                    (position.y - extent - 1.27 - 1.27 * extra_index as f64, false)
+                }
+                _ => {
+                    extra_index += 1;
+                    (position.y - extent - 1.27 - 1.27 * extra_index as f64, !source.power)
+                }
+            };
+            property_placements.push(core::component::ComponentPropertyPlacement {
+                name: property.name.clone(),
+                position: Point::new(position.x, y),
+                rotation: 0.0,
+                font_size: DEFAULT_PROPERTY_FONT_SIZE,
+                visible,
+                ..Default::default()
+            });
+        }
+        let component = Component {
+            id,
+            reference_designator: reference,
+            symbol_id: Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("kicad-schematic-symbol|{library_id}").as_bytes(),
+            ),
+            footprint_id: Uuid::nil(),
+            properties,
+            property_placements,
+            placement: ComponentPlacement {
+                position,
+                rotation: 0.0,
+                unit,
+                body_style,
+                mirror: None,
+            },
+            library_id: library_id.to_string(),
+            lib_name: String::new(),
+            pins: Vec::new(),
+            preserved: Vec::new(),
+        };
+        candidate.components.push(component);
+        candidate.sheets[index].components.push(id);
+        self.commit_candidate(candidate);
+        self.selections = vec![SchematicSelection::Component(id)];
+        self.tool =
+            if source.power { SchematicTool::PlacePower } else { SchematicTool::PlaceSymbol };
+        Ok(id)
+    }
+
+    /// Place a power symbol, rejecting non-power library symbols.
+    pub fn place_power_symbol(
+        &mut self,
+        source: &core::Symbol,
+        library_id: &str,
+        position: Point,
+        unit: u32,
+        body_style: u32,
+    ) -> Result<Uuid, SchematicEditError> {
+        if !source.power {
+            return Err(SchematicEditError::InvalidSymbol);
+        }
+        self.place_symbol(source, library_id, position, unit, body_style)
+    }
+
+    /// Create a child sheet under the active sheet as one undoable edit.
+    ///
+    /// A missing file name is derived from the sheet name and made unique in
+    /// the document. The file is written when the schematic is saved.
+    pub fn create_sheet(
+        &mut self,
+        name: &str,
+        file_name: Option<&str>,
+        position: Point,
+        size: Point,
+    ) -> Result<Uuid, SchematicEditError> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.chars().count() > LABEL_NAME_MAX_LEN
+            || !position.x.is_finite()
+            || !position.y.is_finite()
+            || !size.x.is_finite()
+            || !size.y.is_finite()
+            || size.x <= 0.0
+            || size.y <= 0.0
+        {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let parent_id = self.data.sheets[index].id;
+        let requested = file_name.map(str::trim).filter(|value| !value.is_empty());
+        if requested.is_some_and(|value| {
+            value.starts_with('/')
+                || value.starts_with('\\')
+                || value.contains("..")
+                || value.chars().any(char::is_control)
+        }) {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let mut candidate = self.data.clone();
+        let base = requested
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}.kicad_sch", sheet_file_slug(name)));
+        let mut file = base.clone();
+        let mut suffix = 2u32;
+        while candidate.sheets.iter().any(|sheet| sheet.file_name == file) {
+            let stem = base.trim_end_matches(".kicad_sch");
+            file = format!("{stem}_{suffix}.kicad_sch");
+            suffix += 1;
+        }
+        let position =
+            Point::new(snap_point(position, WIRE_GRID).x, snap_point(position, WIRE_GRID).y);
+        let id = Uuid::new_v5(
+            &parent_id,
+            format!(
+                "kaicad-create-sheet|{name}|{file}|{}|{}|{}",
+                position.x,
+                position.y,
+                candidate.sheets.len()
+            )
+            .as_bytes(),
+        );
+        let sheet = Sheet {
+            id,
+            name: name.to_string(),
+            parent: Some(parent_id),
+            file_name: file,
+            position,
+            size,
+            ..Sheet::default()
+        };
+        candidate.sheets.push(sheet);
+        candidate.sheets[index].children.push(id);
+        self.commit_candidate(candidate);
+        Ok(id)
+    }
+
+    /// Synchronize sheet pins with the hierarchical labels on a child sheet.
+    ///
+    /// Existing pins with matching names keep their placements. Missing pins
+    /// are added along the left border, and stale pins are removed. Returns the
+    /// number of resulting pins; a no-op adds no history.
+    pub fn sync_sheet_pins(&mut self, sheet_id: Uuid) -> Result<usize, SchematicEditError> {
+        self.sync_sheet_pins_inner(Some(sheet_id))
+    }
+
+    /// Synchronize every child sheet's pins with its hierarchical labels.
+    pub fn sync_all_sheet_pins(&mut self) -> Result<usize, SchematicEditError> {
+        self.sync_sheet_pins_inner(None)
+    }
+
+    fn sync_sheet_pins_inner(&mut self, only: Option<Uuid>) -> Result<usize, SchematicEditError> {
+        let mut candidate = self.data.clone();
+        let mut changed = false;
+        let mut total = 0usize;
+        for index in 0..candidate.sheets.len() {
+            if candidate.sheets[index].parent.is_none() {
+                continue;
+            }
+            if only.is_some_and(|id| candidate.sheets[index].id != id) {
+                continue;
+            }
+            if only == Some(candidate.sheets[index].id) {
+                // An explicit request for a non-child sheet is handled below.
+            }
+            let sheet = &candidate.sheets[index];
+            let pins = synced_pins_for_sheet(sheet);
+            if pins != sheet.pins {
+                candidate.sheets[index].pins = pins;
+                changed = true;
+            }
+            total += candidate.sheets[index].pins.len();
+        }
+        if let Some(id) = only
+            && !candidate.sheets.iter().any(|sheet| sheet.id == id && sheet.parent.is_some())
+        {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        if changed {
+            self.commit_candidate(candidate);
+        }
+        Ok(total)
+    }
+
+    /// Change visibility and/or text style of one field on the selected component.
+    pub fn set_selected_component_field_style(
+        &mut self,
+        name: &str,
+        visible: Option<bool>,
+        position: Option<Point>,
+        rotation: Option<f64>,
+        font_size: Option<f64>,
+    ) -> Result<bool, SchematicEditError> {
+        let name = validate_field_name(name)?;
+        let Some(SchematicSelection::Component(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self
+            .data
+            .components
+            .iter()
+            .position(|component| component.id == id)
+            .ok_or(SchematicEditError::MissingComponent)?;
+        if !self.data.components[index].properties.iter().any(|property| property.name == name) {
+            return Err(SchematicEditError::MissingComponentField);
+        }
+        if position.is_some_and(|point| !point.x.is_finite() || !point.y.is_finite())
+            || rotation.is_some_and(|value| !value.is_finite())
+            || font_size.is_some_and(|value| !value.is_finite() || value <= 0.0)
+        {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let mut candidate = self.data.clone();
+        let component = &mut candidate.components[index];
+        let occurrence =
+            component.property_placements.iter().position(|placement| placement.name == name);
+        let placement_index = match occurrence {
+            Some(index) => index,
+            None => {
+                let base = component.placement.position;
+                component.property_placements.push(core::component::ComponentPropertyPlacement {
+                    name: name.to_string(),
+                    position: Point::new(base.x, base.y - COMPONENT_HEIGHT / 2.0 - 1.27),
+                    ..Default::default()
+                });
+                component.property_placements.len() - 1
+            }
+        };
+        let placement = &mut component.property_placements[placement_index];
+        let mut changed = false;
+        if let Some(visible) = visible
+            && placement.visible != visible
+        {
+            placement.visible = visible;
+            changed = true;
+        }
+        if let Some(position) = position
+            && placement.position != position
+        {
+            placement.position = position;
+            changed = true;
+        }
+        if let Some(rotation) = rotation
+            && placement.rotation != rotation
+        {
+            placement.rotation = rotation;
+            changed = true;
+        }
+        if let Some(font_size) = font_size
+            && placement.font_size != font_size
+        {
+            placement.font_size = font_size;
+            changed = true;
+        }
+        if changed {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
+    }
+
+    /// Apply Value and/or Footprint field edits from the Symbol Fields Table in one edit.
+    ///
+    /// `edits` are `(component_id, field_name, value)` triples. Missing fields
+    /// are added with a derived placement. Returns the number of changed fields.
+    pub fn apply_field_table_edits(
+        &mut self,
+        edits: &[(Uuid, &str, &str)],
+    ) -> Result<usize, SchematicEditError> {
+        let mut candidate = self.data.clone();
+        let mut changed = 0usize;
+        for (id, raw_name, value) in edits {
+            let name = validate_field_name(raw_name)?;
+            let index = candidate
+                .components
+                .iter()
+                .position(|component| component.id == *id)
+                .ok_or(SchematicEditError::MissingComponent)?;
+            let component = &mut candidate.components[index];
+            let existing = component.properties.iter().find(|property| property.name == name);
+            let stored = if name == "Reference" {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > REFERENCE_MAX_LEN
+                    || trimmed.chars().any(char::is_whitespace)
+                {
+                    return Err(SchematicEditError::InvalidReference);
+                }
+                trimmed.to_string()
+            } else {
+                value.to_string()
+            };
+            if existing.is_some_and(|property| property.value == stored) {
+                continue;
+            }
+            if existing.is_none() {
+                let position = component.placement.position;
+                component.property_placements.push(core::component::ComponentPropertyPlacement {
+                    name: name.to_string(),
+                    position: Point::new(
+                        position.x,
+                        position.y - COMPONENT_HEIGHT / 2.0 - 1.27 - changed as f64 * 1.27,
+                    ),
+                    ..Default::default()
+                });
+            }
+            set_or_insert_property(&mut component.properties, name, &stored);
+            if name == "Reference" {
+                component.reference_designator = stored;
+            }
+            changed += 1;
+        }
+        if changed > 0 {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
+    }
+
+    /// Replace literal text in component fields and active-sheet label names.
+    ///
+    /// All replacements are committed in one undoable edit. Returns the number
+    /// of fields changed.
+    pub fn replace_text(
+        &mut self,
+        query: &str,
+        replacement: &str,
+    ) -> Result<usize, SchematicEditError> {
+        if query.is_empty() {
+            return Ok(0);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let mut changed = 0usize;
+        for component in &mut candidate.components {
+            for property in &mut component.properties {
+                if property.value.contains(query) {
+                    let next = property.value.replace(query, replacement);
+                    if next != property.value {
+                        property.value = next;
+                        changed += 1;
+                    }
+                }
+            }
+            if component.reference_designator.contains(query) {
+                let next = component.reference_designator.replace(query, replacement);
+                if !next.trim().is_empty()
+                    && next.chars().count() <= REFERENCE_MAX_LEN
+                    && !next.chars().any(char::is_whitespace)
+                {
+                    component.reference_designator = next;
+                    changed += 1;
+                }
+            }
+        }
+        for label in &mut candidate.sheets[index].labels {
+            if label.name.contains(query) {
+                let next = label.name.replace(query, replacement);
+                if next.trim().is_empty() || next.chars().count() > LABEL_NAME_MAX_LEN {
+                    return Err(SchematicEditError::InvalidLabelName);
+                }
+                label.name = next;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
     }
 
     /// Restore the schematic before the most recent edit.
@@ -2297,15 +2932,19 @@ impl SchematicDocument {
     }
 
     fn hit_test(&self, point: Point, tolerance: f64) -> Option<SchematicSelection> {
+        let active_id = self.active_sheet_id();
         if self.filter.components {
             for component in self.data.components.iter().rev() {
+                if self.sheet_of_component(component.id) != active_id {
+                    continue;
+                }
                 let symbol = resolve_schematic_symbol(&self.data, component);
                 if component_hit_test(component, symbol, point, tolerance) {
                     return Some(SchematicSelection::Component(component.id));
                 }
             }
         }
-        let root = self.root_sheet()?;
+        let root = self.active_sheet()?;
 
         if self.filter.wires {
             let mut wire_hit: Option<(f64, Uuid)> = None;
@@ -2369,23 +3008,29 @@ impl SchematicDocument {
     }
 
     fn validate_selection(&mut self) {
+        if !self.data.sheets.iter().any(|sheet| sheet.id == self.active_sheet) {
+            self.active_sheet = self
+                .root_sheet_index()
+                .map(|index| self.data.sheets[index].id)
+                .unwrap_or_else(Uuid::nil);
+        }
         let mut selections = std::mem::take(&mut self.selections);
         selections.retain(|selection| match *selection {
             SchematicSelection::Component(id) => {
                 self.data.components.iter().any(|component| component.id == id)
             }
             SchematicSelection::Wire(id) => {
-                self.root_sheet().is_some_and(|root| root.wires.iter().any(|wire| wire.id == id))
+                self.active_sheet().is_some_and(|root| root.wires.iter().any(|wire| wire.id == id))
             }
             SchematicSelection::Junction(id) => self
-                .root_sheet()
+                .active_sheet()
                 .is_some_and(|root| root.junctions.iter().any(|junction| junction.id == id)),
             SchematicSelection::NoConnect(id) => self
-                .root_sheet()
+                .active_sheet()
                 .is_some_and(|root| root.no_connects.iter().any(|no_connect| no_connect.id == id)),
-            SchematicSelection::Label(id) => {
-                self.root_sheet().is_some_and(|root| root.labels.iter().any(|label| label.id == id))
-            }
+            SchematicSelection::Label(id) => self
+                .active_sheet()
+                .is_some_and(|root| root.labels.iter().any(|label| label.id == id)),
         });
         self.selections = selections;
     }
@@ -2398,6 +3043,24 @@ impl SchematicDocument {
             .or_else(|| (!self.data.sheets.is_empty()).then_some(0))
     }
 
+    pub(crate) fn active_sheet_index(&self) -> Option<usize> {
+        self.data
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == self.active_sheet)
+            .or_else(|| self.root_sheet_index())
+    }
+
+    /// Sheet ID that owns a placed component.
+    pub fn sheet_of_component(&self, id: Uuid) -> Option<Uuid> {
+        self.data
+            .sheets
+            .iter()
+            .find(|sheet| sheet.components.contains(&id))
+            .map(|sheet| sheet.id)
+            .or_else(|| self.root_sheet_index().map(|index| self.data.sheets[index].id))
+    }
+
     fn reset_state(&mut self) {
         self.view = BoardView::default();
         self.tool = SchematicTool::Select;
@@ -2408,6 +3071,12 @@ impl SchematicDocument {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.dirty = false;
+        self.active_sheet = self
+            .root_sheet_index()
+            .map(|index| self.data.sheets[index].id)
+            .unwrap_or_else(Uuid::nil);
+        self.sheet_history = vec![self.active_sheet];
+        self.sheet_history_index = 0;
     }
 }
 
@@ -2473,6 +3142,34 @@ fn constrain_wire_point(start: Point, point: Point, mode: WireLineMode) -> Point
             }
         }
     }
+}
+
+fn synced_pins_for_sheet(sheet: &Sheet) -> Vec<SheetPin> {
+    let mut names = Vec::new();
+    for label in &sheet.labels {
+        if label.label_type == LabelType::Hierarchical && !names.contains(&label.name) {
+            names.push(label.name.clone());
+        }
+    }
+    let mut pins = Vec::with_capacity(names.len());
+    for (index, name) in names.into_iter().enumerate() {
+        if let Some(existing) = sheet.pins.iter().find(|pin| pin.name == name) {
+            pins.push(existing.clone());
+            continue;
+        }
+        let min_y = sheet.position.y + 1.27;
+        let max_y = (sheet.position.y + sheet.size.y - 1.27).max(min_y);
+        let y = (sheet.position.y + sheet.size.y - 2.54 - index as f64 * 2.54).clamp(min_y, max_y);
+        pins.push(SheetPin {
+            id: Uuid::new_v5(&sheet.id, format!("kaicad-sheet-pin|{name}|{index}").as_bytes()),
+            name,
+            electrical_type: PinType::Unspecified,
+            position: Point::new(sheet.position.x, y),
+            rotation: 180.0,
+            ..SheetPin::default()
+        });
+    }
+    pins
 }
 
 fn validate_field_name(name: &str) -> Result<&str, SchematicEditError> {
@@ -2560,6 +3257,92 @@ fn auto_junction_at(sheet: &mut Sheet, point: Point) {
         );
         sheet.junctions.push(Junction { id, position: point, preserved: Vec::new() });
     }
+}
+
+fn symbol_reference_prefix(template: &str, power: bool) -> String {
+    let trimmed = template.trim();
+    if power {
+        if trimmed.starts_with("#PWR") || trimmed.starts_with("#FLG") {
+            return trimmed.trim_end_matches(|c: char| c.is_ascii_digit() || c == '?').to_string();
+        }
+        return "#PWR".to_string();
+    }
+    let prefix = annotation_prefix(trimmed);
+    if prefix == "U" && trimmed.is_empty() { "U".to_string() } else { prefix }
+}
+
+fn next_free_reference(prefix: &str, power: bool, components: &[Component]) -> String {
+    let used: BTreeSet<&str> =
+        components.iter().map(|component| component.reference_designator.as_str()).collect();
+    let mut number = 1u32;
+    loop {
+        let candidate =
+            if power { format!("{prefix}{number:02}") } else { format!("{prefix}{number}") };
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+fn set_or_insert_property(properties: &mut Vec<ComponentProperty>, name: &str, value: &str) {
+    if let Some(property) = properties.iter_mut().find(|property| property.name == name) {
+        property.value = value.to_string();
+    } else {
+        properties.push(ComponentProperty { name: name.to_string(), value: value.to_string() });
+    }
+}
+
+fn symbol_extent(symbol: &core::Symbol, unit: u32, body_style: u32) -> f64 {
+    let mut extent = 2.54_f64;
+    for pin in &symbol.pins {
+        if (pin.unit == 0 || pin.unit == unit)
+            && (pin.body_style == 0 || pin.body_style == body_style)
+        {
+            extent = extent.max(pin.position.x.abs()).max(pin.position.y.abs());
+        }
+    }
+    for graphic in &symbol.graphics {
+        let style = graphic.style();
+        if (style.unit == 0 || style.unit == unit)
+            && (style.body_style == 0 || style.body_style == body_style)
+        {
+            match graphic {
+                core::symbol::SymbolGraphic::Rectangle { start, end, .. } => {
+                    extent = extent
+                        .max(start.x.abs())
+                        .max(start.y.abs())
+                        .max(end.x.abs())
+                        .max(end.y.abs());
+                }
+                core::symbol::SymbolGraphic::Circle { center, radius, .. } => {
+                    extent = extent
+                        .max(center.x.abs() + radius.abs())
+                        .max(center.y.abs() + radius.abs());
+                }
+                core::symbol::SymbolGraphic::Polyline { points, .. } => {
+                    for point in points {
+                        extent = extent.max(point.x.abs()).max(point.y.abs());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    extent + 1.27
+}
+
+fn sheet_file_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+        } else if !slug.ends_with('_') {
+            slug.push('_');
+        }
+    }
+    let slug = slug.trim_matches('_').to_string();
+    if slug.is_empty() { "sheet".to_string() } else { slug }
 }
 
 /// Bounds of a component's rendered geometry, or placeholder bounds.
@@ -3672,12 +4455,10 @@ mod tests {
             document.place_label(Point::new(10.0, 10.0), LabelType::Global, &too_long),
             Err(SchematicEditError::InvalidLabelName)
         );
-        for label_type in [LabelType::Hierarchical, LabelType::Power] {
-            assert_eq!(
-                document.place_label(Point::new(10.0, 10.0), label_type, "GND"),
-                Err(SchematicEditError::UnsupportedLabelType)
-            );
-        }
+        assert_eq!(
+            document.place_label(Point::new(10.0, 10.0), LabelType::Power, "GND"),
+            Err(SchematicEditError::UnsupportedLabelType)
+        );
         assert_eq!(
             document.place_label(Point::new(f64::NAN, 0.0), LabelType::Local, "A"),
             Err(SchematicEditError::InvalidPoint)
@@ -3709,6 +4490,14 @@ mod tests {
             document.root_sheet().expect("root").labels[0].name.chars().count(),
             LABEL_NAME_MAX_LEN
         );
+        document
+            .place_label(Point::new(12.7, 12.7), LabelType::Hierarchical, "BUS")
+            .expect("hierarchical label");
+        let labels = &document.root_sheet().expect("root").labels;
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[1].label_type, LabelType::Hierarchical);
+        assert_eq!(labels[1].name, "BUS");
+        assert_eq!(document.tool(), SchematicTool::HierarchicalLabel);
     }
 
     #[test]
@@ -4418,6 +5207,230 @@ mod tests {
         assert_eq!(document.data().components[2].reference_designator, "R1");
         assert!(document.redo());
         assert_eq!(document.data().components[2].reference_designator, "R4");
+    }
+
+    fn test_symbol(power: bool) -> core::Symbol {
+        core::Symbol {
+            name: if power { "GND" } else { "R" }.to_string(),
+            library: "Device".to_string(),
+            power,
+            properties: vec![
+                core::component::ComponentProperty {
+                    name: "Reference".to_string(),
+                    value: if power { "#PWR" } else { "R" }.to_string(),
+                },
+                core::component::ComponentProperty {
+                    name: "Value".to_string(),
+                    value: if power { "GND" } else { "R" }.to_string(),
+                },
+                core::component::ComponentProperty {
+                    name: "Footprint".to_string(),
+                    value: String::new(),
+                },
+            ],
+            pins: vec![core::Pin {
+                number: "1".to_string(),
+                name: if power { "GND" } else { "~" }.to_string(),
+                electrical_type: if power { PinType::Power } else { PinType::Passive },
+                unit: 1,
+                body_style: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn symbol_placement_fields_styles_and_power_symbols() {
+        let mut document = SchematicDocument::empty();
+        let power = test_symbol(true);
+        assert!(matches!(
+            document.place_power_symbol(
+                &test_symbol(false),
+                "Device:GND",
+                Point::new(10.0, 10.0),
+                1,
+                1
+            ),
+            Err(SchematicEditError::InvalidSymbol)
+        ));
+        let resistor = test_symbol(false);
+        let id = document
+            .place_symbol(&resistor, "Device:R", Point::new(50.8, 50.8), 1, 1)
+            .expect("place resistor");
+        let second = document
+            .place_symbol(&resistor, "Device:R", Point::new(76.2, 50.8), 1, 1)
+            .expect("second resistor");
+        assert_eq!(document.data().components[0].reference_designator, "R1");
+        assert_eq!(document.data().components[1].reference_designator, "R2");
+        assert_eq!(document.data().symbols.len(), 1);
+        assert_eq!(document.data().symbols[0].name, "Device:R");
+        assert_eq!(document.active_sheet().expect("sheet").components.len(), 2);
+        let component = &document.data().components[0];
+        assert_eq!(component.id, id);
+        let reference_style = component
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("reference placement");
+        assert!(reference_style.visible);
+        let footprint_style = component
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Footprint")
+            .expect("footprint placement");
+        assert!(!footprint_style.visible);
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(second)));
+        assert_eq!(document.tool(), SchematicTool::PlaceSymbol);
+        assert!(document.select_component(id));
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(id)));
+
+        assert!(
+            document
+                .set_selected_component_field_style(
+                    "Reference",
+                    Some(false),
+                    Some(Point::new(51.0, 55.0)),
+                    Some(90.0),
+                    Some(2.0),
+                )
+                .expect("style edit")
+        );
+        let placement = document.data().components[0]
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("placement");
+        assert!(!placement.visible);
+        assert_eq!(placement.position, Point::new(51.0, 55.0));
+        assert_eq!(placement.rotation, 90.0);
+        assert_eq!(placement.font_size, 2.0);
+
+        let power_id = document
+            .place_power_symbol(&power, "power:GND", Point::new(38.1, 76.2), 1, 1)
+            .expect("place power");
+        let placed = document
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == power_id)
+            .expect("power component");
+        assert_eq!(placed.reference_designator, "#PWR01");
+        assert_eq!(document.tool(), SchematicTool::PlacePower);
+        let reference = placed
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("power reference");
+        assert!(!reference.visible);
+        let value = placed
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Value")
+            .expect("power value");
+        assert!(value.visible);
+        assert!(document.undo());
+        assert_eq!(document.data().components.len(), 2);
+        assert_eq!(document.data().components[1].id, second);
+    }
+
+    #[test]
+    fn active_sheet_navigation_sheet_creation_pins_and_hierarchy_round_trip() {
+        let directory = std::env::temp_dir().join(format!("kaicad-hierarchy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let root_path = directory.join("root.kicad_sch");
+        let mut document = SchematicDocument::empty();
+        let root_id = document.root_sheet().expect("root").id;
+        let child_id = document
+            .create_sheet(
+                "Power",
+                Some("power.kicad_sch"),
+                Point::new(50.0, 50.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("create child");
+        assert_eq!(document.data().sheets.len(), 2);
+        assert!(document.set_active_sheet(child_id));
+        assert_eq!(document.active_sheet().expect("active").file_name, "power.kicad_sch");
+        assert!(document.can_navigate_back());
+        document
+            .place_label(Point::new(25.4, 25.4), LabelType::Hierarchical, "VIN")
+            .expect("hier label");
+        document
+            .place_label(Point::new(50.8, 25.4), LabelType::Hierarchical, "GND")
+            .expect("second hier label");
+        assert_eq!(document.sync_all_sheet_pins().expect("sync pins"), 2);
+        let sheet = document.active_sheet().expect("child sheet");
+        assert_eq!(sheet.pins.len(), 2);
+        assert_eq!(sheet.pins[0].name, "VIN");
+        assert_eq!(sheet.pins[1].name, "GND");
+        assert!(document.navigate_back());
+        assert_eq!(document.active_sheet_id(), Some(root_id));
+        assert!(document.navigate_forward());
+        assert_eq!(document.active_sheet_id(), Some(child_id));
+        assert!(document.navigate_up());
+        assert_eq!(document.active_sheet_id(), Some(root_id));
+        assert_eq!(document.undo_len(), 4);
+
+        document.save_path(&root_path).expect("save hierarchy");
+        assert!(directory.join("power.kicad_sch").is_file());
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&root_path).expect("reopen hierarchy");
+        assert_eq!(reopened.data().sheets.len(), 2);
+        let reopened_child = reopened
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == child_id)
+            .expect("reopened child");
+        assert_eq!(reopened_child.name, "Power");
+        assert_eq!(reopened_child.pins.len(), 2);
+        assert_eq!(reopened_child.pins[0].name, "VIN");
+        assert_eq!(reopened_child.labels.len(), 2);
+        assert!(
+            reopened_child.labels.iter().all(|label| label.label_type == LabelType::Hierarchical)
+        );
+        let reopened_parent =
+            reopened.data().sheets.iter().find(|sheet| sheet.id == root_id).expect("reopened root");
+        assert_eq!(reopened_parent.file_name, "");
+        assert_eq!(reopened_parent.children, vec![child_id]);
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn replace_text_and_field_table_edit_fields_atomically() {
+        let mut document = SchematicDocument::demo();
+        let component_id = document.data().components[0].id;
+        assert_eq!(document.replace_text("10k", "22k").expect("replace value"), 1);
+        assert_eq!(
+            document.data().components[0]
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .expect("value")
+                .value,
+            "22k"
+        );
+        assert_eq!(document.replace_text("", "x").expect("empty query"), 0);
+        assert_eq!(
+            document
+                .apply_field_table_edits(&[(component_id, "Footprint", "Resistor_SMD:R_0402")])
+                .expect("field table edit"),
+            1
+        );
+        assert_eq!(
+            document.data().components[0]
+                .properties
+                .iter()
+                .find(|property| property.name == "Footprint")
+                .expect("footprint")
+                .value,
+            "Resistor_SMD:R_0402"
+        );
+        assert!(matches!(
+            document.apply_field_table_edits(&[(component_id, "Reference", "bad ref")]),
+            Err(SchematicEditError::InvalidReference)
+        ));
     }
 
     #[test]

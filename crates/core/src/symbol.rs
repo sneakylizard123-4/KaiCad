@@ -57,6 +57,12 @@ pub struct Symbol {
     /// Distance between a pin and its name, in millimetres.
     #[serde(default = "default_pin_name_offset")]
     pub pin_name_offset: f64,
+    /// Library-defined fields such as Reference, Value and Footprint.
+    #[serde(default)]
+    pub properties: Vec<crate::component::ComponentProperty>,
+    /// Whether this symbol is a KiCad power symbol.
+    #[serde(default)]
+    pub power: bool,
 }
 
 impl Default for Symbol {
@@ -70,6 +76,8 @@ impl Default for Symbol {
             pin_names_visible: true,
             pin_numbers_visible: true,
             pin_name_offset: DEFAULT_PIN_NAME_OFFSET,
+            properties: Vec::new(),
+            power: false,
         }
     }
 }
@@ -279,7 +287,7 @@ pub enum PinGraphic {
 }
 
 /// Electrical type of a pin.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PinType {
     #[default]
     Unspecified,

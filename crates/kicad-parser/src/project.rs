@@ -334,6 +334,19 @@ fn resolve_inputs(
     }
 }
 
+/// Load a root schematic and recursively merge its direct and nested child files.
+pub(crate) fn load_schematic_hierarchy(
+    path: impl AsRef<Path>,
+) -> Result<SchematicImport, ParseError> {
+    let path = path.as_ref();
+    let mut root = load_schematic(path)?;
+    let base = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let mut visited = BTreeSet::new();
+    visited.insert(canonical(path));
+    merge_children(&mut root.data, &base, &mut visited, &mut root.warnings)?;
+    Ok(root)
+}
+
 fn merge_children(
     data: &mut SchematicData,
     base: &Path,

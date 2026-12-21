@@ -17,6 +17,7 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
   - pan/zoom/fit canvas transform, fixed 1.27mm grid, wire preview chain with finish/backspace/cancel,
   - eight source-aligned KiCad schematic menus with honest enabled/disabled entries, Properties right-dock tab, Search bottom pane, Schematic Hierarchy and automatic Selection Filter panels, Open Recent/Import/Export/Attributes/Variants/External Plugins/Set Language/Help structure, `Ctrl+G`/`Ctrl+H` pane shortcuts and source-aligned action shortcuts (UI-9), and pointer drag-to-move for the selected root-sheet object with preview/commit/cancel and pan fallback (UI-10),
   - Shift/Ctrl and rectangle multi-selection, clipboard cut/copy/paste/duplicate with fresh UUIDs, custom-field add/edit/remove (UI-11), snapping to pins/wire endpoints/junctions with automatic T junctions and free/90°/45° line modes (UI-12), reference annotation, Find select-and-center and zoom-to-selection (UI-13),
+  - project `sym-lib-table` symbol/power chooser and placement with unit/body-style selection, recursive child-sheet loading/editing/navigation with child creation and sheet-pin sync, hierarchical label placement, field style/position/visibility controls, Symbol Fields Table, find/replace, geometry-derived netlist connectivity, Net Navigator highlight, interactive ERC window/markers, launcher schematic autosave/backup and per-project display settings (UI-14),
   - field typography honoring parsed absolute positions, rotation, font size and effective justification under symbol rotation/mirror, scaled with zoom.
 - M1 landed and M2 is partly landed:
   - `core` symbol/component model includes graphics (rectangle/polyline/circle/arc/text), pins with decoration styles, units/body styles/mirror/placement transforms and atomic rotate/mirror methods.
@@ -89,8 +90,9 @@ component deletion with preserved instance records handled and `lib_symbols`
 retained, atomic Reference/Value/Footprint editing with instance-reference
 save/reopen coverage, Shift/Ctrl additive selection, Rectangle box selection,
 multi-object move/delete, Cut/Copy/Paste/Duplicate with fresh deterministic
-UUIDs and general/custom field add/edit/remove. **Remaining:** lasso selection,
-field style/position/visibility dialogs and wire-preserving drag semantics.
+UUIDs and general/custom field add/edit/remove, plus field style/position/
+visibility controls and selected-label renaming (UI-14). **Remaining:** lasso
+selection, general property dialogs and wire-preserving drag semantics.
 
 **Scope**
 - Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
@@ -108,7 +110,7 @@ field style/position/visibility dialogs and wire-preserving drag semantics.
 
 **Goal:** Wire tool behaves like KiCad for practical capture.
 
-**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references. Wire segment editing, 45-degree doglegs, net highlight and geometry-derived connectivity inspection remain open.
+**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset. Wire segment editing, 45-degree doglegs and bus/directive connectivity remain open.
 
 **Scope**
 - Endpoint snapping to pin endpoints/junctions/wire endpoints (not grid-only).
@@ -126,7 +128,7 @@ field style/position/visibility dialogs and wire-preserving drag semantics.
 
 **Goal:** Work across real multi-sheet KiCad projects.
 
-**Status note:** the Schematic Hierarchy pane (menu label Hierarchy Navigator) lists loaded sheets and child-sheet symbols with file names and pin counts, marking the root as active. Recursive child-sheet loading, sheet switching and breadcrumbs are not yet implemented.
+**Status note:** UI-14 landed recursive child-sheet loading and saving, active-sheet editing, hierarchy click and canvas double-click sheet switching, Back/Up/Forward navigation, active sheet path/breadcrumb display, undoable child-sheet creation with unique files, hierarchical label placement, synchronized typed sheet pins and root/direct-child hierarchy export. Used-once/reused-instance trees, sheet rename/delete/reorder and full sheet property dialogs remain open.
 
 **Scope**
 - Load/display sheet hierarchy (root + child sheets) from project/schematic references.
@@ -143,6 +145,8 @@ field style/position/visibility dialogs and wire-preserving drag semantics.
 
 **Goal:** Place and manage symbols like a schematic editor.
 
+**Status note:** UI-14 landed a project `sym-lib-table`/local `.kicad_sym` catalog and chooser with search, power filtering, unit/body-style selection, deterministic free references, embedded missing `lib_symbols`, power-symbol placement and undoable repeat placement. A full library manager/browser, global/system library discovery, symbol editor and library synchronization remain open.
+
 **Scope**
 - Symbol chooser/browser (project/global libs) and place-symbol tool.
 - Power symbol placement.
@@ -157,7 +161,7 @@ field style/position/visibility dialogs and wire-preserving drag semantics.
 
 **Goal:** Trustworthy editing loop.
 
-**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and root-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. UI-13 added Find (`Ctrl+F`) pane focus, Enter/click select-and-center and Zoom to Selected Objects. ERC UI, connectivity-derived nets, find-next/replace, preferences and hotkey editing remain open.
+**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and active-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. UI-13 added Find (`Ctrl+F`) pane focus, Enter/click select-and-center and Zoom to Selected Objects. UI-14 added geometry-derived nets, Net Navigator highlight, ERC window/markers/navigation, field style controls, Symbol Fields Table, literal find/replace, schematic autosave/backup and per-project display settings. Find next/previous, richer ERC exclusions/severity configuration, preferences, hotkey editing and file netlist export remain open.
 
 **Scope**
 - ERC UI action + markers panel/navigation (using/expanding existing schematic ERC engine).

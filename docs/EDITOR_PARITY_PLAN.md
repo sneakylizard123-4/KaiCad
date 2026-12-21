@@ -5,11 +5,14 @@
 **Status:** M0, M1, the bounded UI-1/UI-2/UI-3/UI-4/UI-5/UI-6 increments, the
 UI-7/UI-8 symbol-graphics, hit-testing, transform, deletion and Reference
 editing slices, the source-aligned UI-9 schematic menu/panel slice, the UI-10
-pointer drag-to-move slice, and the UI-11/UI-12/UI-13 multi-selection,
+pointer drag-to-move slice, the UI-11/UI-12/UI-13 multi-selection,
 clipboard/custom-field, connectivity-aware wire, line-mode, annotation and
-Find/zoom-to-selection slices are implemented and verified (526 workspace
-tests). Symbol placement, geometry-derived connectivity/ERC and child-sheet
-navigation remain open; a bounded standalone PCB slice can proceed in parallel.
+Find/zoom-to-selection slices, and the UI-14 project-library symbol/power
+placement, recursive hierarchy editing, geometry-derived connectivity/ERC,
+fields table, find/replace, autosave/backup and project display-setting slices
+are implemented and verified (535 workspace tests). Full library management,
+buses/graphics, lasso/context menus, pin-conflict rules, output workflows and
+a bounded standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -77,7 +80,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 526.
+the current verified workspace total is 535.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -452,6 +455,41 @@ free/90/45 constraints and auto-junction suppression tests.
 **Verified evidence:** covered in the 523-test total with annotation numbering,
 no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests.
 
+### UI-14 — Launcher and schematic editor integration
+
+**Status: complete for the documented subset; remaining gaps are listed below.**
+
+- Project `sym-lib-table` and project-directory `.kicad_sym` files load into a
+  searchable symbol catalog; the chooser filters power symbols, selects units
+  and body styles, embeds missing `lib_symbols`, allocates free references and
+  places symbols and power symbols as undoable edits.
+- Deterministic geometry-derived connectivity links pins, wires, junctions,
+  labels, power symbols and sheet pins and adapts derived nets to the schematic
+  netlist/ERC engine. Studio lists nets, highlights a selected net and shows
+  ERC findings with markers and go-to-sheet links.
+- Recursive child-sheet files load and save; active-sheet editing,
+  hierarchy/canvas sheet switching, Back/Up/Forward history, breadcrumb path
+  display, child creation, hierarchical-label placement and atomic sheet-pin
+  synchronization are implemented.
+- Properties add field visibility/font/angle/X/Y controls and label renaming;
+  the Symbol Fields Table edits Value/Footprint in bulk; Find and Replace does
+  literal replace-all; right-click canvas context menus select the object
+  under the pointer and offer transform/edit/highlight/delete/sheet actions;
+  new actions are enabled in the toolbar/menu.
+- The launcher writes a sibling `.bak` before overwriting a schematic, keeps a
+  hidden `.autosave.kicad_sch` snapshot while dirty and clears it on save, and
+  persists schematic display settings under the `.kicad_pro` `kaicad` key.
+- **Still open:** lasso/pin selection, general object property dialogs,
+  buses/graphics, full library manager/editor, pin-conflict ERC matrix/
+  exclusions, sheet rename/delete/reorder/reused instances, full import/export
+  workflows, configurable grid/preferences and PCB integration.
+
+**Verified evidence:** 535 workspace tests pass. New tests cover catalog
+resolution and filtering, chooser/unit/power placement, field style edits,
+active-sheet hierarchy navigation and save/reopen with pins and hierarchical
+labels, field-table/replace atomic edits, connectivity-driven ERC/net rendering,
+autosave/backup recovery and per-project display-setting round trips.
+
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
 **Partial groundwork implemented in UI-6/UI-7/UI-8/UI-10/UI-11:** parsed
@@ -490,8 +528,9 @@ library definition and pin geometry that will be used by later connectivity.
 
 **Partial status:** UI-12 landed pin/wire-endpoint/junction snapping,
 automatic T junctions and free/90/45 line modes; UI-13 landed prefix-based
-annotation that preserves unique references and resolves duplicates. Symbol
-chooser/placement, power symbols and multi-segment constrained doglegs remain.
+annotation that preserves unique references and resolves duplicates; UI-14
+landed project-library symbol/power chooser placement with units/body styles.
+Library management/editor, global library discovery and naming edge cases remain.
 
 - Add a symbol chooser backed by an explicit `.kicad_sym` file or a project
   library table. Scope the first browser honestly; global/system library
@@ -510,6 +549,14 @@ creating a junction from coincident geometry is not, by itself, evidence of a
 correct netlist.
 
 ### M4 — Geometry-derived connectivity and integrated ERC
+
+**Status: partial; UI-14 delivered the core slice.** Deterministic connection
+points and net identity cover component pins, wires, junctions, labels, power
+symbols and sheet pins, with a netlist adapter, Net Navigator highlight, ERC
+window/markers/navigation and five connectivity rules. Full KiCad naming
+priority, buses, pin-conflict matrix rules, severity configuration and
+exclusions remain open. Child-sheet files and active-sheet editing landed in
+UI-14; reused-sheet instances and full sheet management remain open.
 
 - Reuse the `schematic` engine for netlist, graph and rule evaluation; define a
   deliberate adapter between parsed canvas geometry and that API.

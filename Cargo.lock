@@ -1347,6 +1347,7 @@ dependencies = [
  "pcb",
  "renderer",
  "rfd",
+ "schematic",
  "serde_json",
  "uuid",
 ]

@@ -43,7 +43,10 @@ impl SchematicPanel {
     }
 
     pub(crate) const fn supported(self) -> bool {
-        matches!(self, Self::Properties | Self::Search | Self::HierarchyNavigator)
+        matches!(
+            self,
+            Self::Properties | Self::Search | Self::HierarchyNavigator | Self::NetNavigator
+        )
     }
 }
 
@@ -243,6 +246,10 @@ impl SchematicMenuCommand {
                 | Self::UnselectAll
                 | Self::ZoomToSelectedObjects
                 | Self::SwitchToProjectManager
+                | Self::ExportNetlist
+                | Self::ShowHiddenFields
+                | Self::ShowErcErrors
+                | Self::ShowErcWarnings
                 | Self::About
         )
     }
@@ -576,7 +583,7 @@ mod tests {
         assert!(SchematicPanel::Search.supported());
         assert!(SchematicPanel::HierarchyNavigator.supported());
         assert!(!SchematicPanel::VersionControl.supported());
-        assert!(!SchematicPanel::NetNavigator.supported());
+        assert!(SchematicPanel::NetNavigator.supported());
         assert!(!SchematicPanel::DesignBlocks.supported());
         assert!(!SchematicPanel::RemoteSymbols.supported());
         assert_eq!(SchematicPanel::Search.shortcut(), Some("Ctrl+G"));

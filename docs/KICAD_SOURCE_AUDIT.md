@@ -17,7 +17,7 @@ KaiCad?** It is a source-inventory companion to the
 - **KaiCad reference:** current workspace on 2026-12-20: `crates/core`,
   `gui`, `schematic`, `pcb`, `renderer`, `kicad-parser`, `kai-cad`, `plugin`,
   `store`, `ai`, `collab`, current tests and documentation. Verified baseline:
-  **526 passing workspace tests**.
+  **535 passing workspace tests**.
 - **Method:** walked the KiCad top-level application and `common/` source trees,
   counted source/dialog/CLI command units, inspected key source files where
   behavior mattered, and checked each area against KaiCad code, tests and docs.
@@ -34,8 +34,8 @@ KaiCad?** It is a source-inventory companion to the
 
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
-| Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic opening, dirty prompts, native file dialogs | Templates/import, jobsets, local history, update manager, PCM, project settings, backups/autosave, diff/merge |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** root-sheet capture/editing subset, symbol rendering, property placement, menus/panels | Symbol placement/libraries, multi-sheet hierarchy, buses/graphics, fields table/dialogs, geometry connectivity, ERC, simulation, output/import workflows, variants/design blocks |
+| Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic opening, dirty prompts, native file dialogs, schematic autosave/backup, per-project display settings | Templates/import, jobsets, local history, update manager, PCM, general project settings, diff/merge |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing, fields table, find/replace, geometry-derived nets and ERC markers, menus/panels | Full library manager/editor, buses/graphics, lasso/context menus, pin-conflict rules, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
@@ -61,8 +61,10 @@ implemented foundations:
   Unmodelled schematic buses, text, images, unknown nodes and many PCB
   constructs are **retained opaquely**, not editable.
 - **`schematic`:** deterministic netlist generation, KiCad netlist export,
-  graph connectivity queries and a five-rule ERC engine. These APIs consume
-  caller-supplied symbols/nets and are not yet driven by Studio canvas geometry.
+  graph connectivity queries, a five-rule ERC engine and deterministic
+  geometry-derived connectivity for pins, wires, junctions, labels, power
+  symbols and sheet pins. The Studio ERC window and Net Navigator consume the
+  derived connectivity and netlist adapter.
 - **`pcb`:** board model covering tracks, vias, footprints, rotated/basic pad
   shapes, copper arcs, zones/fills/keepouts, graphics and layer-order
   validation; shape-aware DRC; A* single/multilayer routing; blind/buried via
@@ -75,11 +77,15 @@ implemented foundations:
   no-connect toggling, component geometry hit testing, Shift/Ctrl and rectangle
   multi-selection, Select All/Unselect, Cut/Copy/Paste/Duplicate with fresh
   UUIDs, pointer drag-to-move, arrow nudge, rotate/mirror, deletion, atomic
-  Reference/Value/Footprint/custom-field editing, reference annotation, Find
-  select-and-center, zoom-to-selection, parsed Reference/Value placement with
-  rotation/justify/font size/zoom scaling and symbol-transform effects, eight
-  source-aligned schematic menus, Properties/Search/Schematic Hierarchy/
-  automatic Selection Filter panels, and bounded 64-step history. Standalone
+  Reference/Value/Footprint/custom-field editing, field style/position/
+  visibility controls, reference annotation, Find select-and-center, find/
+  replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value
+  placement with rotation/justify/font size/zoom scaling and symbol-transform
+  effects, eight source-aligned schematic menus, project `sym-lib-table`
+  symbol and power placement with unit/body-style selection, recursive child-
+  sheet loading/editing with breadcrumbs/back/forward/up and sheet-pin sync,
+  Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection
+  Filter panels, interactive ERC window and markers, and bounded 64-step history. Standalone
   PCB viewer/editor supports direct open/save, 2D/3D software preview,
   grid/layer visibility, named local nets, click-to-route with through vias,
   selection/nudge/rotate/flip/delete and clickable DRC locations.
@@ -95,8 +101,7 @@ The rest of this document lists what is still absent.
 
 ### 1.1 Capture, editing and item types
 
-KaiCad's schematic editor is root-sheet-only and still lacks most KiCad item
-types and commands. Source evidence includes `sch_edit_frame.cpp`,
+KaiCad's schematic editor has active-sheet editing, hierarchy files and project-library placement but still lacks many KiCad item types and commands (buses, graphic shapes, lasso, context menus, pin-conflict rules, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
 `sch_screen.cpp`, `sch_symbol.cpp`, `sch_sheet.cpp`, `sch_sheet_pin.cpp`,
 `sch_label.cpp`, `sch_field.cpp`, `sch_shape.cpp`, `sch_text.cpp`,
 `sch_textbox.cpp`, `sch_table.cpp`, `sch_tablecell.cpp`, `sch_bitmap.cpp`,

@@ -211,6 +211,13 @@ pub struct ComponentPropertyPlacement {
     /// Whether the field text is bottom-justified at its position.
     #[serde(default)]
     pub justify_bottom: bool,
+    /// Whether the field text is visible on the schematic.
+    #[serde(default = "default_property_visible")]
+    pub visible: bool,
+}
+
+const fn default_property_visible() -> bool {
+    true
 }
 
 impl Default for ComponentPropertyPlacement {
@@ -224,6 +231,7 @@ impl Default for ComponentPropertyPlacement {
             justify_right: false,
             justify_top: false,
             justify_bottom: false,
+            visible: true,
         }
     }
 }

@@ -30,7 +30,8 @@ pub use pcb::{
 };
 pub use project::ProjectBundle;
 pub use schematic::{
-    ProjectFile, SchematicImport, load_schematic, parse_schematic, save_schematic, write_schematic,
+    ProjectFile, SchematicImport, load_schematic, load_schematic_hierarchy, parse_schematic,
+    save_schematic, save_schematic_hierarchy, sheet_document, write_schematic,
 };
 use uuid::Uuid;
 
@@ -143,6 +144,29 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
     let mut pin_names_visible = true;
     let mut pin_numbers_visible = true;
     let mut pin_name_offset = core::symbol::DEFAULT_PIN_NAME_OFFSET;
+    let mut properties = Vec::new();
+    let mut power = false;
+    for item in items.iter().skip(2) {
+        match item.head() {
+            Some("property") => {
+                let values = item.items().unwrap_or_default();
+                if let (Some(name), Some(value)) =
+                    (values.get(1).and_then(SExpr::atom), values.get(2).and_then(SExpr::atom))
+                {
+                    properties.push(core::component::ComponentProperty {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+            Some("_" | "extends") => {}
+            _ if item.atom() == Some("power") => power = true,
+            _ => {}
+        }
+    }
+    if items.iter().skip(2).any(|item| item.head() == Some("power")) {
+        power = true;
+    }
     collect_symbol_body(
         node,
         id,
@@ -163,6 +187,8 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
         pin_names_visible,
         pin_numbers_visible,
         pin_name_offset,
+        properties,
+        power,
     })
 }
 
@@ -598,7 +624,7 @@ fn pin_type(kicad: &str) -> PinType {
 }
 
 /// A parsed S-expression: an atom, a quoted string or a list of expressions.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SExpr {
     Atom(String),
     Quoted(String),

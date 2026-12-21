@@ -332,6 +332,14 @@ to use their unchanged Cargo package names.
 - Reference/Value fields now use KiCad's effective field rotation and justification under component rotation/mirror, in addition to the parsed absolute position, font size and zoom scaling; fields without placements still fall back to positions around symbol bounds
 - Added core transform coverage, parser effects coverage and a headless GUI property text placement/alignment/font test; total workspace tests: 526
 
+### Launcher and schematic editor integration — UI-14 complete
+- Symbol library catalog and chooser read project `sym-lib-table` entries, resolve `${KIPRJMOD}` and environment variables, parse `.kicad_sym`, filter power symbols and select unit/body style; placement embeds missing `lib_symbols`, allocates deterministic references and supports power symbols
+- Deterministic geometry-derived connectivity covers pins, wires, junctions, labels, power symbols and sheet pins; a netlist adapter feeds the schematic netlist/ERC engine; Net Navigator lists and highlights nets and the Electrical Rules Checker window shows findings with go-to-sheet links and active-sheet markers
+- Hierarchy loads and saves recursive child-sheet files; the active sheet is editable, the Hierarchy pane and canvas double-click switch sheets, Back/Up/Forward and breadcrumb path work, child sheets can be created with unique files, hierarchical labels can be placed and sheet pins synchronize atomically
+- Editing polish adds field visibility/font/angle/X/Y controls, selected label renaming, Symbol Fields Table Value/Footprint bulk edits, literal Find and Replace, right-click canvas context menus, and enabled toolbar/menu support for the new commands
+- Launcher persistence adds deterministic sibling `.bak` backup before overwrite, hidden `.autosave.kicad_sch` snapshots for dirty edits, and per-project schematic display settings under the `.kicad_pro` `kaicad` key
+- Tests cover catalog resolution, symbol/power placement, active-sheet hierarchy save/reopen, connectivity/ERC, UI rendering, backups, autosave and display-setting round trips; total workspace tests: 535
+
 ## 🎯 KiCad porting priorities
 
 KaiCad's active work is porting the KiCad tools in the priority order below.
@@ -358,7 +366,7 @@ their tool exists.
 - [x] Load the opened project tree: root/child schematics, board, project settings and library tables (`ProjectBundle`, M5)
 - [x] Open connected schematic documents from the launcher and prompt on dirty documents before switch, close and exit (board rows report schematic-only build)
 - [x] Native file picker for New/Open Project and schematic/board open/save
-- [ ] Backup/autosave and persistent per-project display settings
+- [x] Backup/autosave and persistent per-project display settings (sibling `.bak`, hidden autosave snapshot, `kaicad` key in `.kicad_pro`; general project-settings UI remains open)
 - [ ] Enable the remaining launcher rows as their tools land: PCB editor, symbol editor, footprint editor, Gerber viewer, calculator tools, drawing sheet editor, plugins (schematic editor rows are enabled)
 
 ### 2. Schematic editor
@@ -392,13 +400,15 @@ source-level inventory beyond the editor, see the
 - [x] Annotation, Find and zoom-to-selection (UI-13): prefix-based annotation preserving unique references, Find pane focus with Enter/click select-and-center and Zoom to Selected Objects
 - [x] Property text placement follow-up: Reference/Value fields render at parsed positions with effective rotation/justification under symbol transforms, font-size scaling and bounds fallback
 - [ ] Core object editing remaining (roadmap M2 / parity M2–M3): lasso selection, general property dialogs, direct field position/style/visibility editing and wire-preserving drag semantics
-- [ ] Symbol placement and remaining annotation scope (parity M3): symbol chooser/browser from an explicit `.kicad_sym` or project library table, placement, power symbols, multi-unit/body-style selection and manual/scope/ordering annotation controls beyond the existing prefix annotation command
-- [ ] Complete connectivity-aware wiring (roadmap M3 / parity M4): wire geometry drag/edit, connectivity-preserving drag and junction maintenance during later edits, net highlight and connectivity inspection
-- [ ] Geometry-derived connectivity and integrated ERC (parity M4): deterministic net identity from semantic anchors, pin-conflict and connectivity rules, ERC action/markers panel/navigation, severity and exclusions
-- [ ] Hierarchy and multi-sheet support (roadmap M4): recursive child-sheet loading, navigable hierarchy tree/breadcrumbs and top-level sheet creation, hierarchical labels and editable/synchronized sheet pins, cross-sheet global/power connectivity, sheet settings/title block (the Schematic Hierarchy pane, menu label Hierarchy Navigator, lists loaded sheets and child-sheet symbols read-only)
+- [x] Project-library symbol/power placement (UI-14): `sym-lib-table`/local `.kicad_sym` catalog and chooser with unit/body-style selection, embedded `lib_symbols`, deterministic references and power symbols
+- [ ] Symbol library manager/browser/editor, global/system library discovery, library synchronization and remaining annotation scope/order/instance controls
+- [ ] Complete connectivity-aware wiring (roadmap M3 / parity M4): wire geometry drag/edit, connectivity-preserving drag and junction maintenance during later edits, buses/directive labels and full KiCad net naming
+- [x] Geometry-derived connectivity and integrated ERC (UI-14): deterministic net identity from pitches/wires/junctions/labels/power/sheet pins, netlist adapter, Net Navigator highlight, ERC window/markers/navigation and connectivity rules (pin-conflict matrix/severity configuration/exclusions remain open)
+- [x] Recursive hierarchy editing (UI-14): child-sheet file load/save, active-sheet editing, hierarchy/canvas sheet switching, Back/Up/Forward navigation, breadcrumb path, undoable child creation, hierarchical label placement and synchronized typed sheet pins (sheet rename/delete/reorder, reused instances, full sheet settings remain open)
 - [ ] Buses, bus entries/members, directive labels, net/component classes, rule areas and general drawing objects/text/tables/images
-- [ ] Symbol Fields Table, find/replace tool, general property dialogs, configurable grid/snapping, preferences and keyboard workflow
-- [ ] Remaining schematic shell: Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator, Message and ERC-results panels; panel close buttons and saved panel layout; right-click canvas context menus; Open Recent persistence, Import/Export actions and disabled menu commands
+- [x] Right-click canvas context menus (UI-14): select object under pointer, component rotate/mirror/edit/delete/highlight-net, object delete/highlight, open child sheet, empty-canvas place/fit/unselect
+- [ ] Lasso selection, general object property dialogs, configurable grid/snapping, preferences and keyboard workflow
+- [ ] Remaining schematic shell: Version Control, Design Blocks, Remote Symbols, Simulator and Message panels; panel close buttons and saved panel layout; Open Recent persistence, full Import/Export actions and disabled menu commands
 - [ ] Footprint assignment, forward/back annotation, cross-probing and ratsnest together with the PCB editor (parity M5)
 - [ ] Symbol library browser/manager and library synchronization (with the symbol editor)
 - [ ] Schematic outputs and advanced work: netlist export UI, configurable/variant-aware BOM, PDF/SVG/PS plotting and printing, SPICE simulation, legacy schematic importers, design blocks and variants
@@ -696,7 +706,7 @@ standard pad shapes and project DRC rules are modeled semantically, and
 placement, full schematic capture, interactive zone editing and full KiCad
 project compatibility are deferred. PCB designs persist with their tracks, vias and DRC
 rules in SQLite.
-The workspace has **526 passing tests**, clean `cargo clippy --workspace
+The workspace has **535 passing tests**, clean `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and a successful
 release build. See
 [Week 1 tasks](#week-1--project-scaffolding-historical-record) for Week 1 evidence,
@@ -829,13 +839,16 @@ not yet have a complete EDA workflow. Detailed interactive gap audits are in the
 canonical project-wide interoperability and delivery reference. The
 [editor parity implementation plan](EDITOR_PARITY_PLAN.md) breaks the interactive
 work into bounded increments with explicit acceptance gates. The M0 baseline,
-M1 standalone schematic selection/field/wire-editing slice, UI-1 through UI-13
+M1 standalone schematic selection/field/wire-editing slice, UI-1 through UI-14
 increments (launcher hardening, schematic shell/menus/panels, symbol graphics
 and hit testing, component editing, pointer drag, multi-selection/clipboard,
-connectivity-aware wiring, annotation, Find and zoom-to-selection) and the
-schematic property-text placement follow-up are complete and verified (526
-workspace tests). Symbol placement, hierarchy, geometry-derived connectivity/ERC
-and integrated PCB work remain open. For the source-tree inventory of
+connectivity-aware wiring, annotation, Find and zoom-to-selection, project
+library symbol/power placement, hierarchy editing, geometry-derived
+connectivity/ERC, fields table, find/replace, autosave/backup and project
+display settings) and the schematic property-text placement follow-up are
+complete and verified (535 workspace tests). Full library manager/editor,
+buses/graphics, lasso/context menus, pin-conflict rules, output workflows and
+integrated PCB work remain open. For the source-tree inventory of
 unported KiCad applications, formats, automation and shared infrastructure, see
 the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
 This is not full KiCad parity. The current Studio shell additionally adopts
@@ -1120,7 +1133,7 @@ document fully before writing code.
 ### 1. Current repository state
 
 - **Branch:** `main`
-- **Tests:** 526 passing, 0 failing
+- **Tests:** 535 passing, 0 failing
 - **Schema:** version 6 (`plugins` includes persisted activation state)
 - **Toolchain:** `stable`; edition 2024; `rust-version` **1.85**
 - **License:** GPL-3.0-or-later

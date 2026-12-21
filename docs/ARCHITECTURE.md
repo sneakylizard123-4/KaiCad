@@ -24,10 +24,12 @@
 > shape-aware DRC, and a KiCad-style schematic workspace with parsed symbol
 > arcs/text and pin decorations, body/pin-aware selection, component pointer
 > drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint editing, source-aligned
-> KiCad schematic menus with Properties/Search/Schematic Hierarchy/automatic
-> Selection Filter panes, wire/junction/no-connect/local/global-label placement
-> and shared undo/redo. The
-> P2 KiCad interoperability milestone is complete. The workspace has 526 passing
+> KiCad schematic menus with Properties/Search/Schematic Hierarchy/Net Navigator/
+> automatic Selection Filter panes, wire/junction/no-connect/label placement,
+> project-library symbol and power placement, child-sheet hierarchy editing and
+> sheet-pin sync, geometry-derived nets and ERC markers, find/replace, Symbol
+> Fields Table, autosave/backup and per-project display settings. The
+> P2 KiCad interoperability milestone is complete. The workspace has 535 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -875,7 +877,7 @@ plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
 semantic zones/arcs/graphics, library tables and opaque preservation, a
 five-file corpus and a 19-project template validation pass, CI (including a
 Markdown link check and coverage job), and documentation. The workspace has
-**526 passing tests**.
+**535 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

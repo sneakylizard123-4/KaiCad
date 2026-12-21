@@ -177,7 +177,7 @@ pub fn load_schematic(path: impl AsRef<Path>) -> Result<LoadedSchematic, Documen
             extension
         }));
     }
-    let imported = kicad_parser::load_schematic(path)?;
+    let imported = kicad_parser::load_schematic_hierarchy(path)?;
     Ok(LoadedSchematic { data: imported.data, warnings: imported.warnings })
 }
 
@@ -195,7 +195,7 @@ pub fn save_schematic(data: &SchematicData, path: impl AsRef<Path>) -> Result<()
             extension
         }));
     }
-    kicad_parser::save_schematic(data, path)?;
+    kicad_parser::save_schematic_hierarchy(data, path)?;
     Ok(())
 }
 

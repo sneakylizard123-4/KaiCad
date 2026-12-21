@@ -26,6 +26,7 @@ mod launcher_ui;
 mod project_tree;
 mod schematic;
 mod schematic_canvas;
+mod schematic_library;
 mod schematic_menu;
 mod schematic_ui;
 pub mod theme;
@@ -53,3 +54,4 @@ pub use schematic::{
     SchematicSearchKind, SchematicSelection, SchematicSelectionMode, SchematicTool,
     SchematicTransform, SelectionFilter, WIRE_GRID, WireClick, WireLineMode,
 };
+pub use schematic_library::{CatalogEntry, SymbolCatalog, resolve_library_uri};

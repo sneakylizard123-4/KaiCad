@@ -44,7 +44,7 @@ fn default_sheet_pin_font_size() -> f64 {
 }
 
 /// A hierarchical sheet pin drawn on a child-sheet symbol border.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SheetPin {
     /// Stable pin UUID from the source, or a deterministic fallback.
     pub id: Uuid,
@@ -130,7 +130,7 @@ pub struct Label {
 }
 
 /// Type of label.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabelType {
     #[default]
     Local,

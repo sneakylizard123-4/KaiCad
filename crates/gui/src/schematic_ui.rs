@@ -230,16 +230,16 @@ define_schematic_actions! {
     Undo => ("Undo", None, Some("Ctrl+Z"), Undo, true),
     Redo => ("Redo", None, Some("Ctrl+Shift+Z"), Redo, true),
     Find => ("Find", None, Some("Ctrl+F"), Find, true),
-    FindAndReplace => ("Find and Replace", None, Some("Ctrl+Alt+F"), FindReplace, false),
+    FindAndReplace => ("Find and Replace", None, Some("Ctrl+Alt+F"), FindReplace, true),
     Refresh => ("Refresh", None, Some("Ctrl+R"), Refresh, true),
     ZoomIn => ("Zoom In", None, None, ZoomIn, true),
     ZoomOut => ("Zoom Out", None, None, ZoomOut, true),
     ZoomToFit => ("Zoom to Fit", Some("Zoom to worksheet area if exists or edited object"), Some("Ctrl+0"), ZoomFitInPage, true),
     ZoomToAllObjects => ("Zoom to All Objects", Some("Zoom to all objects on screen"), Some("Ctrl+Home"), ZoomFitToObjects, true),
     ZoomToSelectionArea => ("Zoom to Selection Area", Some("Zoom to an area selection created by a mouse drag"), Some("Ctrl+F5"), ZoomArea, false),
-    NavigateBack => ("Navigate Back", Some("Move backward in sheet navigation history"), Some("Alt+Left"), Left, false),
-    NavigateUp => ("Navigate Up", Some("Navigate up one sheet in the hierarchy"), Some("Alt+Up"), Up, false),
-    NavigateForward => ("Navigate Forward", Some("Move forward in sheet navigation history"), Some("Alt+Right"), Right, false),
+    NavigateBack => ("Navigate Back", Some("Move backward in sheet navigation history"), Some("Alt+Left"), Left, true),
+    NavigateUp => ("Navigate Up", Some("Navigate up one sheet in the hierarchy"), Some("Alt+Up"), Up, true),
+    NavigateForward => ("Navigate Forward", Some("Move forward in sheet navigation history"), Some("Alt+Right"), Right, true),
     RotateCounterclockwise => ("Rotate Counterclockwise", None, Some("R"), RotateCcw, true),
     RotateClockwise => ("Rotate Clockwise", None, Some("Shift+R"), RotateCw, true),
     MirrorVertically => ("Mirror Vertically", Some("Flips selected item(s) from top to bottom"), Some("Y"), MirrorVertical, true),
@@ -247,13 +247,13 @@ define_schematic_actions! {
     GroupItems => ("Group Items", Some("Group the selected items so that they are treated as a single item"), None, Group, false),
     UngroupItems => ("Ungroup Items", Some("Ungroup any selected groups"), None, Ungroup, false),
     SymbolEditor => ("Symbol Editor", Some("Create, delete and edit schematic symbols"), None, SymbolEditor, false),
-    SymbolLibraryBrowser => ("Symbol Library Browser", None, None, LibraryBrowser, false),
+    SymbolLibraryBrowser => ("Symbol Library Browser", None, None, LibraryBrowser, true),
     FootprintEditor => ("Footprint Editor", Some("Create, delete and edit board footprints"), None, FootprintEditor, false),
     AnnotateSchematic => ("Annotate Schematic...", Some("Fill in schematic symbol reference designators"), None, Annotate, true),
-    ElectricalRulesChecker => ("Electrical Rules Checker", Some("Show the electrical rules checker window"), None, Erc, false),
+    ElectricalRulesChecker => ("Electrical Rules Checker", Some("Show the electrical rules checker window"), None, Erc, true),
     Simulator => ("Simulator", Some("Show simulation window for running SPICE or IBIS simulations."), None, Simulator, false),
     AssignFootprints => ("Assign Footprints...", Some("Run footprint assignment tool"), None, AssignFootprints, false),
-    BulkEditSymbolFields => ("Bulk Edit Symbol Fields...", Some("Edit a table of fields from all symbols in the schematic"), None, Spreadsheet, false),
+    BulkEditSymbolFields => ("Bulk Edit Symbol Fields...", Some("Edit a table of fields from all symbols in the schematic"), None, Spreadsheet, true),
     GenerateBillOfMaterials => ("Generate Bill of Materials...", Some("Generate a bill of materials for the current schematic"), None, BillOfMaterials, false),
     SwitchToPcbEditor => ("Switch to PCB Editor", Some("Open PCB in board editor"), None, PcbEditor, true),
 
@@ -277,9 +277,9 @@ define_schematic_actions! {
     // Right toolbar, in native order.
     RectangleSelection => ("Rectangle", Some("Set selection mode to use rectangle"), None, Cursor, true),
     LassoSelection => ("Lasso", Some("Set selection mode to use polygon lasso"), None, Lasso, false),
-    HighlightNets => ("Highlight Nets", Some("Highlight wires and pins of a net"), None, NetHighlight, false),
-    PlaceSymbols => ("Place Symbols", None, Some("A"), AddComponent, false),
-    PlacePowerSymbols => ("Place Power Symbols", None, Some("P"), AddPower, false),
+    HighlightNets => ("Highlight Nets", Some("Highlight wires and pins of a net"), None, NetHighlight, true),
+    PlaceSymbols => ("Place Symbols", None, Some("A"), AddComponent, true),
+    PlacePowerSymbols => ("Place Power Symbols", None, Some("P"), AddPower, true),
     DrawWires => ("Draw Wires", None, Some("W"), AddLine, true),
     DrawBuses => ("Draw Buses", None, Some("B"), AddBus, false),
     PlaceWireToBusEntries => ("Place Wire to Bus Entries", None, Some("Z"), AddLineToBus, false),
@@ -288,11 +288,11 @@ define_schematic_actions! {
     PlaceNetLabels => ("Place Net Labels", None, Some("L"), AddLabel, true),
     PlaceDirectiveLabels => ("Place Directive Labels", None, None, AddClassFlag, false),
     PlaceGlobalLabels => ("Place Global Labels", None, Some("Ctrl+L"), AddGlobalLabel, true),
-    PlaceHierarchicalLabels => ("Place Hierarchical Labels", None, Some("H"), AddHierarchicalLabel, false),
+    PlaceHierarchicalLabels => ("Place Hierarchical Labels", None, Some("H"), AddHierarchicalLabel, true),
     DrawRuleAreas => ("Draw Rule Areas", None, None, AddKeepoutArea, false),
-    DrawHierarchicalSheets => ("Draw Hierarchical Sheets", None, Some("S"), AddHierarchicalSubsheet, false),
-    PlacePinsFromSheet => ("Place Pins from Sheet", Some("Add sheet pins from existing hierarchical labels found on that sheet"), None, AddHierarchicalPin, false),
-    SyncAllSheetPins => ("Sync All Sheet Pins...", Some("Synchronize all sheet pins and hierarchical labels"), None, ImportHierarchicalLabel, false),
+    DrawHierarchicalSheets => ("Draw Hierarchical Sheets", None, Some("S"), AddHierarchicalSubsheet, true),
+    PlacePinsFromSheet => ("Place Pins from Sheet", Some("Add sheet pins from existing hierarchical labels found on that sheet"), None, AddHierarchicalPin, true),
+    SyncAllSheetPins => ("Sync All Sheet Pins...", Some("Synchronize all sheet pins and hierarchical labels"), None, ImportHierarchicalLabel, true),
     DrawText => ("Draw Text", None, Some("T"), Text, false),
     DrawTextBoxes => ("Draw Text Boxes", None, None, AddTextBox, false),
     DrawTables => ("Draw Tables", None, None, Table, false),
@@ -610,7 +610,12 @@ mod tests {
         }
         assert_eq!(A::Paste.metadata().native_shortcut, Some("Ctrl+V"));
         assert_eq!(A::PlaceSymbols.metadata().native_shortcut, Some("A"));
-        assert!(A::PlaceSymbols.tooltip().ends_with("Not implemented in KaiCad"));
+        assert!(A::PlaceSymbols.tooltip().contains(" [A]"));
+        assert!(!A::PlaceSymbols.tooltip().contains("Not implemented in KaiCad"));
+        assert!(
+            A::DrawBuses.tooltip().ends_with("Not implemented in KaiCad"),
+            "unimplemented tools must still be marked"
+        );
     }
 
     #[test]
@@ -688,7 +693,7 @@ mod tests {
                 assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
                 assert!(response.enabled());
 
-                let response = assets.action_button(ui, A::PlaceSymbols, true, false);
+                let response = assets.action_button(ui, A::DrawBuses, true, false);
                 assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
                 assert!(!response.enabled());
 

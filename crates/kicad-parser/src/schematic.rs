@@ -142,12 +142,10 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
     if !has_head(preserved, "uuid") {
         let _ = writeln!(output, "  (uuid {})", quote(&root_uuid.to_string()));
     }
-    for head in ["paper", "title_block", "lib_symbols"] {
+    for head in ["paper", "title_block"] {
         write_preserved(&mut output, preserved, head, 2);
     }
-    if !has_head(preserved, "lib_symbols") {
-        output.push_str("  (lib_symbols)\n");
-    }
+    write_lib_symbols(&mut output, preserved, &data.symbols)?;
 
     for wire in &root.wires {
         write_wire(&mut output, wire);
@@ -161,10 +159,13 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
     for label in &root.labels {
         write_label(&mut output, label);
     }
-    for component in &data.components {
+    for component in data.components.iter().filter(|component| {
+        root.components.contains(&component.id)
+            || !data.sheets.iter().any(|sheet| sheet.components.contains(&component.id))
+    }) {
         write_component(&mut output, component)?;
     }
-    for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
+    for sheet in data.sheets.iter().filter(|sheet| sheet.parent == Some(root.id)) {
         write_sheet(&mut output, sheet);
     }
 
@@ -200,6 +201,11 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
     Ok(output)
 }
 
+/// Load a root schematic and recursively merge its child sheet files.
+pub fn load_schematic_hierarchy(path: impl AsRef<Path>) -> Result<SchematicImport, ParseError> {
+    super::project::load_schematic_hierarchy(path)
+}
+
 /// Write a schematic to `path`, creating parent directories as needed.
 pub fn save_schematic(
     data: &core::project::SchematicData,
@@ -213,6 +219,288 @@ pub fn save_schematic(
     }
     std::fs::write(path, write_schematic(data)?)?;
     Ok(())
+}
+
+/// Write a root schematic and every child sheet file relative to `path`.
+pub fn save_schematic_hierarchy(
+    data: &core::project::SchematicData,
+    path: impl AsRef<Path>,
+) -> Result<(), ParseError> {
+    let path = path.as_ref();
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    save_schematic(&sheet_document(data, None), path)?;
+    for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
+        if sheet.file_name.is_empty() {
+            continue;
+        }
+        let mut document = sheet_document(data, Some(sheet.id));
+        document.sheets[0].parent = None;
+        let child_path = base.join(&sheet.file_name);
+        save_schematic(&document, &child_path)?;
+    }
+    Ok(())
+}
+
+/// Build the file-local data for the root or one child sheet.
+pub fn sheet_document(
+    data: &core::project::SchematicData,
+    sheet_id: Option<Uuid>,
+) -> core::project::SchematicData {
+    let selected = match sheet_id {
+        None => data.sheets.iter().find(|sheet| sheet.parent.is_none()).or(data.sheets.first()),
+        Some(id) => data.sheets.iter().find(|sheet| sheet.id == id),
+    };
+    let Some(sheet) = selected else {
+        return data.clone();
+    };
+    let mut sheets = vec![sheet.clone()];
+    let direct: Vec<Sheet> = data
+        .sheets
+        .iter()
+        .filter(|candidate| candidate.parent == Some(sheet.id))
+        .cloned()
+        .collect();
+    let component_ids = sheet.components.clone();
+    let components = data
+        .components
+        .iter()
+        .filter(|component| component_ids.is_empty() || component_ids.contains(&component.id))
+        .cloned()
+        .collect();
+    sheets.extend(direct);
+    core::project::SchematicData {
+        sheets,
+        symbols: data.symbols.clone(),
+        nets: Vec::new(),
+        components,
+        source: if sheet_id.is_none() { data.source.clone() } else { sheet.source.clone() },
+    }
+}
+
+/// Emit `lib_symbols`, appending any symbol definitions missing from source.
+fn write_lib_symbols(
+    output: &mut String,
+    preserved: &[PreservedNode],
+    symbols: &[Symbol],
+) -> Result<(), ParseError> {
+    let existing = preserved.iter().find(|node| node.head == "lib_symbols");
+    let mut expression = match existing {
+        Some(node) => Some(parse_document(&node.source)?),
+        None => None,
+    };
+    let mut generated = Vec::new();
+    for symbol in symbols {
+        let already_present = expression.as_ref().is_some_and(|expression| {
+            expression.items().is_some_and(|items| {
+                items.iter().skip(1).any(|item| {
+                    item.head() == Some("symbol")
+                        && item.items().and_then(|values| values.get(1)).and_then(SExpr::atom)
+                            == Some(symbol.name.as_str())
+                })
+            })
+        });
+        if !already_present {
+            generated.push(symbol);
+        }
+    }
+    if expression.is_none() && generated.is_empty() {
+        output.push_str("  (lib_symbols)\n");
+        return Ok(());
+    }
+    if let Some(SExpr::List(mut items)) = expression.take() {
+        for symbol in generated {
+            items.push(symbol_expression(symbol));
+        }
+        write_node(output, &SExpr::List(items).to_source(), 2);
+        return Ok(());
+    }
+    output.push_str("  (lib_symbols\n");
+    for symbol in generated {
+        write_symbol_definition(output, symbol, 4);
+    }
+    output.push_str("  )\n");
+    Ok(())
+}
+
+fn symbol_expression(symbol: &Symbol) -> SExpr {
+    let mut output = String::new();
+    if write_symbol_definition_body(&mut output, symbol, 0).is_ok()
+        && let Ok(expression) = parse_document(&output)
+    {
+        return expression;
+    }
+    SExpr::List(vec![SExpr::Atom("symbol".to_string())])
+}
+
+fn write_symbol_definition(output: &mut String, symbol: &Symbol, indent: usize) {
+    let mut body = String::new();
+    let _ = write_symbol_definition_body(&mut body, symbol, indent);
+    for line in body.lines() {
+        for _ in 0..indent {
+            output.push(' ');
+        }
+        output.push_str(line);
+        output.push('\n');
+    }
+}
+
+fn write_symbol_definition_body(
+    output: &mut String,
+    symbol: &Symbol,
+    indent: usize,
+) -> Result<(), ParseError> {
+    let _ = writeln!(output, "(symbol {}", quote(&symbol.name));
+    if symbol.power {
+        output.push_str("  (power)\n");
+    }
+    if !symbol.pin_numbers_visible {
+        output.push_str("  (pin_numbers hide)\n");
+    }
+    if !symbol.pin_names_visible || symbol.pin_name_offset != core::symbol::DEFAULT_PIN_NAME_OFFSET
+    {
+        output.push_str("  (pin_names");
+        if !symbol.pin_names_visible {
+            output.push_str(" hide");
+        }
+        if symbol.pin_name_offset != core::symbol::DEFAULT_PIN_NAME_OFFSET {
+            let _ = write!(output, " (offset {})", number(symbol.pin_name_offset));
+        }
+        output.push_str(")\n");
+    }
+    for property in &symbol.properties {
+        let _ = writeln!(
+            output,
+            "  (property {} {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+            quote(&property.name),
+            quote(&property.value)
+        );
+    }
+    let mut groups = BTreeMap::<(u32, u32), Vec<&core::symbol::SymbolGraphic>>::new();
+    for graphic in &symbol.graphics {
+        let style = graphic.style();
+        groups.entry((style.unit, style.body_style)).or_default().push(graphic);
+    }
+    let mut pin_groups = BTreeMap::<(u32, u32), Vec<&core::Pin>>::new();
+    for pin in &symbol.pins {
+        pin_groups.entry((pin.unit, pin.body_style)).or_default().push(pin);
+    }
+    let mut keys: BTreeSet<(u32, u32)> = groups.keys().copied().collect();
+    keys.extend(pin_groups.keys().copied());
+    for (unit, body_style) in keys {
+        let base = symbol.name.rsplit(':').next().unwrap_or(&symbol.name);
+        let _ = writeln!(output, "  (symbol \"{base}_{unit}_{body_style}\"");
+        for graphic in groups.get(&(unit, body_style)).into_iter().flatten() {
+            write_symbol_graphic(output, graphic, indent + 2);
+        }
+        for pin in pin_groups.get(&(unit, body_style)).into_iter().flatten() {
+            write_symbol_pin(output, pin);
+        }
+        output.push_str("  )\n");
+    }
+    output.push_str(")\n");
+    Ok(())
+}
+
+fn write_symbol_graphic(output: &mut String, graphic: &core::symbol::SymbolGraphic, indent: usize) {
+    let pad = " ".repeat(indent + 2);
+    let stroke_fill = |style: &core::symbol::SymbolGraphicStyle| {
+        let fill = match style.fill {
+            core::symbol::SymbolFill::None => "none",
+            core::symbol::SymbolFill::Outline => "outline",
+            core::symbol::SymbolFill::Background => "background",
+        };
+        format!(
+            "(stroke (width {}) (type default)) (fill (type {fill}))",
+            number(style.stroke_width)
+        )
+    };
+    match graphic {
+        core::symbol::SymbolGraphic::Rectangle { start, end, style } => {
+            let _ = writeln!(output, "{pad}(rectangle");
+            let _ = writeln!(output, "{pad}  (start {} {})", number(start.x), number(start.y));
+            let _ = writeln!(output, "{pad}  (end {} {})", number(end.x), number(end.y));
+            let _ = writeln!(output, "{pad}  {}", stroke_fill(style));
+            let _ = writeln!(output, "{pad})");
+        }
+        core::symbol::SymbolGraphic::Polyline { points, style } => {
+            let _ = writeln!(output, "{pad}(polyline");
+            output.push_str(&format!("{pad}  (pts"));
+            for point in points {
+                let _ = write!(output, " (xy {} {})", number(point.x), number(point.y));
+            }
+            output.push_str(")\n");
+            let _ = writeln!(output, "{pad}  {}", stroke_fill(style));
+            let _ = writeln!(output, "{pad})");
+        }
+        core::symbol::SymbolGraphic::Circle { center, radius, style } => {
+            let _ = writeln!(output, "{pad}(circle");
+            let _ = writeln!(output, "{pad}  (center {} {})", number(center.x), number(center.y));
+            let _ = writeln!(output, "{pad}  (radius {})", number(*radius));
+            let _ = writeln!(output, "{pad}  {}", stroke_fill(style));
+            let _ = writeln!(output, "{pad})");
+        }
+        core::symbol::SymbolGraphic::Arc { start, mid, end, style } => {
+            let _ = writeln!(output, "{pad}(arc");
+            let _ = writeln!(output, "{pad}  (start {} {})", number(start.x), number(start.y));
+            let _ = writeln!(output, "{pad}  (mid {} {})", number(mid.x), number(mid.y));
+            let _ = writeln!(output, "{pad}  (end {} {})", number(end.x), number(end.y));
+            let _ = writeln!(output, "{pad}  {}", stroke_fill(style));
+            let _ = writeln!(output, "{pad})");
+        }
+        core::symbol::SymbolGraphic::Text {
+            text, position, rotation, font_size, hidden, ..
+        } => {
+            let size = number(*font_size);
+            let hide = if *hidden { " hide" } else { "" };
+            let _ = writeln!(
+                output,
+                "{pad}(text {} (at {} {} {}) (effects (font (size {size} {size})){hide}))",
+                quote(text),
+                number(position.x),
+                number(position.y),
+                number(rotation * 10.0),
+            );
+        }
+    }
+}
+
+fn write_symbol_pin(output: &mut String, pin: &core::Pin) {
+    let electrical = match pin.electrical_type {
+        core::PinType::Input => "input",
+        core::PinType::Output => "output",
+        core::PinType::Bidirectional => "bidirectional",
+        core::PinType::Passive => "passive",
+        core::PinType::Power => "power_in",
+        core::PinType::OpenCollector => "open_collector",
+        core::PinType::OpenEmitter => "open_emitter",
+        core::PinType::TriState => "tri_state",
+        core::PinType::Free => "free",
+        core::PinType::NoConnect => "no_connect",
+        core::PinType::Unspecified => "unspecified",
+    };
+    let graphic = match &pin.graphic {
+        core::symbol::PinGraphic::Line => "line",
+        core::symbol::PinGraphic::Inverted => "inverted",
+        core::symbol::PinGraphic::Clock => "clock",
+        core::symbol::PinGraphic::InvertedClock => "inverted_clock",
+        core::symbol::PinGraphic::InputLow => "input_low",
+        core::symbol::PinGraphic::ClockLow => "clock_low",
+        core::symbol::PinGraphic::OutputLow => "output_low",
+        core::symbol::PinGraphic::EdgeClockHigh => "edge_clock_high",
+        core::symbol::PinGraphic::NonLogic => "non_logic",
+        core::symbol::PinGraphic::Unsupported(_) => "line",
+    };
+    let _ = writeln!(
+        output,
+        "    (pin {electrical} {graphic} (at {} {} {}) (length {}){} (name {}) (number {}))",
+        number(pin.position.x),
+        number(pin.position.y),
+        number(pin.position.angle),
+        number(pin.length),
+        if pin.visible { "" } else { " hide" },
+        quote(&pin.name),
+        quote(&pin.number)
+    );
 }
 
 /// A `.kicad_pro` project file retained as JSON.
@@ -473,9 +761,21 @@ fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
                 justify_right: justify[1],
                 justify_top: justify[2],
                 justify_bottom: justify[3],
+                visible: !property_hidden(item, effects),
             })
         })
         .collect()
+}
+
+/// Whether a property's effects carry KiCad's hide flag.
+fn property_hidden(item: &SExpr, effects: &[SExpr]) -> bool {
+    effects.iter().any(|effect| {
+        effect.atom() == Some("hide")
+            || (effect.head() == Some("hide")
+                && effect.items().is_some_and(|items| {
+                    items.get(1).and_then(SExpr::atom).is_none_or(|value| value != "no")
+                }))
+    }) || item.child("hide").is_some()
 }
 
 fn parse_properties(node: &SExpr) -> Vec<ComponentProperty> {
@@ -790,28 +1090,57 @@ fn merge_component_property_source(
     let Some(placement) = placement else {
         return;
     };
-    let Some(at) = items.iter_mut().find(|item| item.head() == Some("at")) else {
-        return;
-    };
-    let SExpr::List(at_items) = at else {
-        return;
-    };
-    if at_items.len() < 3 {
-        return;
-    }
-    let current_x = at_items[1].atom().and_then(|value| value.parse::<f64>().ok());
-    let current_y = at_items[2].atom().and_then(|value| value.parse::<f64>().ok());
-    if current_x != Some(placement.position.x) {
-        at_items[1] = SExpr::Atom(number(placement.position.x));
-    }
-    if current_y != Some(placement.position.y) {
-        at_items[2] = SExpr::Atom(number(placement.position.y));
-    }
-    if at_items.len() > 3 {
-        let current_rotation = at_items[3].atom().and_then(|value| value.parse::<f64>().ok());
-        if current_rotation != Some(placement.rotation) {
-            at_items[3] = SExpr::Atom(number(placement.rotation));
+    if let Some(at) = items.iter_mut().find(|item| item.head() == Some("at"))
+        && let SExpr::List(at_items) = at
+        && at_items.len() >= 3
+    {
+        let current_x = at_items[1].atom().and_then(|value| value.parse::<f64>().ok());
+        let current_y = at_items[2].atom().and_then(|value| value.parse::<f64>().ok());
+        if current_x != Some(placement.position.x) {
+            at_items[1] = SExpr::Atom(number(placement.position.x));
         }
+        if current_y != Some(placement.position.y) {
+            at_items[2] = SExpr::Atom(number(placement.position.y));
+        }
+        if at_items.len() > 3 {
+            let current_rotation = at_items[3].atom().and_then(|value| value.parse::<f64>().ok());
+            if current_rotation != Some(placement.rotation) {
+                at_items[3] = SExpr::Atom(number(placement.rotation));
+            }
+        }
+    }
+    set_property_effects_visibility(items, placement.visible);
+}
+
+/// Add or remove KiCad's `hide` marker on a property effects list.
+fn set_property_effects_visibility(items: &mut Vec<SExpr>, visible: bool) {
+    let effects_index = items.iter().position(|item| item.head() == Some("effects"));
+    let effects_index = match effects_index {
+        Some(index) => index,
+        None if visible => return,
+        None => {
+            items.push(SExpr::List(vec![
+                SExpr::Atom("effects".to_string()),
+                SExpr::List(vec![
+                    SExpr::Atom("font".to_string()),
+                    SExpr::List(vec![
+                        SExpr::Atom("size".to_string()),
+                        SExpr::Atom(number(DEFAULT_PROPERTY_FONT_SIZE)),
+                        SExpr::Atom(number(DEFAULT_PROPERTY_FONT_SIZE)),
+                    ]),
+                ]),
+            ]));
+            items.len() - 1
+        }
+    };
+    let SExpr::List(effects) = &mut items[effects_index] else {
+        return;
+    };
+    let has_hide = effects.iter().any(|item| item.atom() == Some("hide"));
+    if visible {
+        effects.retain(|item| item.atom() != Some("hide") && item.head() != Some("hide"));
+    } else if !has_hide {
+        effects.push(SExpr::Atom("hide".to_string()));
     }
 }
 
@@ -909,13 +1238,15 @@ fn write_generated_component_property(
     if placement.justify_bottom {
         justify.push_str(" bottom");
     }
+    let hide = if placement.visible { "" } else { " hide" };
     let effects = if justify.is_empty() {
-        format!("(effects (font (size {0} {0}))) ", number(placement.font_size))
+        format!("(effects (font (size {0} {0})){1}) ", number(placement.font_size), hide)
     } else {
         format!(
-            "(effects (font (size {0} {0})) (justify{1})) ",
+            "(effects (font (size {0} {0})) (justify{1}){2}) ",
             number(placement.font_size),
-            justify
+            justify,
+            hide
         )
     };
     let _ = writeln!(
@@ -1004,6 +1335,22 @@ fn write_label(output: &mut String, label: &Label) {
     output.push_str(")\n");
 }
 
+fn pin_type_keyword(pin_type: core::PinType) -> &'static str {
+    match pin_type {
+        core::PinType::Input => "input",
+        core::PinType::Output => "output",
+        core::PinType::Bidirectional => "bidirectional",
+        core::PinType::Passive => "passive",
+        core::PinType::Power => "power_in",
+        core::PinType::OpenCollector => "open_collector",
+        core::PinType::OpenEmitter => "open_emitter",
+        core::PinType::TriState => "tri_state",
+        core::PinType::Free => "free",
+        core::PinType::NoConnect => "no_connect",
+        core::PinType::Unspecified => "unspecified",
+    }
+}
+
 fn write_sheet(output: &mut String, sheet: &Sheet) {
     let _ = writeln!(
         output,
@@ -1014,20 +1361,52 @@ fn write_sheet(output: &mut String, sheet: &Sheet) {
         number(sheet.size.y)
     );
     for node in &sheet.preserved {
-        if !matches!(node.head.as_str(), "at" | "size" | "uuid") {
+        if matches!(node.head.as_str(), "at" | "size" | "uuid" | "property" | "pin") {
+            continue;
+        }
+        write_node(output, &node.source, 4);
+    }
+    for node in &sheet.preserved {
+        if node.head == "property"
+            && !node.source.contains("\"Sheetname\"")
+            && !node.source.contains("\"Sheetfile\"")
+        {
             write_node(output, &node.source, 4);
         }
     }
-    if !has_head(&sheet.preserved, "property") {
+    let _ = writeln!(
+        output,
+        "    (property \"Sheetname\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+        quote(&sheet.name)
+    );
+    let _ = writeln!(
+        output,
+        "    (property \"Sheetfile\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
+        quote(&sheet.file_name)
+    );
+    for pin in &sheet.pins {
+        let mut justify = String::new();
+        if pin.justify_left {
+            justify.push_str(" left");
+        }
+        if pin.justify_right {
+            justify.push_str(" right");
+        }
+        let effects = if justify.is_empty() {
+            format!("(effects (font (size {0} {0})))", number(pin.font_size))
+        } else {
+            format!("(effects (font (size {0} {0})) (justify{1}))", number(pin.font_size), justify)
+        };
         let _ = writeln!(
             output,
-            "    (property \"Sheetname\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
-            quote(&sheet.name)
-        );
-        let _ = writeln!(
-            output,
-            "    (property \"Sheetfile\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
-            quote(&sheet.file_name)
+            "    (pin {} {} (at {} {} {}) {} (uuid {}))",
+            quote(&pin.name),
+            pin_type_keyword(pin.electrical_type),
+            number(pin.position.x),
+            number(pin.position.y),
+            number(pin.rotation),
+            effects,
+            quote(&pin.id.to_string())
         );
     }
     let _ = writeln!(output, "    (uuid {})", quote(&sheet.id.to_string()));
