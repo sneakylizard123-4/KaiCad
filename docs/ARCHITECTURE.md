@@ -134,11 +134,15 @@ it prints a banner, supports `--help`/`--version`, manages plugins, and runs a
 deterministic self-check that calls every subsystem. `kai-cad-gui` is KaiCad
 Studio (`crates/gui/`): a KiCad 10-style native eframe window for board viewing,
 inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
-schematic editor with parsed symbol graphics and hit testing, component
-transforms and deletion, field editing, placement tools, the eight KiCad
-schematic menus and Properties/Search/Schematic Hierarchy/automatic Selection
-Filter panes. Footprint/pad editing, real schematic symbol placement, context
-menus and cross-probing remain unimplemented.
+schematic editor with parsed symbol graphics and hit testing, project-library
+symbol/power placement, recursive hierarchy editing, component transforms and
+deletion, field editing with style controls, Symbol Fields Table, find/replace,
+right-click context menus, geometry-derived connectivity with Net Navigator and
+ERC markers, the eight KiCad schematic menus and
+Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter
+panes. Footprint/pad editing, buses/graphics, lasso/pin selection, a full symbol
+library manager/editor, pin-conflict ERC rules and cross-probing remain
+unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -581,17 +585,25 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   the sheet content and round-trips schematic millimetres and logical points.
   Select mode hit-tests resolved component body figures and visible pin geometry
   (placeholder bounds only for unresolved or geometry-less symbols) and
-  root-sheet wires, junctions, no-connects and labels by stable UUID. A
+  active-sheet wires, junctions, no-connects and labels by stable UUID. A
   selection filter limits which object types the Select tool can hit, and
-  `search` returns deterministic component/root-sheet-label matches for the
+  `search` returns deterministic component/active-sheet-label matches for the
   Search bottom pane. The Studio canvas previews pointer drag-to-move of the
-  selected root-sheet object with 1.27 mm grid snap (Shift bypasses snap) and
+  selected active-sheet object with 1.27 mm grid snap (Shift bypasses snap) and
   commits one undoable move on release; Esc cancels and dragging elsewhere pans.
   The
-  inspector edits existing Reference/Value/Footprint fields atomically, nudges
-  selected root-sheet objects by one grid step, rotates/mirrors components and
-  deletes components while removing preserved instance records and retaining
-  `lib_symbols`. Wire clicks build a non-document preview
+  inspector edits Reference/Value/Footprint/custom fields with
+  visibility/style/position controls atomically, nudges selected active-sheet
+  objects by one grid step, rotates/mirrors components and deletes components
+  while removing preserved instance records and retaining `lib_symbols`.
+  Loaded child-sheet files can be edited through active-sheet APIs; the
+  hierarchy pane and canvas switch sheets, Back/Up/Forward navigation follows
+  sheet parents, child creation allocates unique files, and sheet-pin sync
+  rewrites typed pins atomically. Project `sym-lib-table`/local `.kicad_sym`
+  catalogs feed the symbol/power chooser; geometry-derived connectivity feeds
+  Net Navigator, the ERC window/markers and the netlist adapter, and
+  `app.rs` adds the Symbol Fields Table, literal find/replace, right-click
+  context menus, `.bak`/autosave files and per-project display settings. Wire clicks build a non-document preview
   chain; `finish_wire` commits every segment through one candidate/history edit,
   while `undo_last_wire_point` edits only the preview. Grid resolution is shared
   by preview and commit and can be bypassed with Shift. Junction, no-connect and
@@ -634,15 +646,18 @@ double-click/Enter/End finishes the chain, Backspace removes a fixed vertex and
 Shift bypasses snapping. Dragging the selected schematic object moves it with
 1.27 mm grid snap (Shift bypasses), live preview, Esc cancel and one undoable
 commit; dragging elsewhere pans. Double-click in another placement tool returns to
-Select. `Delete` removes a selected component or root-sheet wire, junction,
+Select. `Delete` removes a selected component or active-sheet wire, junction,
 no-connect or label. In the schematic, arrow keys nudge the selection by one
 1.27 mm grid step, `R`/`Shift+R` rotate a selected component and `X`/`Y` mirror
 it horizontally/vertically; `Ctrl+Shift+A` clears the selection, `Ctrl+H`
 toggles Schematic Hierarchy and `Ctrl+G` toggles the Search bottom pane.
 Shortcuts are ignored while a text field owns the keyboard. The shell uses native OS file dialogs for project, schematic and
-board open/save and has no footprint/pad/via editing,
-copy/paste/duplicate, context menus, further dock panels, symbol/pin placement,
-connectivity or cross-probing. The window uses eframe/glow for presentation but the board image
+board open/save. Schematic editing includes project-library symbol/power
+placement, recursive hierarchy editing, field style controls, Symbol Fields
+Table, find/replace, right-click context menus, geometry-derived connectivity
+and ERC markers. Footprint/pad/via placement, buses/graphics, a full library
+manager/editor, pin-conflict rules, preferences and cross-probing remain
+unimplemented. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
 ### `kai-cad` — application binary
@@ -717,8 +732,9 @@ flowchart LR
    save and reload the complete PCB design with its rules.
 7. **Cross-probing and rendering.** The software renderer draws PCB data to a
    headless framebuffer, and the Studio GUI presents it in a native window.
-   Schematic drawing, cross-probing between schematic and PCB, and view
-   selection synchronization are not implemented.
+   The schematic workspace renders and edits supported `.kicad_sch` content;
+   cross-probing between schematic and PCB and view selection synchronization
+   remain unimplemented.
 
 There is no code path yet that executes steps 4–7 end to end from a netlist.
 

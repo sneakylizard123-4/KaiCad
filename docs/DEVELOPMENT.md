@@ -288,7 +288,7 @@ click fixes a vertex, double-click, `Enter` or `End` commits the whole chain as
 one undo step, and `Backspace` removes the last fixed vertex. Holding `Shift`
 bypasses the grid for both the rubber-band preview and committed points; only
 the finished chain enters document history. Select mode hit-tests resolved
-component bodies and pins, root-sheet wires, junctions, no-connects and labels
+component bodies and pins, active-sheet wires, junctions, no-connects and labels
 by stable UUID. The Selection Filter has no visibility toggle and shows while
 the Schematic Hierarchy pane or Properties is visible; it limits which object
 types the Select tool can hit.
@@ -297,20 +297,36 @@ general/custom fields with one-step Apply and supports adding/removing custom
 fields; missing core fields are not created. Shift/Ctrl clicks extend selection,
 Rectangle mode drags a selection box, and Cut/Copy/Paste/Duplicate create fresh
 IDs in one undo step; Annotate fills unannotated and duplicate references.
-Arrow keys nudge selected root-sheet objects by 1.27 mm, `R`/`Shift+R` rotate
+Arrow keys nudge selected active-sheet objects by 1.27 mm, `R`/`Shift+R` rotate
 components, `X`/`Y` mirror them and `Delete` removes the selection (keeping
 `lib_symbols` when components are deleted). Wire drawing snaps to pins, wire
 endpoints and junctions, adds automatic junctions at T connections and supports
 free/90°/45° line modes. Placement uses the same 1.27 mm snap as wires, and all
 supported edits share bounded `Ctrl+Z`/`Ctrl+Shift+Z` document history (`Ctrl+Y`
-is also accepted). `.kicad_sch` is saved through `kicad-parser`, retaining
-unmodelled nodes. The menu bar mirrors `eeschema/menubar.cpp` and lists enabled
-commands with their active shortcuts; the Search bottom pane filters symbols and
-root-sheet labels and Enter selects and centers the first result; Zoom to
-Selected Objects fits the selection. Symbol placement, connectivity-derived
-netlists/ERC, context menus, further panels (Version Control, Net Navigator,
-Design Blocks, Remote Symbols, Simulator, Message, ERC), editable sheet pins and
-cross-probing are not implemented.
+is also accepted). `.kicad_sch` hierarchy files are loaded and saved through
+`kicad-parser`, retaining unmodelled nodes. The menu bar mirrors
+`eeschema/menubar.cpp` and lists enabled commands with their active shortcuts;
+the Search bottom pane filters symbols and active-sheet labels, Enter selects and
+centers the first result, and Replace All edits component fields and label names.
+Zoom to Selected Objects fits the selection.
+
+Project `sym-lib-table` libraries load into a searchable symbol/power chooser with
+unit/body-style selection, deterministic references, embedded `lib_symbols` and
+repeatable placement. Recursive child-sheet files load and save; the Hierarchy
+pane and canvas double-click switch the active edit sheet, Back/Up/Forward and
+breadcrumb paths work, new child sheets get unique files, hierarchical labels can
+be placed and sheet pins synchronize atomically. Field visibility, font size,
+angle and X/Y are editable; the Symbol Fields Table edits Value/Footprint in bulk;
+right-click canvas menus offer transform, edit, highlight, delete and sheet
+actions. Deterministic geometry-derived connectivity links pins, wires,
+junctions, labels, power symbols and sheet pins; Net Navigator highlights selected
+nets, and the Electrical Rules Checker window shows findings with markers and
+go-to-sheet links. The launcher writes a sibling `.bak` before overwriting a
+schematic, keeps a hidden autosave snapshot while dirty and stores schematic
+display settings under the `.kicad_pro` `kaicad` key. Lasso/pin selection, buses
+and graphic shapes, a full symbol library manager/editor, pin-conflict ERC rules,
+sheet rename/delete/reused instances, full import/export workflows, preferences
+and cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -355,7 +371,7 @@ inside schematics or project-wide file navigation yet.
 | Click in a schematic placement tool | place the selected junction, no-connect or label |
 | Primary-drag on the selected schematic object | move it with 1.27 mm grid snap in one undoable edit; Shift bypasses snap |
 | Primary-drag elsewhere, or middle-drag, in the schematic | pan the schematic canvas |
-| Click in schematic Select | select a component (placeholder hit bounds), root-sheet wire, junction, no-connect or label |
+| Click in schematic Select | select a component by body/pin geometry, or an active-sheet wire, junction, no-connect or label |
 | Click in board Select | select a footprint, track or via |
 | Arrow keys | nudge the board selection by 0.5 mm |
 | `Ctrl+R` | rotate the selected board footprint by 90 degrees; refresh the schematic |
@@ -370,9 +386,10 @@ inside schematics or project-wide file navigation yet.
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
-symbol placement, arc/text symbol graphics, editable sheet pins and
-hierarchical label placement are not implemented; connectivity and
-cross-probing are not implemented; native open/save
+buses/graphics, lasso/pin selection, a full symbol library manager/editor,
+pin-conflict ERC rules, sheet rename/delete/reused instances and full
+import/export workflows are not implemented; cross-probing is not implemented;
+native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and
 `.kicad_sch` are the native Studio formats, while board `.json` is optional. The board viewport is capped at 2048 pixels on its

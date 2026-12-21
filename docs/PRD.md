@@ -182,26 +182,27 @@ schematic menus matching `eeschema/menubar.cpp`, a bottom Search pane, and
 Schematic Hierarchy and automatic Selection Filter panels. The
 shell opens and saves `.kicad_pcb` boards, renders 2D/3D views with grid and
 copper-layer visibility controls, reports DRC with clickable location focus,
-and supports undoable named-net/click-to-route editing with DRC preflight. The
-schematic workspace opens and saves `.kicad_sch`, draws a light worksheet with
-resolved symbol bodies/pins with arcs/text and pin decorations, placed
-Reference/Value fields, read-only child-sheet pin labels and zoom-scaled text,
-selects components by parsed geometry and root-sheet objects by UUID, drag-moves
-selected root-sheet objects with 1.27 mm grid snap (Shift bypasses) and one
+and supports undoable named-net/click-to-route editing with DRC preflight. The schematic workspace opens and saves `.kicad_sch` hierarchies, draws a light
+worksheet with resolved symbol bodies/pins with arcs/text and pin decorations,
+placed visible Reference/Value fields, child-sheet boxes/pins and zoom-scaled
+text, selects components by parsed geometry and active-sheet objects by UUID,
+drag-moves selected objects with 1.27 mm grid snap (Shift bypasses) and one
 undoable commit, nudges/rotates/mirrors/deletes components while preserving
-instance records, edits existing Reference/Value/Footprint fields atomically
-and places wires, junctions, no-connects and local/global labels through shared
-undo/redo. Continuous wire chains commit as one edit, Backspace removes preview
-vertices, Shift bypasses the grid for wire entry and dragging, and the
-No-Connect tool toggles markers. The schematic
-menu bar exposes implemented commands, while the Search bottom pane (Ctrl+G),
-Schematic Hierarchy pane (Hierarchy Navigator, Ctrl+H) and automatic Selection
-Filter filter symbols/labels, list loaded sheets and control Select-tool object
-types. Footprint placement, full
-schematic symbol fidelity and placement, general field editing, context menus,
-remaining dock panels (Version Control, Net Navigator, Design Blocks, Remote
-Symbols, Simulator, Message, ERC),
-editable sheet pins, cross-probing, manufacturing outputs and full KiCad
+instance records, edits Reference/Value/Footprint/custom fields atomically with
+field visibility/style/position controls, and places wires, junctions,
+no-connects, local/global/hierarchical labels, library symbols and power symbols
+through shared undo/redo. Continuous wire chains commit as one edit, Backspace
+removes preview vertices, Shift bypasses the grid for wire entry and dragging,
+and the No-Connect tool toggles markers. The schematic menu bar exposes
+implemented commands, while the Search bottom pane (Ctrl+G, find/replace),
+Schematic Hierarchy pane (Ctrl+H, active-sheet editing, Back/Up/Forward, child
+creation and sheet-pin sync), Net Navigator, Symbol Fields Table, Electrical
+Rules Checker window/markers and automatic Selection Filter cover editing,
+bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
+context menus expose common actions. Footprint placement, full library
+management/editing, lasso/pin selection, buses and graphic shapes, pin-conflict
+ERC rules, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
+Simulator, Message), cross-probing, manufacturing outputs and full KiCad
 project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper
 arcs, graphics, standard pad shapes and project DRC rules, reads and writes

@@ -1,17 +1,21 @@
 # KaiCad Schematic Editor vs KiCad 10
 
 This is a **current-code comparison**, not a statement of KaiCad's long-term
-scope. KaiCad is pre-alpha. Its schematic workspace is currently an early
-schematic editor with parsed symbol graphics and hit testing, component
-transforms, deletion, Reference/Value/Footprint editing and placement commands;
-it is not yet a general-purpose schematic capture editor comparable to KiCad 10.
+scope. KaiCad is pre-alpha. Its schematic workspace is an early schematic
+editor with parsed symbol graphics and hit testing, project-library symbol and
+power placement, recursive child-sheet editing and navigation, component
+transforms/deletion/field editing with style controls, Symbol Fields Table,
+find/replace, right-click context menus, geometry-derived connectivity with Net
+Navigator, and an interactive ERC window/markers; it is not yet a
+general-purpose schematic capture editor comparable to KiCad 10.
 
 For project-wide goals and file-format boundaries, see the
 [KiCad parity program](TODO.md#kicad-parity-program). For the full source-tree
 inventory of unported KiCad applications, engines and infrastructure, see the
 [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md). The dependency-ordered implementation
 status is in the [editor parity plan](EDITOR_PARITY_PLAN.md); M1 is complete for
-its documented standalone/root-sheet subset. The PCB-specific comparison is in
+its documented active-sheet subset, and UI-14 is complete for the documented
+library, hierarchy, connectivity/ERC and editing-polish slices. The PCB-specific comparison is in
 [PCB Editor vs KiCad 10](PCB_EDITOR_COMPARISON.md).
 
 ## How this comparison was made
@@ -85,7 +89,7 @@ capability.
 | Object selection | **Partial** | Click and Shift/Ctrl additive/toggle selection exist for active-sheet components (using parsed body/pin geometry with placeholder fallback), wires, junctions, no-connects and labels, with stable-UUID identity and highlighting. Rectangle selection encloses fully bounded objects and Select All uses the automatic Selection Filter; lasso and pin selection are missing. |
 | Move, drag and transform | **Partial** | Pointer drag moves the currently selected active-sheet object with 1.27 mm grid snap (Shift bypasses snap), live preview, Esc cancel and one undoable commit; arrow keys/API nudge selected active-sheet objects by one grid step; multi-object selection/move/delete and components' CCW/CW rotation and horizontal/vertical mirror work with property placements transformed in one atomic edit. Field X/Y, angle, font size and visibility are editable; direct pointer dragging of individual fields/with connectivity and wire/label/pin drag semantics are missing. |
 | Property editing | **Partial** | Existing component Reference/Value/Footprint fields and general/custom fields can be edited atomically in the inspector, including custom-field add/remove, derived placements and instance reference rewriting on save. Field visibility, position, rotation and font size are editable per component, label names and sheet name/file are editable through creation, and Symbol Fields Table edits Value/Footprint in bulk. General wire/junction/no-connect/sheet property dialogs, general field justification edits and multi-object property editing are missing. |
-| Deletion and clipboard operations | **Partial** | Selected components and root-sheet wires, junctions, no-connects and labels can be deleted, moved or copied together. Cut/Copy/Paste/Duplicate create fresh deterministic UUIDs in one undo step, including preserved S-expression UUIDs. Sheet objects and richer format-preserving clipboard exchange remain absent. |
+| Deletion and clipboard operations | **Partial** | Selected components and active-sheet wires, junctions, no-connects and labels can be deleted, moved or copied together. Cut/Copy/Paste/Duplicate create fresh deterministic UUIDs in one undo step, including preserved S-expression UUIDs. Sheet objects and richer format-preserving clipboard exchange remain absent. |
 | Complete undo/redo | **Partial** | Supported placements, deletions, transforms and Reference/Value/Footprint edits share a bounded document history; a complete wire chain is one undoable compound edit. Other object types and compound commands are not yet covered. |
 | Symbols | **Partial** | Imported components are represented, and project `sym-lib-table` libraries open in a filtered chooser with unit/body-style selection, deterministic free references, embedded `lib_symbols` and repeatable placement. Global/system library discovery, library manager/editor, derived/extends symbols, library update/sync and symbol swap are missing. |
 | Symbol fields | **Partial** | Existing Reference, Value, Footprint and custom fields are editable or removable with save/reopen preservation, including placement rotation/font/justification round-trip for generated fields and instance reference rewriting. Parsed placement is rendered, moves/rotates/mirrors with component transforms, and field visibility/size/angle/X/Y can be edited; hidden fields are normally hidden and can be shown from View. Autoplace, field tables per symbol and general justification controls are missing. |
@@ -216,7 +220,7 @@ Wire, `J` Junction, `Q` No-Connect and `L`/`Ctrl+L` Local/Global Label; dragging
 object with the primary pointer button moves it with 1.27 mm grid snap (Shift
 bypasses snap), while `G` (upstream Drag) has no keyboard action yet. `Delete`
 removes supported selected objects
-(including components), arrow keys nudge selected root-sheet objects by one
+(including components), arrow keys nudge selected active-sheet objects by one
 grid step, `R`/`Shift+R` rotate a selected component and `X`/`Y` mirror it
 horizontally/vertically, `Ctrl+G` toggles the Search bottom pane, `Ctrl+H`
 toggles Schematic Hierarchy, and `Esc` cancels an active pointer drag, cancels
@@ -224,9 +228,9 @@ a pending wire or leaves the current tool. During Wire entry, double-click/Enter
 removes a fixed vertex and Shift bypasses the grid. These shortcuts are
 disabled while text input owns the keyboard. The menu bar lists supported
 commands with their active shortcuts. It still lacks schematic editing
-shortcuts such as KiCad's symbol, power, bus, hierarchical label, general
-properties, find/replace and Update PCB commands, and there is no
-hotkey customization. See KiCad's
+shortcuts and workflows such as KiCad's bus, graphic drawing, general object
+properties, Update PCB and full preference commands, and there is no hotkey
+customization. See KiCad's
 [hotkey reference](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#hotkeys).
 Shortcuts should follow real editor tools; adding bindings before placement and
 connectivity exist would not close the feature gap.

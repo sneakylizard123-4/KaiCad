@@ -35,7 +35,7 @@ KaiCad?** It is a source-inventory companion to the
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic opening, dirty prompts, native file dialogs, schematic autosave/backup, per-project display settings | Templates/import, jobsets, local history, update manager, PCM, general project settings, diff/merge |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing, fields table, find/replace, geometry-derived nets and ERC markers, menus/panels | Full library manager/editor, buses/graphics, lasso/context menus, pin-conflict rules, simulation, output/import workflows, variants/design blocks |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing, fields table, find/replace, geometry-derived nets and ERC markers, menus/panels | Full library manager/editor, buses/graphics, lasso/pin selection, pin-conflict rules, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
@@ -101,7 +101,7 @@ The rest of this document lists what is still absent.
 
 ### 1.1 Capture, editing and item types
 
-KaiCad's schematic editor has active-sheet editing, hierarchy files and project-library placement but still lacks many KiCad item types and commands (buses, graphic shapes, lasso, context menus, pin-conflict rules, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
+KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, geometry-derived connectivity, Net Navigator and an interactive ERC window, but still lacks many KiCad item types and commands (buses, graphic shapes, lasso/pin selection, pin-conflict rules, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
 `sch_screen.cpp`, `sch_symbol.cpp`, `sch_sheet.cpp`, `sch_sheet_pin.cpp`,
 `sch_label.cpp`, `sch_field.cpp`, `sch_shape.cpp`, `sch_text.cpp`,
 `sch_textbox.cpp`, `sch_table.cpp`, `sch_tablecell.cpp`, `sch_bitmap.cpp`,
@@ -117,19 +117,23 @@ KaiCad's schematic editor has active-sheet editing, hierarchy files and project-
 
 Unported workflows include:
 
-- **Symbol capture:** symbol chooser/browser, placement, power symbols,
-  multi-unit/alternate-body-style selection, undoable compound placement,
-  library symbol sync/update/change/rescue/remap and symbol validation/footprint
-  association workflows (`picksymbol.cpp`, `symbol_chooser_frame.cpp`,
+- **Symbol capture:** KaiCad has a project `sym-lib-table`/local `.kicad_sym`
+  chooser with search, power filtering, unit/body-style selection, deterministic
+  references, embedded `lib_symbols` and repeatable placement. Unported:
+  global/system library discovery, library manager UI, symbol sync/update/
+  change/rescue/remap, validation and footprint-association workflows
+  (`picksymbol.cpp`, `symbol_chooser_frame.cpp`,
   `symbol_library_manager.cpp`, `symbol_checker.cpp`, `project_rescue.cpp`,
   `import_local_symbol_libs.cpp`, `link_imported_footprints.cpp`).
-- **Hierarchy:** recursive child-sheet loading/editing, sheet creation and
-  navigation/breadcrumbs, hierarchical labels, editable and synchronized sheet
-  pins, cross-sheet global/power connectivity, sheet paths and sheet instances,
-  sheet/page settings and title-block editing. KaiCad only renders imported
-  child-sheet boxes/pins read-only and lists loaded root metadata in the
-  hierarchy pane. Related source: `sch_sheet_path.cpp`, `sch_sheet_pin.cpp`,
-  `sync_sheet_pin/` (17 files), `dialog_sheet_props`, `dialog_sheet_pin_props`.
+- **Hierarchy:** KaiCad loads/saves recursive child-sheet files, edits the
+  active sheet, switches sheets from the hierarchy pane or canvas, navigates
+  Back/Up/Forward with breadcrumbs, creates child sheets, places hierarchical
+  labels and synchronizes typed sheet pins. Unported: sheet rename/delete/
+  reorder, used-once/reused-instance trees, sheet path/instance management,
+  individual pin type/position editing, cross-sheet label navigation,
+  sheet/page settings and title-block editing. Related source:
+  `sch_sheet_path.cpp`, `sch_sheet_pin.cpp`, `sync_sheet_pin/` (17 files),
+  `dialog_sheet_props`, `dialog_sheet_pin_props`.
 - **Electrical capture objects:** buses, bus aliases, bus entries/unfolding,
   vector/net-group members, directive labels, net chains, schematic rule areas,
   net/component classes, hidden-field/field visibility and exclusion flags
@@ -137,31 +141,43 @@ Unported workflows include:
   and hyperlinks. Source: `sch_bus_entry.cpp`, `sch_netchain.cpp`,
   `sch_rule_area.cpp`, `variant_symbol_utils.cpp`, and the Search/Net Navigator
   and bus/netclass dialogs.
-- **Drawing and annotation:** lines, polylines, rectangles, circles, ellipses,
-  arcs, Bezier curves, text/text boxes, tables, bitmap images, groups,
-  align/distribute, arrays, lock/override, wire/label/shape property dialogs,
-  general text/graphics bulk editing, field-position/style/visibility editing,
-  field autoplacement, Symbol Fields Table, multi-object property editing and
-  full Find & Replace (`sch_find_replace_tool.cpp`, `fields_grid_table.cpp`,
-  `autoplace_fields.cpp`, `sch_table.cpp`, `sch_shape.cpp`, `sch_textbox.cpp`,
-  `sch_bitmap.cpp`, `dialog_global_edit_text_and_graphics`, etc.).
-- **Connectivity-aware editing:** connectivity-preserving drag, wire segment
+- **Drawing and annotation:** KaiCad edits field visibility/font size/angle/
+  X/Y position, Symbol Fields Table Value/Footprint values, selected label names
+  and literal find/replace-all. Unported: lines, polylines, rectangles,
+  circles, ellipses, arcs, Bezier curves, text/text boxes, tables, bitmap
+  images, groups, align/distribute, arrays, lock/override, general
+  wire/label/shape property dialogs, general text/graphics bulk editing, field
+  autoplacement, multi-object property editing, full Find & Replace (find
+  next/previous, hidden/metadata search, wildcard/regex, cross-sheet search) and
+  custom Symbol Fields Table columns (`sch_find_replace_tool.cpp`,
+  `fields_grid_table.cpp`, `autoplace_fields.cpp`, `sch_table.cpp`,
+  `sch_shape.cpp`, `sch_textbox.cpp`, `sch_bitmap.cpp`,
+  `dialog_global_edit_text_and_graphics`, etc.).
+- **Connectivity-aware editing:** deterministic geometry connectivity derives
+  nets from pins, wires, junctions, labels, power symbols and sheet pins; Net
+  Navigator highlights nets and the ERC window reports five rules with markers
+  and go-to-sheet links. Unported: connectivity-preserving drag, wire segment
   drag/split/doglegs, junction maintenance for existing edits, drag-net
-  collision handling, power/global label and hierarchical connectivity,
-  geometry-derived net extraction and Net Navigator. KaiCad's existing five-rule
-  ERC engine is not connected to the canvas.
+  collision handling, full KiCad net-name priority, bus connectivity and
+  sheet-pin/global-label connectivity beyond the modeled subset.
 - **Reusable design:** schematic design blocks (`sch_design_block_utils.cpp`),
   design variants, library-table configuration/import, and Managed Design
   Workspace part/search/review flows (`mdw_*`, `remote_symbol_*`).
 - **Persistence/undo coverage:** complete object coverage, compound commands,
   grouping/lock state, sheet-level edits, and full editor settings (grids,
-  display, colors, crosshair, mouse, autosave, local history, hotkeys). UI-11 to
-  UI-13 covered supported root-sheet objects only.
+  display, colors, crosshair, mouse, local history, hotkeys). Schematic edits
+  cover supported active-sheet objects; sheet rename/delete/reorder and reused
+  instances remain open. The launcher keeps one sibling `.bak` backup, a hidden
+  autosave snapshot and per-project schematic display settings, but there is no
+  recovery prompt or general project-settings UI.
 
 ### 1.2 ERC (`eeschema/erc`)
 
 KiCad's ERC is a full rule engine plus interactive marker/exclusion/settings UI
-and job output. KaiCad implements five rules in a disconnected backend. KiCad
+and job output. KaiCad implements five connectivity rules in a GUI ERC window
+with severity text, active-sheet markers and go-to-sheet links; the rules cover
+single-pin nets, no-connect conflicts, multiple output pins, unannotated and
+duplicate references. KiCad
 tests visible in `erc.cpp` cover, among others: duplicate sheet names and
 suffixes, reference suffixes/mismatches, annotation state, multi-unit and
 missing-unit footprints, stale/duplicate/bad/unmapped pin maps, empty power
@@ -191,7 +207,9 @@ KaiCad supports only the `.kicad_sch` subset. Unported source areas:
   upgrade/downgrade path either (`downgrade/`, `sch_io/kicad_legacy`).
 - **Netlist exporters:** KiCad, CadStar, OrCAD PCB2, PADS, Allegro, XML,
   SPICE and SPICE model netlists and the full `netlist_generator` workflow.
-  KaiCad's lower-level KiCad netlist export is not wired to an editor command.
+  KaiCad's geometry-derived connectivity feeds the netlist adapter, and File →
+  Export → Netlist shows derived net/symbol counts; writing netlist files from
+  the editor and third-party formats remain unported.
 - **BOM:** plugin-based BOM export (`bom_plugins.cpp`, `dialog_bom`), grouped
   and variant-aware BOMs and Python BOM export.
 - **Plot/print:** schematic plotter and print dialogs (`sch_plotter.cpp`,
@@ -210,8 +228,10 @@ KaiCad supports only the `.kicad_sch` subset. Unported source areas:
 
 ### 1.5 Symbol editor and libraries
 
-KaiCad parses `.kicad_sym` into `core::SymbolLibrary`, but there is no
-graphical symbol editor and no library browser/management workflow. Unported
+KaiCad parses `.kicad_sym` into `core::SymbolLibrary` and loads project
+`sym-lib-table` or local `.kicad_sym` files into a searchable placement chooser,
+but there is no graphical symbol editor, library manager/browser or
+synchronization workflow. Unported
 upstream: `eeschema/symbol_editor/` (18 files covering edit frame, tabs,
 settings, undo, import/export, plotter, library manager, menubar/toolbars),
 symbol body/pin/field/unit/body-style/derived-symbol editing, each symbol

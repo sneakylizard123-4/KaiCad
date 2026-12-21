@@ -11,7 +11,7 @@ Find/zoom-to-selection slices, and the UI-14 project-library symbol/power
 placement, recursive hierarchy editing, geometry-derived connectivity/ERC,
 fields table, find/replace, autosave/backup and project display-setting slices
 are implemented and verified (535 workspace tests). Full library management,
-buses/graphics, lasso/context menus, pin-conflict rules, output workflows and
+buses/graphics, lasso/pin selection, pin-conflict rules, output workflows and
 a bounded standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
@@ -350,27 +350,33 @@ panel structure aligned with the local KiCad source at `d38a98fc41`.**
   items stay visible but disabled.
 - View → Panels matches the source list: Properties, Version Control, Search,
   Hierarchy Navigator, Net Navigator (default upstream because incremental
-  connectivity is enabled), Design Blocks and Remote Symbols. Properties, Search
-  and Hierarchy Navigator toggle in KaiCad; the remaining panels stay disabled.
-  Selection Filter has no menu entry and shows automatically while Schematic
-  Hierarchy or Properties is visible, matching `updateSelectionFilterVisbility()`.
-  Simulator stays under Inspect.
-- Working panes: Properties (default right-dock tab beside Appearance), Search
-  (independent bottom pane, hidden by default, `Ctrl+G`), Schematic Hierarchy
-  (source pane caption; menu label Hierarchy Navigator, `Ctrl+H` and the
+  connectivity is enabled), Design Blocks and Remote Symbols. Properties, Search,
+  Hierarchy Navigator and Net Navigator (added by UI-14) toggle in KaiCad; the
+  remaining panels stay disabled. Selection Filter has no menu entry and shows
+  automatically while Schematic Hierarchy/Net Navigator or Properties is
+  visible, matching `updateSelectionFilterVisbility()`. Simulator stays under
+  Inspect.
+- Working panes at UI-9: Properties (default right-dock tab beside Appearance),
+  Search (independent bottom pane, hidden by default, `Ctrl+G`), Schematic
+  Hierarchy (source pane caption; menu label Hierarchy Navigator, `Ctrl+H` and the
   left-toolbar button) and automatic Selection Filter. The Selection Filter
   limits which object types the Select tool can hit; Search filters symbols and
-  root-sheet labels by case-insensitive text and selects a clicked result;
-  Schematic Hierarchy lists loaded sheets and child-sheet symbols with file
-  names and pin counts.
+  active-sheet labels and root-sheet labels by case-insensitive text and selects
+  a clicked result (UI-14 extended search to active-sheet labels and
+  replace-all); Schematic Hierarchy lists loaded sheets and child-sheet symbols
+  with file names and pin counts. UI-14 extended Search with active-sheet labels and
+  replace-all, Hierarchy with active-sheet switching/creation/pin sync, and added
+  Net Navigator, Symbol Fields Table, the ERC window, context menus and persisted
+  display settings.
 - Toolbar/action shortcuts and key handling follow the source defaults: Redo
   `Ctrl+Shift+Z`, Refresh `Ctrl+R`, Zoom to Fit `Ctrl+0`, Save As
   `Ctrl+Shift+S`, New `Ctrl+N`, Quit `Ctrl+Q`, Unselect All `Ctrl+Shift+A`,
   Zoom to All Objects `Ctrl+Home`, End finishes the wire tool, `V` runs Edit
   Value and `Ctrl+L` places a global label (upstream `G` Drag is not implemented).
-- Version Control, Net Navigator, Design Blocks, Remote Symbols, Simulator,
-  Message and ERC-results panels, canvas context menus and most disabled menu
-  commands remain planned.
+- At UI-9, Version Control, Net Navigator, Design Blocks, Remote Symbols,
+  Simulator, Message and ERC-results panels, canvas context menus and most
+  disabled menu commands were still planned; UI-14 later delivered Net
+  Navigator, the ERC window, context menus and several enabled commands.
 
 **Verified evidence:** 503 workspace tests pass. Tests cover the source menu
 structure and View → Panels entries, selection-filter hit testing, deterministic
@@ -495,15 +501,16 @@ autosave/backup recovery and per-project display-setting round trips.
 **Partial groundwork implemented in UI-6/UI-7/UI-8/UI-10/UI-11:** parsed
 rectangle/polyline/circle/arc graphics, symbol text, pin lines/names/numbers,
 pin decorations, nested unit/body-style context, Reference/Value field
-placement/font/justify, read-only sheet-pin rendering, zoom-scaled text and
-body/pin-aware hit testing with placeholder fallback. Component move, pointer
-drag-to-move, rotate, mirror, deletion and Reference editing are implemented,
-UI-9 adds an automatic Selection Filter panel for object-type filtering,
-UI-10 adds live grid-snapped drag with one undoable commit, and UI-11 adds
-Shift/Ctrl additive selection, rectangle multi-select, clipboard
-cut/copy/paste/duplicate and general/custom field editing. Lasso selection,
-symbol placement/chooser workflows, Bezier graphics and exact KiCad
-pin-decoration geometry remain open or source-preserved/approximate.
+placement/font/justify, sheet-pin rendering (UI-14 made pins editable and
+synchronized), zoom-scaled text and body/pin-aware hit testing with placeholder
+fallback. Component move, pointer drag-to-move, rotate, mirror, deletion and
+Reference editing are implemented, UI-9 adds an automatic Selection Filter panel
+for object-type filtering, UI-10 adds live grid-snapped drag with one undoable
+commit, and UI-11 adds Shift/Ctrl additive selection, rectangle multi-select,
+clipboard cut/copy/paste/duplicate and general/custom field editing. UI-14 adds
+project-library symbol/power placement. Lasso/pin selection, general object
+property dialogs, Bezier graphics and exact KiCad pin-decoration geometry remain
+open or source-preserved/approximate.
 
 - Parse/port the embedded `lib_symbols` definitions needed by rendering,
   including units/body styles, symbol transforms and the supported pin

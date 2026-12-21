@@ -19,7 +19,7 @@ EDA tool**.
 - Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing; the schematic editor has the eight KiCad schematic menus, Search, Schematic Hierarchy, Net Navigator, Symbol Fields Table, ERC window and automatic Selection Filter (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
-- Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local/Global/Hierarchical Label tools, continuous wire chains with pin/wire/junction snapping, automatic T junctions, free/90°/45° line modes, Shift grid override, no-connect toggling, UUID-based selection, Shift/Ctrl and rectangle multi-select, Cut/Copy/Paste/Duplicate, pointer drag-to-move with grid snap, component nudge/rotate/mirror/delete, atomic Reference/Value/Footprint/custom-field editing, field visibility/style controls, reference annotation, Find select-and-center, find/replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value placement typography, project `sym-lib-table` symbol and power placement with unit/body-style choice, recursive child-sheet editing/navigation with sheet-pin sync, geometry-derived nets with Net Navigator highlight and interactive ERC markers, canvas context menus, KiCad schematic menus and Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter panes, autosave/backup and per-project display settings with 64-step history (full library editor, buses, lasso/context menus, pin-conflict rules, output workflows and cross-probing planned)
+- Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local/Global/Hierarchical Label tools, continuous wire chains with pin/wire/junction snapping, automatic T junctions, free/90°/45° line modes, Shift grid override, no-connect toggling, UUID-based selection, Shift/Ctrl and rectangle multi-select, Cut/Copy/Paste/Duplicate, pointer drag-to-move with grid snap, component nudge/rotate/mirror/delete, atomic Reference/Value/Footprint/custom-field editing, field visibility/style controls, reference annotation, Find select-and-center, find/replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value placement typography, project `sym-lib-table` symbol and power placement with unit/body-style choice, recursive child-sheet editing/navigation with sheet-pin sync, geometry-derived nets with Net Navigator highlight and interactive ERC markers, canvas context menus, KiCad schematic menus and Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter panes, autosave/backup and per-project display settings with 64-step history (full library editor, buses, lasso/pin selection, pin-conflict rules, output workflows and cross-probing planned)
 - Full schematic and PCB design capabilities target (not complete)
 - Integrated design-rule and electrical-rule checking
 - Advanced PCB routing and engineering analysis
@@ -249,35 +249,48 @@ reset, configurable grid display/pitch and copper-layer visibility. The
 Appearance/Properties dock also supports named board-local net creation and
 centring the canvas on DRC locations. Track routing, selection, nudging,
 footprint rotation/flipping and deletion use shared undo/redo history.
-A separate schematic workspace opens and saves `.kicad_sch` on a light KiCad
-worksheet. It draws wires, junctions, labels, no-connects, sheet symbols and
-resolved library symbol bodies/pins with arcs, symbol text and pin decorations,
-with Select/Wire/Junction/No-Connect/Local Label/Global Label tools. Components
-are selected by parsed body/pin geometry; dragging a selected root-sheet object
-moves it with 1.27 mm grid snap (Shift bypasses snap) and one undoable commit
-on release, while dragging elsewhere or middle-drag pans the canvas and Esc
-cancels an active drag. Arrow keys nudge selected root-sheet
-objects, `R`/`Shift+R` rotate and `X`/`Y` mirror components, and Delete removes
-selected components with their instance records (keeping `lib_symbols`) or
-root-sheet wires, junctions, no-connects and labels. Reference, Value, Footprint and general/custom fields edit atomically through
-the same bounded history. Shift/Ctrl clicks extend selection, the Rectangle
-tool selects enclosed objects by drag, and Cut/Copy/Paste/Duplicate use fresh
-IDs in one undo step. Wire clicks snap to pins, wire endpoints and junctions,
-build a continuous preview chain with free/90°/45° line modes, add automatic
-junctions at T connections, and commit all segments in one history step;
-double-click or Enter commits, Backspace removes a fixed vertex and Shift
+A separate schematic workspace opens and saves `.kicad_sch` hierarchies on a
+light KiCad worksheet. It draws wires, junctions, labels, no-connects, sheet
+symbols and resolved library symbol bodies/pins with arcs, symbol text and pin
+decorations, with Select/Wire/Junction/No-Connect/Local/Global/Hierarchical
+Label, Symbol, Power and child-sheet tools. Components are selected by parsed
+body/pin geometry; dragging a selected active-sheet object moves it with
+1.27 mm grid snap (Shift bypasses snap) and one undoable commit on release,
+while dragging elsewhere or middle-drag pans the canvas and Esc cancels an
+active drag. Arrow keys nudge selected active-sheet objects, `R`/`Shift+R`
+rotate and `X`/`Y` mirror components, and Delete removes selected components
+with their instance records (keeping `lib_symbols`) or active-sheet wires,
+junctions, no-connects and labels. Reference, Value, Footprint and
+general/custom fields edit atomically with visibility/style/position controls
+through the same bounded history. Shift/Ctrl clicks extend selection, the
+Rectangle tool selects enclosed objects by drag, and Cut/Copy/Paste/Duplicate
+use fresh IDs in one undo step. Wire clicks snap to pins, wire endpoints and
+junctions, build a continuous preview chain with free/90°/45° line modes, add
+automatic junctions at T connections, and commit all segments in one history
+step; double-click or Enter commits, Backspace removes a fixed vertex and Shift
 bypasses snapping. Clicking an existing no-connect with the No-Connect tool
 removes it. Annotate Schematic fills unannotated and duplicate references while
-preserving unique references. The eight KiCad schematic menus follow the source
-layout and enable implemented commands while showing the rest disabled; View →
+preserving unique references. Project `sym-lib-table` libraries load into a
+searchable symbol/power chooser with unit/body-style selection, deterministic
+references, embedded `lib_symbols` and repeatable placement. Recursive child
+sheets load and save; the hierarchy pane and canvas double-click switch the
+active edit sheet, with Back/Up/Forward navigation, breadcrumbs, child-sheet
+creation and synchronized typed sheet pins. Field style/position/visibility
+controls, label rename, the Symbol Fields Table and literal Find and Replace
+cover editing polish. Geometry-derived connectivity drives Net Navigator
+highlight and an Electrical Rules Checker window with markers and go-to-sheet
+links; right-click canvas menus expose common actions. The eight KiCad
+schematic menus follow the source layout and enable implemented commands while
+showing the rest disabled; View →
 Panels lists Properties, Version Control, Search, Hierarchy Navigator (Ctrl+H),
 Net Navigator, Design Blocks and Remote Symbols, with Properties, Search (bottom
-pane, Ctrl+G/Ctrl+F; Enter selects and centers the first match) and Schematic
-Hierarchy working. Selection Filter shows automatically with Schematic
-Hierarchy or Properties and limits Select-tool object types. Context menus,
-Version Control/Design Blocks/Remote Symbols/Simulator/Message panels, lasso/context
-menus, buses/graphics, full library management and pin-conflict rules are not
-implemented yet.
+pane, Ctrl+G/Ctrl+F; Enter selects and centers the first match), Symbol Fields
+Table (bottom pane), ERC window, Schematic Hierarchy and Net Navigator working.
+Selection Filter shows automatically with Schematic
+Hierarchy or Net Navigator or Properties and limits Select-tool object types.
+Version Control/Design Blocks/Remote Symbols/Simulator/Message panels,
+lasso/pin selection, buses/graphics, full library management and pin-conflict
+rules are not implemented yet.
 The CLI can also convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
 `.kicad_pro` files with explicit warnings for constructs retained opaquely.
 Zones, keepouts, copper arcs, graphics, standard pad shapes and project DRC
@@ -311,9 +324,14 @@ What each crate provides today:
 - ✅ **schematic** — real netlist generation (`generate_netlist` maps pin ids to
   `PinRef`s and emits connections for adjacent pins), deterministic KiCad
   netlist export (`to_kicad_netlist`), a connectivity `Graph` with
-  neighbour/connectivity/component queries, and deterministic ERC with five
-  rules: `net-single-pin` and `unconnected-pin` (warnings),
-  `duplicate-net-name`, `duplicate-symbol-name` and `self-connection` (errors).
+  neighbour/connectivity/component queries, deterministic model ERC rules
+  (`net-single-pin`, `unconnected-pin`, `duplicate-net-name`,
+  `duplicate-symbol-name`, `self-connection`) and deterministic
+  geometry-derived connectivity (`derive_connectivity`, `derive_netlist`,
+  `run_connectivity_erc`) over pins, wires, junctions, labels, power symbols
+  and sheet pins. The geometry ERC rules are `net-single-pin`,
+  `no-connect-conflict`, `multiple-output-pins`, `unannotated-reference` and
+  `duplicate-reference`.
 - ✅ **pcb (Phase 2 scope)** — `PcbDesign` built on `core` types, board-outline
   geometry, `LayerStack` with validation, `FootprintLibrary` JSON persistence,
   track and via dimensions, placed footprints with shape-aware rotated pad
@@ -344,16 +362,21 @@ What each crate provides today:
   has an undoable click-to-route track editor with DRC preflight. A schematic
   workspace draws the supported `.kicad_sch` model with parsed symbol arcs,
   text and pin decorations, selects components by parsed body/pin geometry and
-  supported root-sheet objects by UUID, drag-moves/nudges/rotates/mirrors/deletes
-  components with instance records preserved, edits existing
-  Reference/Value/Footprint/custom fields through KiCad schematic menus and
-  Properties/Search/Schematic Hierarchy/automatic Selection Filter panes, uses
-  shift/ctrl multi-select and rectangle selection with cut/copy/paste/duplicate,
-  places/deletes objects and draws continuous wire chains with pin/wire snapping,
-  automatic junctions, free/90°/45° line modes, Shift override,
-  no-connect toggling, reference annotation, Find, zoom-to-selection, pan/zoom and
-  shared undo/redo. Footprint/pad editing, context menus, remaining schematic
-  panels, symbol placement and cross-probing remain deferred.
+  supported active-sheet objects by UUID, drag-moves/nudges/rotates/mirrors/deletes
+  components with instance records preserved, edits
+  Reference/Value/Footprint/custom fields with style/visibility/position
+  controls through KiCad schematic menus and Properties/Search/Schematic
+  Hierarchy/Net Navigator/Symbol Fields Table/ERC/automatic Selection Filter
+  panes/windows, uses shift/ctrl multi-select and rectangle selection with
+  cut/copy/paste/duplicate, places/deletes objects, project-library symbols,
+  power symbols, hierarchical labels and child sheets, draws continuous wire
+  chains with pin/wire snapping, automatic junctions, free/90°/45° line modes,
+  Shift override, no-connect toggling, reference annotation, Find/replace,
+  zoom-to-selection, geometry-derived net highlight and ERC markers, keeps
+  `.bak`/autosave files and persisted display settings, and supports right-click
+  canvas context menus through shared undo/redo. Footprint/pad editing, buses and
+  graphics, lasso/pin selection, full library management, pin-conflict ERC
+  rules and cross-probing remain deferred.
 - 🚧 **ai (kAI)** — configuration, deterministic suggestion validation
   (confidence range, empty changes, no-op changes, negative constraints) and
   atomic `apply_suggestion` with undoable `core::edit` transactions. Every
