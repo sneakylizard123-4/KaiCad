@@ -16,10 +16,10 @@ EDA tool**.
 
 ## Features
 - Rust port of the KiCad 10.99 Project Manager launcher with original CC-BY-SA-4.0 icons, eight editor/utility entries, New/Open Project workflows, persistent recent projects, a loaded Project Files tree and native OS file dialogs (only Schematic Editor is currently available; board rows report the schematic-only build)
-- Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing; the schematic editor has the eight KiCad schematic menus, KiCad-style stacked left dock (Net Navigator hidden by default, Schematic Hierarchy, Properties, automatic Selection Filter), top variant/lock controls, bottom message panel, KiCad status fields, Help → List Hotkeys, and Linux/non-mac shortcut defaults; also Search, Symbol Fields Table and ERC window (footprint placement planned)
+- Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing; the schematic editor has the eight KiCad schematic menus, KiCad-style stacked left dock with pane close buttons and saved width (Net Navigator hidden by default, Schematic Hierarchy, Properties, automatic Selection Filter), top variant/lock controls, bottom message panel, KiCad status fields, selectable KiCad schematic grids, Help → List Hotkeys, enabled top-bar actions for Revert, netlist/BOM export, component attributes, interactive delete, ERC marker visibility/navigation/exclusions, annotation increment, hidden pins, Preferences/Schematic Setup and Help links, and Linux/non-mac shortcut defaults; also Search, Symbol Fields Table and ERC window (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
-- Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local/Global/Hierarchical Label tools, continuous wire chains with pin/wire/junction snapping, automatic T junctions, free/90°/45° line modes, Shift grid override, no-connect toggling, UUID-based selection, Shift/Ctrl and rectangle multi-select, Cut/Copy/Paste/Duplicate, pointer drag-to-move with grid snap, keyboard-cursor click-to-move (M/G), rotate/mirror/delete, atomic Reference/Value/Footprint/custom-field editing, field visibility/style controls, reference annotation, Find select-and-center, find/replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value placement typography, project `sym-lib-table` symbol and power placement with unit/body-style choice, recursive child-sheet editing/navigation with sheet-pin sync, geometry-derived nets with Net Navigator highlight and interactive ERC markers, canvas context menus, KiCad schematic menus and Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter panes, autosave/backup and per-project display settings with 64-step history (full library editor, buses, lasso/pin selection, pin-conflict rules, output workflows and cross-probing planned)
+- Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local/Global/Hierarchical Label tools, continuous wire chains with pin/wire/junction snapping, automatic T junctions, free/90°/45° line modes, Shift grid override, no-connect toggling, UUID-based selection, Shift/Ctrl and rectangle multi-select, Cut/Copy/Paste/Duplicate, pointer drag-to-move with grid snap, keyboard-cursor click-to-move (M/G), rotate/mirror/delete, atomic Reference/Value/Footprint/custom-field editing, field visibility/style controls, reference annotation, Find select-and-center, find/replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value placement typography, project `sym-lib-table` symbol and power placement with unit/body-style choice, recursive child-sheet editing/navigation with sheet-pin sync, geometry-derived nets with Net Navigator highlight and interactive ERC markers, Edit component attributes (exclude from simulation/BOM/board/position files, DNP), interactive delete, undoable annotation increment, File Revert, KiCad netlist and CSV BOM export, ERC marker visibility/navigation/session exclusions, Bus Syntax Help, Preferences/Schematic Setup display controls and Help links, canvas context menus, KiCad schematic menus and Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter panes, autosave/backup and per-project display settings with 64-step history (full library editor, buses, lasso/pin selection, pin-conflict rules, output workflows and cross-probing planned)
 - Full schematic and PCB design capabilities target (not complete)
 - Integrated design-rule and electrical-rule checking
 - Advanced PCB routing and engineering analysis
@@ -54,7 +54,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (543 tests across the workspace)
+# Run tests (553 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -215,7 +215,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**543 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**553 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -257,7 +257,7 @@ symbols and resolved library symbol bodies/pins with arcs, symbol text and pin
 decorations, with Select/Wire/Junction/No-Connect/Local/Global/Hierarchical
 Label, Symbol, Power and child-sheet tools. Components are selected by parsed
 body/pin geometry; dragging a selected active-sheet object moves it with
-1.27 mm grid snap (Shift bypasses snap) and one undoable commit on release,
+the active schematic grid snap (default 1.27 mm; Shift bypasses snap) and one undoable commit on release,
 while dragging elsewhere or middle-drag pans the canvas and Esc cancels an
 active drag. Arrow keys move a keyboard cursor crosshair, `Ctrl+arrows`
 step it by 10 grids, `Shift+arrows` pan by 10 grids, `M`/`G` arm a click-to-move
@@ -290,21 +290,34 @@ Panels lists Properties, Version Control, Search, Hierarchy Navigator (Ctrl+H),
 Net Navigator, Design Blocks and Remote Symbols, with Properties, Search (bottom
 pane, Ctrl+G/Ctrl+F; Enter selects and centers the first match), Symbol Fields
 Table (bottom pane), ERC window, Schematic Hierarchy and Net Navigator working.
+Top-bar actions cover File → Revert, File → Export → Netlist, Tools → Generate
+Bill of Materials (CSV with a `Do Not Populate` column, skipping BOM-excluded
+components), Edit attribute toggles (Exclude from Simulation/Bill of Materials/
+Board/Position Files, Do Not Populate), Tools → Increment Annotations From,
+Interactive Delete, Show Hidden Pins, ERC marker error/warning/exclusion display,
+Previous/Next Marker and Exclude Marker, Bus Syntax Help, Preferences/Schematic
+Setup display controls and Help links; unsupported commands stay visible and
+disabled.
 The left side is one resizable stacked KiCad-style dock in order Net Navigator
 (hidden by default), Schematic Hierarchy, Properties and automatic Selection
-Filter; no schematic right Appearance dock is shown. Selection Filter uses the
-11 KiCad checkboxes in KiCad order and tooltips (All items, Locked items,
-Symbols, Pins, Wires, Labels, Graphics, Images, Text, Other items, Rule Areas);
-All items excludes Locked items, and Other items maps to junctions and
-no-connects. The bottom message panel shows selected-object fields above a
-KiCad-style status bar (`Z`, `X`/`Y`, `dx`/`dy`/`dist`, fixed `1.27 mm (50
-mils)` grid, units, notice, Constraints and Schematic Editor). The window title
-uses dirty `*`, file stem, active-sheet name and `[Unsaved]` with ` — Schematic
-Editor`. The top toolbar has Current variant (Default, separator, Add New
-Design Variant notice), hides IPC/Scripting when no plugins exist, and shows
-Override locks. The schematic grid remains fixed at 1.27 mm (N/Shift+N only
-show a notice). `Select` tool arrow keys move a keyboard cursor now instead of
-nudging objects. Linux/non-mac defaults are used: `Ctrl+Y` Redo (`Ctrl+Shift+Z`
+Filter; each pane heading has a close button, the dock width is saved, and
+pane visibility persists; no schematic right Appearance dock is shown.
+Selection Filter uses the 11 KiCad checkboxes in KiCad order and tooltips (All
+items, Locked items, Symbols, Pins, Wires, Labels, Graphics, Images, Text,
+Other items, Rule Areas); All items excludes Locked items, and Other items maps
+to junctions and no-connects. The bottom message panel shows selected-object
+fields above a KiCad-style status bar (`Z`, `X`/`Y`, `dx`/`dy`/`dist`, `grid
+1.27` plus the `mm`/`mils` unit field, notice, Constraints and Schematic
+Editor). The window title uses dirty `*`, file stem, active-sheet name and
+`[Unsaved]` with ` — Schematic Editor`. The top toolbar has Current variant
+(Default, separator, Add New Design Variant notice), hides IPC/Scripting when
+no plugins exist, and shows Override locks. The schematic grid uses KiCad's
+100/50/25/10 mil presets: `N`/`Shift+N` cycle the grid in KiCad list order, the
+canvas and all snapping use the active pitch, the status field follows the
+selected units, and the pitch persists in project settings. Esc clears net
+highlighting when nothing else is cancelled. `Select` tool arrow keys move a
+keyboard cursor now instead of nudging objects. Linux/non-mac defaults are used:
+`Ctrl+Y` Redo (`Ctrl+Shift+Z`
 unbound), `F5` Refresh, `F1`/`F2` Zoom In/Out at Cursor, `F4` Center on Cursor,
 `Home` Zoom to Fit, `Ctrl+Home` Zoom to All Objects, `Ctrl+Alt+F` Find and
 Replace, `F3`/`Shift+F3` Find Next/Previous, `Ctrl+U` Switch Units, `Space`
@@ -316,10 +329,10 @@ autoplace fields, `M`/`G` Move/Drag click-to-move, `A`/`P` symbol/power chooser,
 `W`/`J`/`Q`/`L`/`Ctrl+L`/`H`/`S` tools, `R`/`Shift+R` rotate, `X`/`Y` mirror,
 `Ctrl+Shift+C` Copy as Text, and `Help → List Hotkeys` lists supported active
 shortcuts. Version Control/Design Blocks/Remote Symbols/Simulator panels,
-AUI drag/detach/close/panel ordering, variant add/remove, the IPC plugin
-toolbar, selectable schematic grids, full collision-aware autoplace, modal
-E/U/V/F dialogs, drag-with-wires and connected-endpoint move semantics, a real
-selection model for Pins/Graphics/Images/Text/Locked/Rule Areas, and
+AUI drag/detach and panel ordering, variant add/remove, the IPC plugin
+toolbar, custom/unlisted schematic grid pitches, full collision-aware autoplace,
+modal E/U/V/F dialogs, drag-with-wires and connected-endpoint move semantics, a
+real selection model for Pins/Graphics/Images/Text/Locked/Rule Areas, and
 lasso/pin selection, buses/graphics, full library management and pin-conflict
 rules are not implemented yet.
 The CLI can also convert supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and
@@ -399,7 +412,8 @@ What each crate provides today:
   controls through KiCad schematic menus, a stacked left dock (Net Navigator
   hidden by default, Schematic Hierarchy, Properties, automatic Selection
   Filter), top variant/override-lock controls, Search, Symbol Fields Table, ERC
-  window, selected-object message panel, KiCad status fields/title and
+  window with marker filters/navigation/session exclusions, selected-object message panel,
+  top-bar attribute/export/preferences/help actions, KiCad status fields/title and
   Linux/non-mac keybinds with Help → List Hotkeys, uses shift/ctrl multi-select
   and rectangle selection with
   cut/copy/paste/duplicate, places/deletes objects, project-library symbols,

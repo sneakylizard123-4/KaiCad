@@ -181,6 +181,21 @@ pub fn dock_heading(ui: &mut egui::Ui, title: &str) {
     ui.separator();
 }
 
+/// Draw a dock heading with a KiCad-style close button; returns true when clicked.
+pub fn dock_heading_close(ui: &mut egui::Ui, title: &str) -> bool {
+    ui.add_space(2.0);
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).strong().color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close = ui.small_button("×").on_hover_text("Close panel").clicked();
+        });
+    });
+    ui.add_space(2.0);
+    ui.separator();
+    close
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

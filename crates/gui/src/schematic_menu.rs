@@ -239,21 +239,39 @@ impl SchematicMenuCommand {
             self,
             Self::SaveAs
                 | Self::Quit
+                | Self::Revert
+                | Self::ExportNetlist
                 | Self::Cut
                 | Self::Copy
                 | Self::CopyAsText
                 | Self::SelectAll
                 | Self::Delete
                 | Self::UnselectAll
+                | Self::ExcludeFromSimulation
+                | Self::ExcludeFromBillOfMaterials
+                | Self::ExcludeFromBoard
+                | Self::ExcludeFromPositionFiles
+                | Self::DoNotPopulate
                 | Self::ZoomToSelectedObjects
                 | Self::PreviousSheet
                 | Self::NextSheet
-                | Self::SwitchToProjectManager
-                | Self::ExportNetlist
                 | Self::ShowHiddenFields
                 | Self::ShowErcErrors
                 | Self::ShowErcWarnings
+                | Self::ShowErcExclusions
+                | Self::ShowBusSyntaxHelp
+                | Self::PreviousMarker
+                | Self::NextMarker
+                | Self::ExcludeMarker
+                | Self::SwitchToProjectManager
+                | Self::IncrementAnnotationsFrom
+                | Self::Preferences
+                | Self::Help
+                | Self::GettingStarted
                 | Self::ListHotkeys
+                | Self::GetInvolved
+                | Self::Donate
+                | Self::ReportBug
                 | Self::About
         )
     }
@@ -681,11 +699,26 @@ mod tests {
 
         assert!(SchematicMenuCommand::SaveAs.supported());
         assert!(SchematicMenuCommand::Quit.supported());
+        assert!(SchematicMenuCommand::Revert.supported());
+        assert!(SchematicMenuCommand::ExportNetlist.supported());
         assert!(SchematicMenuCommand::Delete.supported());
         assert!(SchematicMenuCommand::UnselectAll.supported());
+        assert!(SchematicMenuCommand::ExcludeFromBillOfMaterials.supported());
+        assert!(SchematicMenuCommand::ShowErcErrors.supported());
+        assert!(SchematicMenuCommand::ShowErcWarnings.supported());
+        assert!(SchematicMenuCommand::ShowErcExclusions.supported());
+        assert!(SchematicMenuCommand::PreviousMarker.supported());
+        assert!(SchematicMenuCommand::NextMarker.supported());
+        assert!(SchematicMenuCommand::ExcludeMarker.supported());
+        assert!(SchematicMenuCommand::ShowBusSyntaxHelp.supported());
+        assert!(SchematicMenuCommand::IncrementAnnotationsFrom.supported());
+        assert!(SchematicMenuCommand::Preferences.supported());
+        assert!(SchematicMenuCommand::Help.supported());
+        assert!(SchematicMenuCommand::ReportBug.supported());
         assert!(SchematicMenuCommand::About.supported());
-        assert!(!SchematicMenuCommand::Preferences.supported());
         assert!(!SchematicMenuCommand::ManageSymbolLibraries.supported());
+        assert!(!SchematicMenuCommand::ConfigurePaths.supported());
+        assert!(!SchematicMenuCommand::AddDesignVariant.supported());
         assert_eq!(SchematicMenuCommand::Delete.shortcut(), Some("Del"));
         assert_eq!(SchematicMenuCommand::SaveAs.shortcut(), Some("Ctrl+Shift+S"));
         assert_eq!(SchematicMenuCommand::Quit.shortcut(), Some("Ctrl+Q"));

@@ -16,13 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use core::Point;
 use core::component::{
     Component, ComponentMirror, ComponentPlacement, ComponentProperty, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::project::SchematicData;
 use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire};
 use core::symbol::PinType;
+use core::{Point, PreservedNode};
 use renderer::BoardView;
 use uuid::Uuid;
 
@@ -58,6 +58,67 @@ pub const PASTE_OFFSET: Point = Point { x: 2.0 * WIRE_GRID, y: 2.0 * WIRE_GRID }
 pub(crate) const COMPONENT_WIDTH: f64 = 6.35;
 /// Placeholder component body height in schematic millimetres.
 pub(crate) const COMPONENT_HEIGHT: f64 = 5.08;
+
+/// KiCad symbol attribute flags stored in preserved component source nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComponentAttribute {
+    /// Exclude the symbol from simulation.
+    ExcludeFromSimulation,
+    /// Exclude the symbol from the bill of materials.
+    ExcludeFromBillOfMaterials,
+    /// Exclude the symbol from the board.
+    ExcludeFromBoard,
+    /// Exclude the symbol from position files.
+    ExcludeFromPositionFiles,
+    /// Mark the symbol as do not populate.
+    DoNotPopulate,
+}
+
+impl ComponentAttribute {
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::ExcludeFromSimulation => "exclude_from_sim",
+            Self::ExcludeFromBillOfMaterials => "in_bom",
+            Self::ExcludeFromBoard => "on_board",
+            Self::ExcludeFromPositionFiles => "in_pos_files",
+            Self::DoNotPopulate => "dnp",
+        }
+    }
+
+    const fn positive(self) -> bool {
+        matches!(
+            self,
+            Self::ExcludeFromBillOfMaterials
+                | Self::ExcludeFromBoard
+                | Self::ExcludeFromPositionFiles
+        )
+    }
+
+    /// Whether the component currently has this exclusion attribute set.
+    pub(crate) fn excluded(self, component: &Component) -> bool {
+        let stored = component
+            .preserved
+            .iter()
+            .find(|node| node.head == self.token())
+            .and_then(|node| parse_attribute_boolean(&node.source));
+        let value = stored.unwrap_or(self.positive());
+        if self.positive() { !value } else { value }
+    }
+
+    fn node_source(self, excluded: bool) -> String {
+        let value = if self.positive() { !excluded } else { excluded };
+        format!("({} {})", self.token(), if value { "yes" } else { "no" })
+    }
+}
+
+fn parse_attribute_boolean(source: &str) -> Option<bool> {
+    let value = source.split_whitespace().nth(1)?.trim_end_matches(')');
+    match value {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
 
 /// Active pointer tool in the schematic canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +514,7 @@ pub struct SchematicDocument {
     active_sheet: Uuid,
     sheet_history: Vec<Uuid>,
     sheet_history_index: usize,
+    grid_mm: f64,
 }
 
 impl SchematicDocument {
@@ -590,7 +652,25 @@ impl SchematicDocument {
             active_sheet,
             sheet_history: vec![active_sheet],
             sheet_history_index: 0,
+            grid_mm: WIRE_GRID,
         }
+    }
+
+    /// Current schematic editing grid pitch in millimetres.
+    pub fn grid_mm(&self) -> f64 {
+        self.grid_mm
+    }
+
+    /// Set the schematic editing grid pitch in millimetres.
+    ///
+    /// The grid is editor state: changing it does not dirty the document or
+    /// add an undo entry. Invalid pitches are rejected without a change.
+    pub fn set_grid_mm(&mut self, pitch_mm: f64) -> bool {
+        if !pitch_mm.is_finite() || pitch_mm <= 0.0 {
+            return false;
+        }
+        self.grid_mm = pitch_mm;
+        true
     }
 
     /// Open a `.kicad_sch` file. On failure the previous document is unchanged.
@@ -1140,7 +1220,7 @@ impl SchematicDocument {
                 .map(|property| property.name.clone())
                 .collect();
             let count = visible_fields.len();
-            let spacing = WIRE_GRID;
+            let spacing = self.grid_mm;
             for (order, name) in visible_fields.iter().enumerate() {
                 let stack_offset = (order as f64 - (count as f64 - 1.0) / 2.0) * spacing;
                 let aligned_x = (center_x / spacing).round() * spacing;
@@ -1301,6 +1381,86 @@ impl SchematicDocument {
             return None;
         };
         self.data.components.iter().find(|component| component.id == id)
+    }
+
+    /// Current state of an attribute across all selected components.
+    ///
+    /// Returns `Some(true)` when every selected component has the exclusion,
+    /// `Some(false)` when one or more do not, and `None` when no component is
+    /// selected.
+    pub(crate) fn selected_component_attribute(
+        &self,
+        attribute: ComponentAttribute,
+    ) -> Option<bool> {
+        let mut found = false;
+        let mut all_excluded = true;
+        for selection in &self.selections {
+            let SchematicSelection::Component(id) = *selection else {
+                continue;
+            };
+            let Some(component) = self.data.components.iter().find(|item| item.id == id) else {
+                continue;
+            };
+            found = true;
+            if !attribute.excluded(component) {
+                all_excluded = false;
+            }
+        }
+        found.then_some(all_excluded)
+    }
+
+    /// Set or clear a component attribute on every selected component.
+    ///
+    /// The flags are stored in the preserved KiCad `symbol` nodes and stay
+    /// visible on export. The change is one undoable edit.
+    pub(crate) fn set_selected_components_attribute(
+        &mut self,
+        attribute: ComponentAttribute,
+        excluded: bool,
+    ) -> Result<usize, SchematicEditError> {
+        let mut ids: Vec<Uuid> = Vec::new();
+        for selection in &self.selections {
+            if let SchematicSelection::Component(id) = *selection
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(SchematicEditError::NoSelection);
+        }
+        for id in &ids {
+            if !self.data.components.iter().any(|component| component.id == *id) {
+                return Err(SchematicEditError::MissingComponent);
+            }
+        }
+        let mut candidate = self.data.clone();
+        let mut changed = 0usize;
+        for id in ids {
+            let component = candidate
+                .components
+                .iter_mut()
+                .find(|component| component.id == id)
+                .ok_or(SchematicEditError::MissingComponent)?;
+            if attribute.excluded(component) == excluded {
+                continue;
+            }
+            let source = attribute.node_source(excluded);
+            if let Some(node) =
+                component.preserved.iter_mut().find(|node| node.head == attribute.token())
+            {
+                node.source = source;
+            } else {
+                component
+                    .preserved
+                    .push(PreservedNode { head: attribute.token().to_string(), source });
+            }
+            changed += 1;
+        }
+        if changed > 0 {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
     }
 
     /// Select the visible component body or nearest root-sheet wire at a point.
@@ -2051,6 +2211,63 @@ impl SchematicDocument {
         Ok(changed)
     }
 
+    /// Increment annotated references from `start_reference` by `increment`.
+    ///
+    /// Only symbols with the same reference prefix and a number at or above
+    /// the start number change. The scope is either the active sheet or every
+    /// sheet. Leading zero width in the number is preserved.
+    pub(crate) fn increment_annotations(
+        &mut self,
+        start_reference: &str,
+        increment: u32,
+        all_sheets: bool,
+    ) -> Result<usize, SchematicEditError> {
+        let trimmed_start = start_reference.trim();
+        let (prefix, start_number) =
+            split_reference(trimmed_start).ok_or(SchematicEditError::InvalidReference)?;
+        let start_digits = trimmed_start.len() - prefix.len();
+        if increment == 0 {
+            return Ok(0);
+        }
+        let active = self.active_sheet_id();
+        let mut candidate = self.data.clone();
+        let mut changed = 0usize;
+        for component in &mut candidate.components {
+            if !all_sheets && self.sheet_of_component(component.id) != active {
+                continue;
+            }
+            let trimmed = component.reference_designator.trim();
+            let Some((component_prefix, number)) = split_reference(trimmed) else {
+                continue;
+            };
+            if component_prefix != prefix || number < start_number {
+                continue;
+            }
+            let Some(next) = number.checked_add(increment) else {
+                continue;
+            };
+            let width = (trimmed.len() - component_prefix.len()).max(start_digits);
+            let digits = format!("{next:0width$}");
+            let reference = format!("{prefix}{digits}");
+            if reference.chars().count() > REFERENCE_MAX_LEN
+                || reference == component.reference_designator
+            {
+                continue;
+            }
+            component.reference_designator = reference.clone();
+            for property in &mut component.properties {
+                if property.name == "Reference" {
+                    property.value = reference.clone();
+                }
+            }
+            changed += 1;
+        }
+        if changed > 0 {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
+    }
+
     pub fn copy_selection(&mut self) -> Result<usize, SchematicEditError> {
         if self.selections.is_empty() {
             return Err(SchematicEditError::NoSelection);
@@ -2281,7 +2498,7 @@ impl SchematicDocument {
         }
         let resolved = if snap_to_grid {
             self.nearest_wire_anchor(point, WIRE_CONNECT_SNAP)
-                .unwrap_or_else(|| snap_point(point, WIRE_GRID))
+                .unwrap_or_else(|| snap_point(point, self.grid_mm))
         } else {
             point
         };
@@ -2650,7 +2867,7 @@ impl SchematicDocument {
             return Err(SchematicEditError::InvalidSymbol);
         }
         let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
-        let position = snap_point(position, WIRE_GRID);
+        let position = snap_point(position, self.grid_mm);
         let mut candidate = self.data.clone();
         let sheet_id = candidate.sheets[index].id;
         let template = source
@@ -2807,8 +3024,8 @@ impl SchematicDocument {
             file = format!("{stem}_{suffix}.kicad_sch");
             suffix += 1;
         }
-        let position =
-            Point::new(snap_point(position, WIRE_GRID).x, snap_point(position, WIRE_GRID).y);
+        let snapped = snap_point(position, self.grid_mm);
+        let position = Point::new(snapped.x, snapped.y);
         let id = Uuid::new_v5(
             &parent_id,
             format!(
@@ -3239,6 +3456,25 @@ impl SchematicDocument {
         self.sheet_history = vec![self.active_sheet];
         self.sheet_history_index = 0;
     }
+}
+
+/// Split an annotated reference into its prefix and numeric suffix.
+fn split_reference(reference: &str) -> Option<(&str, u32)> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > REFERENCE_MAX_LEN
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let digit_start = trimmed.find(|character: char| character.is_ascii_digit())?;
+    if digit_start == 0
+        || !trimmed[digit_start..].chars().all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    let number = trimmed[digit_start..].parse::<u32>().ok()?;
+    Some((&trimmed[..digit_start], number))
 }
 
 /// Prefix of a valid annotated reference such as `R1` or `#PWR01`.
@@ -3866,6 +4102,38 @@ mod tests {
         std::env::temp_dir()
             .join(format!("kaicad-gui-schematic-{}-{}", std::process::id(), Uuid::new_v4()))
             .join(name)
+    }
+
+    #[test]
+    fn selected_grid_pitch_controls_object_and_wire_snapping() {
+        let mut document = SchematicDocument::empty();
+        assert!((document.grid_mm() - WIRE_GRID).abs() < 1e-12);
+        assert!(!document.set_grid_mm(0.0));
+        assert!(!document.set_grid_mm(f64::NAN));
+        assert!((document.grid_mm() - WIRE_GRID).abs() < 1e-12);
+        assert!(document.set_grid_mm(0.635));
+        assert!(!document.dirty());
+        let resolved =
+            document.resolve_wire_point(Point::new(0.62, 0.62), true).expect("snap to 25 mil");
+        assert!((resolved.x - 0.635).abs() < 1e-9);
+        assert!((resolved.y - 0.635).abs() < 1e-9);
+        let junction = document.place_junction(Point::new(0.62, 0.62)).expect("junction");
+        let placed = document.data().sheets[0]
+            .junctions
+            .iter()
+            .find(|item| item.id == junction)
+            .expect("placed junction");
+        assert!((placed.position.x - 0.635).abs() < 1e-9);
+        assert!((placed.position.y - 0.635).abs() < 1e-9);
+        let history = document.undo_len();
+        assert!(document.set_grid_mm(2.54));
+        assert_eq!(document.undo_len(), history);
+        assert!(
+            (document.resolve_wire_point(Point::new(2.5, 2.5), true).expect("snap to 100 mil").x
+                - 2.54)
+                .abs()
+                < 1e-9
+        );
     }
 
     #[test]
@@ -5657,6 +5925,51 @@ mod tests {
             .find(|placement| placement.name == "Reference")
             .expect("reference placement");
         assert_eq!(reverted.position, Point::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn component_attributes_and_increment_annotations_edit_undoably() {
+        let mut document = SchematicDocument::demo();
+        let component_id = document.data().components[0].id;
+        assert_eq!(document.selected_component_attribute(ComponentAttribute::DoNotPopulate), None);
+        assert!(document.select_component(component_id));
+        assert_eq!(
+            document.selected_component_attribute(ComponentAttribute::DoNotPopulate),
+            Some(false)
+        );
+        assert_eq!(
+            document
+                .set_selected_components_attribute(
+                    ComponentAttribute::ExcludeFromBillOfMaterials,
+                    true
+                )
+                .expect("set attribute"),
+            1
+        );
+        assert_eq!(
+            document.selected_component_attribute(ComponentAttribute::ExcludeFromBillOfMaterials),
+            Some(true)
+        );
+        let source = &document.data().components[0].preserved[0].source;
+        assert_eq!(source, "(in_bom no)");
+        assert!(document.undo());
+        assert_eq!(
+            document.selected_component_attribute(ComponentAttribute::ExcludeFromBillOfMaterials),
+            Some(false)
+        );
+
+        assert_eq!(document.increment_annotations("R1", 2, true).expect("increment"), 1);
+        assert_eq!(document.data().components[0].reference_designator, "R3");
+        assert_eq!(
+            document.data().components[0]
+                .properties
+                .iter()
+                .find(|property| property.name == "Reference")
+                .expect("Reference property")
+                .value,
+            "R3"
+        );
+        assert!(document.increment_annotations("invalid", 1, true).is_err());
     }
 
     #[test]

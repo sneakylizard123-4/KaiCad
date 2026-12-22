@@ -222,7 +222,7 @@ define_schematic_actions! {
     New => ("New...", Some("Create a new document in the editor"), Some("Ctrl+N"), NewGeneric, true),
     Open => ("Open...", Some("Open existing document"), Some("Ctrl+O"), DirectoryOpen, true),
     Save => ("Save", Some("Save changes"), Some("Ctrl+S"), Save, true),
-    SchematicSetup => ("Schematic Setup...", Some("Edit schematic setup including annotation styles and electrical rules"), None, OptionsSchematic, false),
+    SchematicSetup => ("Schematic Setup...", Some("Edit schematic setup including annotation styles and electrical rules"), None, OptionsSchematic, true),
     PageSettings => ("Page Settings...", Some("Settings for paper size and title block info"), None, SheetSet, false),
     Print => ("Print...", None, Some("Ctrl+P"), Print, false),
     Plot => ("Plot...", None, None, Plot, false),
@@ -254,7 +254,7 @@ define_schematic_actions! {
     Simulator => ("Simulator", Some("Show simulation window for running SPICE or IBIS simulations."), None, Simulator, false),
     AssignFootprints => ("Assign Footprints...", Some("Run footprint assignment tool"), None, AssignFootprints, false),
     BulkEditSymbolFields => ("Bulk Edit Symbol Fields...", Some("Edit a table of fields from all symbols in the schematic"), None, Spreadsheet, true),
-    GenerateBillOfMaterials => ("Generate Bill of Materials...", Some("Generate a bill of materials for the current schematic"), None, BillOfMaterials, false),
+    GenerateBillOfMaterials => ("Generate Bill of Materials...", Some("Generate a bill of materials for the current schematic"), None, BillOfMaterials, true),
     SwitchToPcbEditor => ("Switch to PCB Editor", Some("Open PCB in board editor"), None, PcbEditor, true),
 
     // Left toolbar, in native order.
@@ -266,7 +266,7 @@ define_schematic_actions! {
     SmallCrosshairs => ("Small crosshairs", Some("Use small crosshairs aligned at 0 and 90 degrees"), None, CursorShape, false),
     FullWindowCrosshairs => ("Full-Window Crosshairs", Some("Display full-window crosshairs aligned at 0 and 90 degrees"), None, CursorFullscreen, false),
     Crosshairs45 => ("45 Degree Crosshairs", Some("Display full-window crosshairs aligned at 45 and 135 degrees"), None, CursorFullscreen45, false),
-    ShowHiddenPins => ("Show Hidden Pins", None, None, HiddenPin, false),
+    ShowHiddenPins => ("Show Hidden Pins", None, None, HiddenPin, true),
     LineModeFree => ("Line Mode for Wires and Buses", Some("Draw and drag at any angle"), None, LinesAny, true),
     LineMode90 => ("Line Mode for Wires and Buses", Some("Constrain drawing and dragging to horizontal or vertical motions"), None, Lines90, true),
     LineMode45 => ("Line Mode for Wires and Buses", Some("Constrain drawing and dragging to horizontal, vertical, or 45-degree angle motions"), None, Lines45, true),
@@ -309,7 +309,7 @@ define_schematic_actions! {
     DrawPolygons => ("Draw Polygons", None, None, AddGraphicalPolygon, false),
     DrawLines => ("Draw Lines", None, Some("I"), AddGraphicalSegments, false),
     PlaceImages => ("Place Images", None, None, Image, false),
-    InteractiveDeleteTool => ("Interactive Delete Tool", Some("Delete clicked items"), None, InteractiveDelete, false),
+    InteractiveDeleteTool => ("Interactive Delete Tool", Some("Delete clicked items"), None, InteractiveDelete, true),
 
     // Existing native operations needed for correct non-toolbar shortcuts.
     EditValue => ("Edit Value...", None, Some("V"), EditValue, true),
@@ -620,6 +620,19 @@ mod tests {
         }
         assert_eq!(A::RectangleSelection.metadata().native_shortcut, None);
         assert_eq!(A::RectangleSelection.metadata().active_shortcut(), None);
+    }
+
+    #[test]
+    fn menu_backed_schematic_actions_are_marked_supported() {
+        for action in [
+            A::SchematicSetup,
+            A::GenerateBillOfMaterials,
+            A::ShowHiddenPins,
+            A::InteractiveDeleteTool,
+        ] {
+            assert!(action.metadata().supported, "{action:?} must be supported");
+            assert!(!action.tooltip().contains("Not implemented in KaiCad"));
+        }
     }
 
     #[test]

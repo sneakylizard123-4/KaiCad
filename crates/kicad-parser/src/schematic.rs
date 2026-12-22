@@ -264,7 +264,13 @@ pub fn sheet_document(
     let components = data
         .components
         .iter()
-        .filter(|component| component_ids.is_empty() || component_ids.contains(&component.id))
+        .filter(|component| {
+            if sheet_id.is_none() {
+                component_ids.is_empty() || component_ids.contains(&component.id)
+            } else {
+                component_ids.contains(&component.id)
+            }
+        })
         .cloned()
         .collect();
     sheets.extend(direct);

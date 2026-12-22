@@ -132,6 +132,71 @@ impl GridSetting {
     }
 }
 
+/// KiCad's default schematic editor grid sizes, in millimetres.
+///
+/// Mirrors `APP_SETTINGS_BASE::DefaultGridSizeList()` for `eeschema`: 100, 50,
+/// 25 and 10 mils. Index 1 (50 mils) is KiCad's default schematic grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchematicGridSetting {
+    index: usize,
+}
+
+impl Default for SchematicGridSetting {
+    fn default() -> Self {
+        Self { index: 1 }
+    }
+}
+
+impl SchematicGridSetting {
+    /// KiCad's schematic grid presets in millimetres.
+    pub const PRESETS_MM: [f64; 4] = [2.54, 1.27, 0.635, 0.254];
+
+    /// Current grid pitch in millimetres.
+    pub fn pitch_mm(self) -> f64 {
+        Self::PRESETS_MM[self.index.min(Self::PRESETS_MM.len() - 1)]
+    }
+
+    /// Current preset index.
+    pub fn index(self) -> usize {
+        self.index
+    }
+
+    /// Resolve a pitch that matches a KiCad schematic grid preset.
+    pub fn from_pitch_mm(pitch_mm: f64) -> Option<Self> {
+        if !pitch_mm.is_finite() {
+            return None;
+        }
+        Self::PRESETS_MM
+            .iter()
+            .position(|preset| (preset - pitch_mm).abs() <= 1e-6)
+            .map(|index| Self { index })
+    }
+
+    /// Select the next grid preset in KiCad list order, wrapping around.
+    pub fn next(&mut self) {
+        self.index = (self.index + 1) % Self::PRESETS_MM.len();
+    }
+
+    /// Select the previous grid preset in KiCad list order, wrapping around.
+    pub fn previous(&mut self) {
+        self.index = (self.index + Self::PRESETS_MM.len() - 1) % Self::PRESETS_MM.len();
+    }
+
+    /// Grid pitch without a unit suffix, matching KiCad's status bar field.
+    pub fn value_text(self, units: Units) -> String {
+        let value = match units {
+            Units::Millimetres => self.pitch_mm(),
+            Units::Mils => self.pitch_mm() / 0.0254,
+        };
+        trim_decimal(value)
+    }
+
+    /// Grid pitch with the user's unit suffix, matching KiCad's hotkey popup.
+    pub fn label(self, units: Units) -> String {
+        format!("{} {}", self.value_text(units), units.suffix())
+    }
+}
+
 /// Coordinate units used by the status bar and coordinate read-out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Units {
@@ -155,6 +220,14 @@ impl Units {
         match self {
             Self::Millimetres => "mm",
             Self::Mils => "mil",
+        }
+    }
+
+    /// Unit name used by KiCad's status-bar units field.
+    pub fn status_suffix(self) -> &'static str {
+        match self {
+            Self::Millimetres => "mm",
+            Self::Mils => "mils",
         }
     }
 
@@ -240,7 +313,31 @@ mod tests {
     fn units_format_compact_metric_and_imperial_values() {
         assert_eq!(Units::Millimetres.format(12.7), "12.7 mm");
         assert_eq!(Units::Mils.format(12.7), "500 mil");
+        assert_eq!(Units::Mils.status_suffix(), "mils");
         assert_eq!(Units::Millimetres.format(-0.0), "0 mm");
         assert_eq!(Units::Millimetres.toggled(), Units::Mils);
+    }
+
+    #[test]
+    fn schematic_grid_uses_kicad_presets_and_cycles_in_list_order() {
+        let mut grid = SchematicGridSetting::default();
+        assert!((grid.pitch_mm() - 1.27).abs() < 1e-9);
+        grid.next();
+        assert!((grid.pitch_mm() - 0.635).abs() < 1e-9);
+        grid.next();
+        assert!((grid.pitch_mm() - 0.254).abs() < 1e-9);
+        grid.next();
+        assert!((grid.pitch_mm() - 2.54).abs() < 1e-9);
+        grid.previous();
+        assert!((grid.pitch_mm() - 0.254).abs() < 1e-9);
+        assert_eq!(grid.value_text(Units::Millimetres), "0.254");
+        assert_eq!(grid.label(Units::Millimetres), "0.254 mm");
+        assert_eq!(grid.label(Units::Mils), "10 mil");
+        assert_eq!(
+            SchematicGridSetting::from_pitch_mm(0.635).map(SchematicGridSetting::index),
+            Some(2)
+        );
+        assert_eq!(SchematicGridSetting::from_pitch_mm(0.5), None);
+        assert_eq!(SchematicGridSetting::from_pitch_mm(f64::NAN), None);
     }
 }

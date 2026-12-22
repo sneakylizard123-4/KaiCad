@@ -10,8 +10,10 @@ clipboard/custom-field, connectivity-aware wire, line-mode, annotation and
 Find/zoom-to-selection slices, the UI-14 project-library symbol/power
 placement, recursive hierarchy editing, geometry-derived connectivity/ERC,
 fields table, find/replace, autosave/backup and project display-setting slices,
-and the UI-15 KiCad schematic view/keybind alignment slice are implemented and
-verified (543 workspace tests). Full library management, buses/graphics,
+the UI-15 KiCad schematic view/keybind alignment slice, the UI-16 schematic
+grid-preset and dock-control slice, the UI-17 Properties-grid/Hierarchy-tree
+slice and the UI-18 schematic top-bar action slice are implemented and verified
+(553 workspace tests). Full library management, buses/graphics,
 lasso/pin selection, pin-conflict rules, output workflows and a bounded
 standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
@@ -82,7 +84,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 543.
+the current verified workspace total is 553.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -553,6 +555,101 @@ layout and shortcut descriptions for current behavior.**
 left-dock labels/order, toolbar controls, hotkey window, Selection Filter
 mapping, navigation/view/tool/edit keybinds, M/G click-to-move, status/message
 fields, title format, keyboard-cursor modifiers and simplified autoplace.
+
+### UI-16 — KiCad schematic grid presets and dock pane controls
+
+**Status: complete for the documented subset; supersedes the UI-15 schematic
+grid and dock-size/close notes for current behavior.**
+
+- The schematic grid follows KiCad's `eeschema` default grid list: 100, 50, 25
+  and 10 mils, with 50 mils (1.27 mm) as the initial grid. `N`/`Shift+N` cycle
+  the list in KiCad order, redraw the canvas grid, update snapping for wires,
+  junctions, labels, symbols, child sheets, autoplace and drag/move deltas, and
+  show a `Grid: <value>` notice in the current units. The status bar shows
+  KiCad's `grid <value>` field plus the `mm`/`mils` unit field. Grid pitch
+  persists as `schematic_grid_mm` under the project `kaicad` settings.
+- Each stacked left-dock pane heading has a close button (Net Navigator,
+  Schematic Hierarchy, Properties). Dock width is resizable and persists as
+  `schematic_dock_width`; visibility for Properties and Search now also persists
+  with Hierarchy and Net Navigator. `Esc` clears net highlighting after tool
+  and selection cancellation when nothing else is active.
+- **Still open:** AUI drag/detach and panel ordering; custom/user grid pitches
+  and grid overrides; variant add/remove; IPC plugin toolbar; full
+  collision-aware field autoplace; modal E/U/V/F dialogs; drag-with-wires and
+  connected endpoints; net-item `Tab`/`Shift+Tab` navigation; Pins/Graphics/
+  Images/Text/Locked/Rule Area selection/lock models; configurable hotkeys/mouse
+  preferences; net-class message details.
+
+**Verified evidence:** 545 workspace tests pass. New tests cover schematic grid
+preset cycling and labels, document grid snapping and undo/dirty isolation,
+`N`/`Shift+N` app behavior, KiCad `grid`/unit status fields, rendered dock
+close buttons, project round trips for grid/dock width/pane visibility, and
+`Esc` net-highlight clearing.
+
+### UI-17 — KiCad-style Properties grid and Hierarchy tree
+
+**Status: complete for the documented subset.**
+
+- The left Properties pane now matches KiCad's layout: a caption (`No objects
+  selected`, friendly object names such as `Symbol`, `Wire`, `Net Label`,
+  `Global Label`, `Hierarchical Label`, `Junction` and `No-Connect Flag`, or
+  `N objects selected`) above a two-column Property/Value grid with collapsible
+  `Basic Properties`, `Fields` and `Custom Properties` categories and `+`
+  buttons for new fields.
+- Component core and custom field values edit inline and commit on Enter or
+  focus loss as one undoable edit; field rows open a right-click menu with
+  `Field Placement and Style...` and `Remove Field` for non-core fields, and
+  visibility/size/angle/X/Y controls moved into that popup. Label `Text` edits
+  inline; pending symbols and wires, junctions and no-connects show their
+  details in the same grid. The old large headings and property action buttons
+  were removed (shortcuts, menus and the canvas context menu still copy, cut
+  and delete).
+- The Schematic Hierarchy pane now draws KiCad-style tree rows with expand and
+  collapse arrows, grey/blue circle icons, a bold active row, `name (page N)`
+  labels in DFS page order, click-to-open sheet switching and magenta rows for
+  sheets on the highlighted net. Right-clicking a row offers `Add Child Sheet`,
+  `Sync Sheet Pins`, `Expand All` and `Collapse All`; active-sheet ancestors
+  auto-expand. Helper text, detail lines, path line and bottom buttons were
+  removed.
+- **Still open:** KiCad tree actions for page number, rename, delete top-level
+  sheet and new top-level sheet; persisted tree collapse state; used-once and
+  reused sheet instances; symbol Attributes checkboxes, Pin Map and full field
+  dialogs.
+
+**Verified evidence:** 547 workspace tests pass. New GUI tests cover the
+Properties captions, categories and rows for symbol, wire, label, junction,
+no-connect and multi-selection, the field style popup, and the Hierarchy page
+labels, removed legacy text and active-ancestor expansion.
+
+### UI-18 — Schematic top-bar actions
+
+**Status: complete for the documented subset.**
+
+- File → Revert reloads the saved schematic after the dirty-document prompt;
+  File → Export → Netlist writes the KiCad S-expression netlist from derived
+  connectivity to a chosen `.net` file; Tools → Generate Bill of Materials
+  writes a CSV with a `Do Not Populate` column and skips components excluded
+  from the BOM; Schematic Setup opens the shared display-controls window.
+- Edit attribute commands toggle Exclude from Simulation, Exclude from Bill of
+  Materials, Exclude from Board, Exclude from Position Files and Do Not Populate
+  for selected components as one undoable edit. Flags persist as preserved
+  S-expression nodes. Tools → Increment Annotations From asks for a start
+  reference, step and current/all-sheet scope. Interactive Delete removes clicked
+  objects until Escape or another tool is selected.
+- View/Inspect add Show Hidden Pins and persisted Show ERC Errors/Warnings/
+  Exclusions toggles, Previous/Next Marker navigation, session-local marker
+  Exclude Marker, and a Bus Syntax Help window. Preferences edits grid, units,
+  hidden-field/pin, net-highlight, override-lock and ERC marker display options.
+  Help links open the KiCad documentation/support pages.
+- Unsupported import/export formats, compare, board transfer, variants, plugins,
+  library managers, plot/print, simulation and bus/graphics tools stay visible
+  and disabled. Empty child sheet files no longer copy root components during
+  hierarchy export.
+
+**Verified evidence:** 553 workspace tests pass. Four new headless GUI tests
+cover the menu-backed file/edit/attributes/exports, annotation and interactive
+delete, ERC marker navigation/exclusions and Help links, preferences/Schematic
+Setup/hidden pins, plus component attribute and annotation undo tests.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 

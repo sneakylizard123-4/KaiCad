@@ -2,9 +2,7 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke};
 
-use crate::schematic::{
-    SCHEMATIC_PAGE_HEIGHT, SCHEMATIC_PAGE_WIDTH, SchematicTransform, WIRE_GRID,
-};
+use crate::schematic::{SCHEMATIC_PAGE_HEIGHT, SCHEMATIC_PAGE_WIDTH, SchematicTransform};
 use crate::theme;
 
 const FRAME_MARGIN_MM: f64 = 10.0;
@@ -61,11 +59,12 @@ pub(crate) fn draw_grid(
     viewport: Rect,
     transform: &SchematicTransform,
     visible: bool,
+    pitch_mm: f64,
 ) {
-    if !visible {
+    if !visible || !pitch_mm.is_finite() || pitch_mm <= 0.0 {
         return;
     }
-    let pitch_px = mm(transform, WIRE_GRID);
+    let pitch_px = mm(transform, pitch_mm);
     if pitch_px < 10.0 {
         return;
     }
@@ -74,8 +73,8 @@ pub(crate) fn draw_grid(
     let right = transform.screen_to_schematic(viewport.width() as f64, viewport.height() as f64);
     let (min_x, max_x) = (left[0].min(right[0]), left[0].max(right[0]));
     let (min_y, max_y) = (left[1].min(right[1]), left[1].max(right[1]));
-    let start_x = (min_x / WIRE_GRID).floor() * WIRE_GRID;
-    let start_y = (min_y / WIRE_GRID).floor() * WIRE_GRID;
+    let start_x = (min_x / pitch_mm).floor() * pitch_mm;
+    let start_y = (min_y / pitch_mm).floor() * pitch_mm;
     let mut painted = 0_usize;
     let mut x = start_x;
     while x <= max_x && painted < 4_000 {
@@ -83,9 +82,9 @@ pub(crate) fn draw_grid(
         while y <= max_y && painted < 4_000 {
             painter.circle_filled(point(transform, origin, x, y), 0.7, theme::schematic::GRID);
             painted += 1;
-            y += WIRE_GRID;
+            y += pitch_mm;
         }
-        x += WIRE_GRID;
+        x += pitch_mm;
     }
 }
 
@@ -260,7 +259,7 @@ mod tests {
                         ..WorksheetInfo::default()
                     },
                 );
-                draw_grid(painter, ui.max_rect(), &transform, true);
+                draw_grid(painter, ui.max_rect(), &transform, true, 1.27);
                 painter.circle_filled(
                     point(&transform, ui.max_rect().min, 20.0, 20.0),
                     2.0,
