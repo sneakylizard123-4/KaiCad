@@ -7,12 +7,13 @@ UI-7/UI-8 symbol-graphics, hit-testing, transform, deletion and Reference
 editing slices, the source-aligned UI-9 schematic menu/panel slice, the UI-10
 pointer drag-to-move slice, the UI-11/UI-12/UI-13 multi-selection,
 clipboard/custom-field, connectivity-aware wire, line-mode, annotation and
-Find/zoom-to-selection slices, and the UI-14 project-library symbol/power
+Find/zoom-to-selection slices, the UI-14 project-library symbol/power
 placement, recursive hierarchy editing, geometry-derived connectivity/ERC,
-fields table, find/replace, autosave/backup and project display-setting slices
-are implemented and verified (535 workspace tests). Full library management,
-buses/graphics, lasso/pin selection, pin-conflict rules, output workflows and
-a bounded standalone PCB slice remain open.
+fields table, find/replace, autosave/backup and project display-setting slices,
+and the UI-15 KiCad schematic view/keybind alignment slice are implemented and
+verified (543 workspace tests). Full library management, buses/graphics,
+lasso/pin selection, pin-conflict rules, output workflows and a bounded
+standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -24,8 +25,9 @@ and [PCB comparison](PCB_EDITOR_COMPARISON.md). The existing P2 interchange
 milestone is complete for its documented subset; completing these editor
 milestones must not be confused with supporting every KiCad file construct.
 
-“Parity” here means usable editing workflows plus tested save/reopen fidelity,
-not identical menus, shortcuts or rendering pixels.
+“Parity” here means usable editing workflows plus tested save/reopen fidelity
+and KiCad-aligned views/keybinds for the documented subset, not identical
+rendering pixels.
 
 ## Baseline
 
@@ -80,7 +82,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 535.
+the current verified workspace total is 543.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -495,6 +497,62 @@ resolution and filtering, chooser/unit/power placement, field style edits,
 active-sheet hierarchy navigation and save/reopen with pins and hierarchical
 labels, field-table/replace atomic edits, connectivity-driven ERC/net rendering,
 autosave/backup recovery and per-project display-setting round trips.
+
+### UI-15 — KiCad schematic views, status/message panels and keybinds
+
+**Status: complete for the documented subset; supersedes the earlier UI-9/UI-14
+layout and shortcut descriptions for current behavior.**
+
+- The schematic now uses one resizable stacked KiCad-style left dock in KiCad
+  order: Net Navigator (caption; hidden by default), Schematic Hierarchy,
+  Properties and automatic Selection Filter (shown while any left docked pane is
+  visible). The schematic right Appearance/Properties dock was removed. The
+  canvas retains the separate left and right tool palettes, and Workbench
+  branding/right-dock extras are removed from the schematic shell.
+- The Selection Filter uses KiCad's 11 checkboxes in KiCad order and KiCad
+  tooltips: All items/Locked items, Symbols/Pins, Wires/Labels,
+  Graphics/Images, Text/Other items, Rule Areas. All items excludes Locked
+  items. Existing `SelectionFilter` API stays unchanged: Symbols, Wires and
+  Labels map to components/wires/labels and Other items maps to junctions plus
+  no-connects; Pins, Graphics, Images, Text, Locked items and Rule Areas stay in
+  app-local view state because those selection models are not implemented.
+- The top toolbar shows Current variant (Default, separator, Add New Design
+  Variant notice), hides IPC/Scripting when no plugins exist, and shows an
+  Override locks checkbox. The old Home button and right-side filename were
+  removed. The schematic status bar now shows KiCad fields: zoom `Z`, cursor
+  `X`/`Y`, `dx`/`dy`/`dist` relative to the Space-reset local origin, fixed grid
+  `1.27 mm (50 mils)`, units suffix, notice, `Constraints` and `Schematic
+  Editor`. A bottom message panel above it shows selected object details. The
+  window title uses dirty `*`, file stem, active-sheet name, `[Unsaved]` and
+  ` — Schematic Editor`.
+- Linux/non-mac keybinds follow KiCad defaults for supported commands: Redo
+  `Ctrl+Y` (`Ctrl+Shift+Z` unbound), Refresh `F5`, Zoom In/Out at Cursor
+  `F1`/`F2`, Center on Cursor `F4`, Zoom to Fit `Home`, Zoom to All Objects
+  `Ctrl+Home`, Find `Ctrl+F`, Find/Replace `Ctrl+Alt+F`, Find Next/Previous
+  `F3`/`Shift+F3`, Search pane `Ctrl+G`, Hierarchy pane `Ctrl+H`, Switch Units
+  `Ctrl+U`, Reset Local Coordinates `Space`, line mode `Shift+Space`,
+  Highlight/Clear Net `` ` ``/`~`, fixed-grid notices `N`/`Shift+N`, Leave Sheet
+  `Alt+Backspace`, Navigate Up `Alt+Up`, history `Alt+Left`/`Alt+Right`, sheet
+  Previous/Next `PgUp`/`PgDn`, keyboard cursor arrows (`Ctrl+arrows` 10 grids,
+  `Shift+arrows` pan 10 grids), editing `E`/`U`/`V`/`F`/`O`/`M`/`G`/`R`/`Shift+R`/
+  `X`/`Y`/`Delete`/`Backspace`, tools `A`/`P`/`W`/`J`/`Q`/`L`/`Ctrl+L`/`H`/`S`,
+  `Ctrl+Shift+C` Copy as Text, and `Help → List Hotkeys`.
+- Keyboard M/G arms click-to-move; the next canvas click moves the selection by
+  the snapped delta. Arrow keys draw a snapped keyboard cursor crosshair;
+  pointer movement clears it. Sheet navigation and first/simplified autoplace
+  APIs support the new actions.
+- **Still open:** AUI drag/detach/close/panel ordering and saved sizes; variant
+  add/remove; IPC plugin toolbar; selectable schematic grid pitches; full
+  collision-aware field autoplace; modal E/U/V/F dialogs (Properties focus is
+  used); drag-with-wires/connected endpoints; net-item tab navigation; Pins/
+  Graphics/Images/Text/Locked/Rule Area selection/lock models; Copy as Text
+  beyond simple tab text; configurable hotkeys/mouse preferences; net-class
+  message details.
+
+**Verified evidence:** 543 workspace tests pass. New GUI tests check the KiCad
+left-dock labels/order, toolbar controls, hotkey window, Selection Filter
+mapping, navigation/view/tool/edit keybinds, M/G click-to-move, status/message
+fields, title format, keyboard-cursor modifiers and simplified autoplace.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 

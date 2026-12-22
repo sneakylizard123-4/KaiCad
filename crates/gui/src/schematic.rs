@@ -750,6 +750,30 @@ impl SchematicDocument {
         self.set_active_sheet(parent)
     }
 
+    /// Navigate to the previous sheet in document order without wrapping.
+    pub fn navigate_previous_sheet(&mut self) -> bool {
+        let Some(index) = self.active_sheet_index() else {
+            return false;
+        };
+        if index == 0 {
+            return false;
+        }
+        let id = self.data.sheets[index - 1].id;
+        self.set_active_sheet(id)
+    }
+
+    /// Navigate to the next sheet in document order without wrapping.
+    pub fn navigate_next_sheet(&mut self) -> bool {
+        let Some(index) = self.active_sheet_index() else {
+            return false;
+        };
+        let Some(next) = self.data.sheets.get(index + 1) else {
+            return false;
+        };
+        let id = next.id;
+        self.set_active_sheet(id)
+    }
+
     fn show_sheet(&mut self, id: Uuid) -> bool {
         if !self.data.sheets.iter().any(|sheet| sheet.id == id) {
             return false;
@@ -833,6 +857,15 @@ impl SchematicDocument {
     /// Restore the fitted view.
     pub fn reset_view(&mut self) {
         self.view = BoardView::default();
+    }
+
+    /// Centre the view on a schematic point without changing the zoom.
+    pub fn center_on(&mut self, point: Point) -> bool {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return false;
+        }
+        self.view.center = Some([point.x, point.y]);
+        true
     }
 
     /// Active pointer tool.
@@ -1029,6 +1062,134 @@ impl SchematicDocument {
     /// Replace the Select-tool object filter without changing the document.
     pub fn set_selection_filter(&mut self, filter: SelectionFilter) {
         self.filter = filter;
+    }
+
+    /// Place the visible fields of every selected symbol around its body.
+    ///
+    /// This is a deterministic subset of KiCad's autoplacer: it chooses the
+    /// first pin-free side in KiCad's preference order and stacks the visible
+    /// fields next to that side on the current schematic grid. One undo step
+    /// covers all selected symbols.
+    pub fn autoplace_selected_fields(&mut self) -> Result<bool, SchematicEditError> {
+        let selected: Vec<Uuid> = self
+            .selections
+            .iter()
+            .filter_map(|selection| match *selection {
+                SchematicSelection::Component(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        if selected.is_empty() {
+            return Err(SchematicEditError::NoSelection);
+        }
+        let mut candidate = self.data.clone();
+        let mut changed = false;
+        for id in selected {
+            let index = candidate
+                .components
+                .iter()
+                .position(|component| component.id == id)
+                .ok_or(SchematicEditError::MissingComponent)?;
+            let (bounds, pin_sides) = {
+                let component = &candidate.components[index];
+                let symbol = resolve_schematic_symbol(&candidate, component);
+                let Some(bounds) = component_bounds(component, symbol) else {
+                    return Err(SchematicEditError::InvalidComponentPlacement);
+                };
+                // Left, right, top and bottom pin counts.
+                let mut pins = [0usize; 4];
+                if let Some(symbol) = symbol {
+                    for pin in &symbol.pins {
+                        if !symbol_pin_applies(pin, component) {
+                            continue;
+                        }
+                        if pin.position.x < 0.0 {
+                            pins[0] += 1;
+                        } else if pin.position.x > 0.0 {
+                            pins[1] += 1;
+                        } else if pin.position.y < 0.0 {
+                            pins[2] += 1;
+                        } else if pin.position.y > 0.0 {
+                            pins[3] += 1;
+                        }
+                    }
+                }
+                (bounds, pins)
+            };
+            // KiCad's preferred side order: right, top, left, bottom.
+            let side = [1usize, 2, 0, 3]
+                .into_iter()
+                .find(|side| pin_sides[*side] == 0)
+                .unwrap_or_else(|| {
+                    [1usize, 2, 0, 3].into_iter().min_by_key(|side| pin_sides[*side]).unwrap_or(1)
+                });
+            let [x0, y0, x1, y1] = bounds;
+            let center_x = (x0 + x1) / 2.0;
+            let center_y = (y0 + y1) / 2.0;
+            let component = &mut candidate.components[index];
+            let visible_fields: Vec<String> = component
+                .properties
+                .iter()
+                .filter(|property| {
+                    component
+                        .property_placements
+                        .iter()
+                        .find(|placement| placement.name == property.name)
+                        .is_none_or(|placement| placement.visible)
+                })
+                .map(|property| property.name.clone())
+                .collect();
+            let count = visible_fields.len();
+            let spacing = WIRE_GRID;
+            for (order, name) in visible_fields.iter().enumerate() {
+                let stack_offset = (order as f64 - (count as f64 - 1.0) / 2.0) * spacing;
+                let aligned_x = (center_x / spacing).round() * spacing;
+                let aligned_y = (center_y / spacing).round() * spacing;
+                let (x, y, justify_left, justify_right) = match side {
+                    0 => (x0 - spacing, aligned_y + stack_offset, true, false),
+                    1 => (x1 + spacing, aligned_y + stack_offset, false, true),
+                    2 => (aligned_x, y0 - spacing * (count as f64 - order as f64), false, false),
+                    _ => (aligned_x, y1 + spacing * (order as f64 + 1.0), false, false),
+                };
+                let position = Point::new(x, y);
+                if let Some(placement) = component
+                    .property_placements
+                    .iter_mut()
+                    .find(|placement| placement.name == *name)
+                {
+                    if placement.position != position
+                        || placement.rotation != 0.0
+                        || placement.justify_left != justify_left
+                        || placement.justify_right != justify_right
+                    {
+                        placement.position = position;
+                        placement.rotation = 0.0;
+                        placement.justify_left = justify_left;
+                        placement.justify_right = justify_right;
+                        placement.justify_top = false;
+                        placement.justify_bottom = false;
+                        changed = true;
+                    }
+                } else {
+                    component.property_placements.push(
+                        core::component::ComponentPropertyPlacement {
+                            name: name.clone(),
+                            position,
+                            rotation: 0.0,
+                            justify_left,
+                            justify_right,
+                            ..Default::default()
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
     }
 
     /// Select a root-sheet label by stable ID without changing document data.
@@ -5462,5 +5623,54 @@ mod tests {
         assert_eq!(wire_bounds, [30.0, 50.0, 40.0, 50.0]);
         assert!(document.zoom_to_selection());
         assert_eq!(document.view().center, Some([35.0, 50.0]));
+    }
+
+    #[test]
+    fn autoplace_selected_fields_moves_fields_in_one_undo_step() {
+        let mut document = SchematicDocument::demo();
+        let component_id = document.data().components[0].id;
+        assert!(document.select_component(component_id));
+        assert!(
+            document
+                .set_selected_component_field_style(
+                    "Reference",
+                    None,
+                    Some(Point::new(0.0, 0.0)),
+                    None,
+                    None,
+                )
+                .expect("move field away")
+        );
+        let undo_before = document.undo_len();
+        assert!(document.autoplace_selected_fields().expect("autoplace"));
+        let reference = document.data().components[0]
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("reference placement");
+        assert_ne!(reference.position, Point::new(0.0, 0.0));
+        assert_eq!(document.undo_len(), undo_before + 1);
+        assert!(document.undo());
+        let reverted = document.data().components[0]
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("reference placement");
+        assert_eq!(reverted.position, Point::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn sheet_navigation_steps_without_wrapping() {
+        let mut document = SchematicDocument::empty();
+        let child = document
+            .create_sheet("Child", None, Point::new(60.0, 60.0), Point::new(30.0, 20.0))
+            .expect("child sheet");
+        let root = document.root_sheet().expect("root").id;
+        assert!(!document.navigate_previous_sheet());
+        assert!(document.navigate_next_sheet());
+        assert_eq!(document.active_sheet_id(), Some(child));
+        assert!(!document.navigate_next_sheet());
+        assert!(document.navigate_previous_sheet());
+        assert_eq!(document.active_sheet_id(), Some(root));
     }
 }

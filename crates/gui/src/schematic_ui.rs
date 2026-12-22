@@ -228,13 +228,13 @@ define_schematic_actions! {
     Plot => ("Plot...", None, None, Plot, false),
     Paste => ("Paste", Some("Paste item(s) from clipboard"), Some("Ctrl+V"), Paste, true),
     Undo => ("Undo", None, Some("Ctrl+Z"), Undo, true),
-    Redo => ("Redo", None, Some("Ctrl+Shift+Z"), Redo, true),
+    Redo => ("Redo", None, Some("Ctrl+Y"), Redo, true),
     Find => ("Find", None, Some("Ctrl+F"), Find, true),
     FindAndReplace => ("Find and Replace", None, Some("Ctrl+Alt+F"), FindReplace, true),
-    Refresh => ("Refresh", None, Some("Ctrl+R"), Refresh, true),
-    ZoomIn => ("Zoom In", None, None, ZoomIn, true),
-    ZoomOut => ("Zoom Out", None, None, ZoomOut, true),
-    ZoomToFit => ("Zoom to Fit", Some("Zoom to worksheet area if exists or edited object"), Some("Ctrl+0"), ZoomFitInPage, true),
+    Refresh => ("Refresh", None, Some("F5"), Refresh, true),
+    ZoomIn => ("Zoom In at Cursor", None, Some("F1"), ZoomIn, true),
+    ZoomOut => ("Zoom Out at Cursor", None, Some("F2"), ZoomOut, true),
+    ZoomToFit => ("Zoom to Fit", Some("Zoom to worksheet area if exists or edited object"), Some("Home"), ZoomFitInPage, true),
     ZoomToAllObjects => ("Zoom to All Objects", Some("Zoom to all objects on screen"), Some("Ctrl+Home"), ZoomFitToObjects, true),
     ZoomToSelectionArea => ("Zoom to Selection Area", Some("Zoom to an area selection created by a mouse drag"), Some("Ctrl+F5"), ZoomArea, false),
     NavigateBack => ("Navigate Back", Some("Move backward in sheet navigation history"), Some("Alt+Left"), Left, true),
@@ -313,6 +313,24 @@ define_schematic_actions! {
 
     // Existing native operations needed for correct non-toolbar shortcuts.
     EditValue => ("Edit Value...", None, Some("V"), EditValue, true),
+    EditProperties => ("Properties...", None, Some("E"), Tools, true),
+    EditReference => ("Edit Reference Designator...", None, Some("U"), EditValue, true),
+    EditFootprint => ("Edit Footprint...", None, Some("F"), EditValue, true),
+    AutoplaceFields => ("Autoplace Fields", Some("Runs the automatic placement algorithm on the symbol's (or sheet's) fields"), Some("O"), Tools, true),
+    ToggleUnits => ("Switch units", Some("Switch between imperial and metric units"), Some("Ctrl+U"), UnitMillimeter, true),
+    ResetLocalCoordinates => ("Reset Local Coordinates", None, Some("Space"), Cursor, true),
+    HighlightNet => ("Highlight Net", Some("Highlight net under cursor"), Some("`"), NetHighlight, true),
+    ClearHighlight => ("Clear Net Highlighting", Some("Clear any existing net highlighting"), Some("~"), NetHighlight, true),
+    LeaveSheet => ("Leave Sheet", Some("Display the parent sheet in the schematic editor"), Some("Alt+Backspace"), Up, true),
+    PreviousSheet => ("Previous Sheet", Some("Move to previous sheet by number"), Some("PgUp"), Left, true),
+    NextSheet => ("Next Sheet", Some("Move to next sheet by number"), Some("PgDn"), Right, true),
+    FindNext => ("Find Next", None, Some("F3"), Find, true),
+    FindPrevious => ("Find Previous", None, Some("Shift+F3"), Find, true),
+    CenterOnCursor => ("Center on Cursor", None, Some("F4"), Cursor, true),
+    GridNext => ("Switch to Next Grid", None, Some("N"), Grid, true),
+    GridPrev => ("Switch to Previous Grid", None, Some("Shift+N"), Grid, true),
+    Move => ("Move", None, Some("M"), Tools, true),
+    Drag => ("Drag", Some("Move items while keeping their connections"), Some("G"), Tools, true),
     Finish => ("Finish", Some("Finish current tool"), Some("End"), Finish, true),
 }
 
@@ -332,14 +350,6 @@ pub(crate) enum ToolbarControl {
 }
 
 impl ToolbarControl {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::CurrentVariant => "Current variant",
-            Self::IpcScripting => "IPC/Scripting",
-            Self::OverrideLocks => "Override locks",
-        }
-    }
-
     /// These project/plugin/locking controls are not implemented in the first port.
     #[allow(dead_code)]
     pub(crate) const fn is_supported(self) -> bool {
@@ -586,17 +596,30 @@ mod tests {
             (A::PlaceGlobalLabels, "Ctrl+L"),
             (A::EditValue, "V"),
             (A::Finish, "End"),
-            (A::Redo, "Ctrl+Shift+Z"),
-            (A::Refresh, "Ctrl+R"),
-            (A::ZoomToFit, "Ctrl+0"),
+            (A::Redo, "Ctrl+Y"),
+            (A::Refresh, "F5"),
+            (A::ZoomToFit, "Home"),
+            (A::ZoomIn, "F1"),
+            (A::ZoomOut, "F2"),
             (A::HierarchyNavigator, "Ctrl+H"),
+            (A::EditProperties, "E"),
+            (A::EditReference, "U"),
+            (A::EditFootprint, "F"),
+            (A::AutoplaceFields, "O"),
+            (A::ToggleUnits, "Ctrl+U"),
+            (A::HighlightNet, "`"),
+            (A::ClearHighlight, "~"),
+            (A::LeaveSheet, "Alt+Backspace"),
+            (A::PreviousSheet, "PgUp"),
+            (A::NextSheet, "PgDn"),
+            (A::FindNext, "F3"),
+            (A::FindPrevious, "Shift+F3"),
+            (A::CenterOnCursor, "F4"),
         ] {
             assert_eq!(action.metadata().active_shortcut(), Some(shortcut));
         }
         assert_eq!(A::RectangleSelection.metadata().native_shortcut, None);
         assert_eq!(A::RectangleSelection.metadata().active_shortcut(), None);
-        assert_eq!(A::ZoomIn.metadata().native_shortcut, None);
-        assert_eq!(A::ZoomOut.metadata().native_shortcut, None);
     }
 
     #[test]

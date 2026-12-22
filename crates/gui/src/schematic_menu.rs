@@ -241,15 +241,19 @@ impl SchematicMenuCommand {
                 | Self::Quit
                 | Self::Cut
                 | Self::Copy
+                | Self::CopyAsText
                 | Self::SelectAll
                 | Self::Delete
                 | Self::UnselectAll
                 | Self::ZoomToSelectedObjects
+                | Self::PreviousSheet
+                | Self::NextSheet
                 | Self::SwitchToProjectManager
                 | Self::ExportNetlist
                 | Self::ShowHiddenFields
                 | Self::ShowErcErrors
                 | Self::ShowErcWarnings
+                | Self::ListHotkeys
                 | Self::About
         )
     }
