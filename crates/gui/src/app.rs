@@ -1,6 +1,6 @@
 //! Application state and the `eframe` window adapter for KaiCad Studio.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use core::Point;
@@ -24,12 +24,15 @@ use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
 use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
 use crate::schematic::{
-    NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicSearchKind,
-    SchematicSelection, SchematicSelectionMode, SchematicTool, SchematicTransform, WireClick,
-    WireLineMode, arc_polyline, resolve_schematic_symbol, schematic_symbol_bounds,
-    symbol_graphic_applies, symbol_pin_applies,
+    AnnotationMode, AnnotationNumbering, AnnotationOptions, AnnotationScope, AnnotationSortOrder,
+    NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError,
+    SchematicSearchKind, SchematicSelection, SchematicSelectionMode, SchematicTool,
+    SchematicTransform, WireClick, WireLineMode, arc_polyline, resolve_schematic_symbol,
+    schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
 };
-use crate::schematic_library::{CatalogEntry, SymbolCatalog};
+use crate::schematic_library::{
+    CatalogEntry, SymbolCatalog, compare_symbol_with_library, resolve_library_uri,
+};
 use crate::schematic_menu::{MENUS, MenuEntry, SchematicMenuCommand, SchematicPanel};
 use crate::schematic_ui::{SchematicAction, SchematicAssets};
 use crate::theme;
@@ -1096,6 +1099,96 @@ struct SymbolChooserState {
     body_style: u32,
 }
 
+/// One editable row in the Symbol Library Table window.
+#[derive(Debug, Clone)]
+struct SymbolLibraryRow {
+    enabled: bool,
+    nickname: String,
+    library_type: String,
+    uri: String,
+    options: String,
+    description: String,
+    preserved: Vec<String>,
+}
+
+/// State for Preferences → Manage Symbol Libraries.
+#[derive(Debug, Clone)]
+struct SymbolLibraryManagerState {
+    base: PathBuf,
+    version: Option<String>,
+    preserved: Vec<String>,
+    rows: Vec<SymbolLibraryRow>,
+    selected: Option<usize>,
+    error: Option<String>,
+}
+
+impl SymbolLibraryManagerState {
+    fn add_row(&mut self) {
+        self.rows.push(SymbolLibraryRow {
+            enabled: true,
+            nickname: String::new(),
+            library_type: "KiCad".to_string(),
+            uri: String::new(),
+            options: String::new(),
+            description: String::new(),
+            preserved: Vec::new(),
+        });
+        self.selected = Some(self.rows.len() - 1);
+        self.error = None;
+    }
+
+    fn move_up(&mut self) {
+        if let Some(index) = self.selected
+            && index > 0
+            && index < self.rows.len()
+        {
+            self.rows.swap(index, index - 1);
+            self.selected = Some(index - 1);
+        }
+    }
+
+    fn move_down(&mut self) {
+        if let Some(index) = self.selected
+            && index + 1 < self.rows.len()
+        {
+            self.rows.swap(index, index + 1);
+            self.selected = Some(index + 1);
+        }
+    }
+
+    fn remove_selected(&mut self) {
+        if let Some(index) = self.selected
+            && index < self.rows.len()
+        {
+            self.rows.remove(index);
+            self.selected =
+                if self.rows.is_empty() { None } else { Some(index.min(self.rows.len() - 1)) };
+        }
+    }
+}
+
+/// State for Inspect → Compare Symbol with Library.
+#[derive(Debug, Clone)]
+struct SymbolCompareState {
+    component: Uuid,
+    lines: Vec<String>,
+}
+
+/// One library-link group in the Bulk Edit Symbol Library Links window.
+#[derive(Debug, Clone)]
+struct BulkLinkRow {
+    old_link: String,
+    new_link: String,
+    count: usize,
+}
+
+/// State for Tools → Bulk Edit Symbol Library Links.
+#[derive(Debug, Clone)]
+struct BulkLinksState {
+    rows: Vec<BulkLinkRow>,
+    error: Option<String>,
+}
+
 /// Native KaiCad Studio window.
 pub struct StudioApp {
     state: StudioState,
@@ -1190,6 +1283,21 @@ pub struct StudioApp {
     increment_all_sheets: bool,
     find_replace_open: bool,
     replace_input: String,
+    symbol_library_manager: Option<SymbolLibraryManagerState>,
+    show_update_symbols: bool,
+    update_symbols_selected_only: bool,
+    update_symbols_value: bool,
+    update_symbols_footprint: bool,
+    update_symbols_messages: Vec<String>,
+    symbol_compare: Option<SymbolCompareState>,
+    bulk_links: Option<BulkLinksState>,
+    show_annotate_schematic: bool,
+    annotation_scope: AnnotationScope,
+    annotation_sort_order: AnnotationSortOrder,
+    annotation_mode: AnnotationMode,
+    annotation_numbering: AnnotationNumbering,
+    annotation_start_number: u32,
+    annotation_messages: Vec<String>,
 }
 
 impl StudioApp {
@@ -1309,6 +1417,21 @@ impl StudioApp {
             increment_all_sheets: false,
             find_replace_open: false,
             replace_input: String::new(),
+            symbol_library_manager: None,
+            show_update_symbols: false,
+            update_symbols_selected_only: false,
+            update_symbols_value: true,
+            update_symbols_footprint: true,
+            update_symbols_messages: Vec::new(),
+            symbol_compare: None,
+            bulk_links: None,
+            show_annotate_schematic: false,
+            annotation_scope: AnnotationScope::EntireSchematic,
+            annotation_sort_order: AnnotationSortOrder::XPosition,
+            annotation_mode: AnnotationMode::KeepExisting,
+            annotation_numbering: AnnotationNumbering::FirstFreeAfterStart,
+            annotation_start_number: 0,
+            annotation_messages: Vec::new(),
         };
         app.refresh_schematic_catalog();
         app.sync_board_workspace();
@@ -1422,6 +1545,42 @@ impl StudioApp {
             self.schematic_dock_width =
                 (width as f32).clamp(SCHEMATIC_DOCK_MIN_WIDTH, SCHEMATIC_DOCK_MAX_WIDTH);
         }
+        if let Some(scope) = settings.get("annotation_scope").and_then(serde_json::Value::as_str) {
+            self.annotation_scope = match scope {
+                "current_sheet" => AnnotationScope::CurrentSheet,
+                "selected" => AnnotationScope::SelectedItems,
+                _ => AnnotationScope::EntireSchematic,
+            };
+        }
+        if let Some(order) = settings.get("annotation_sort").and_then(serde_json::Value::as_str) {
+            self.annotation_sort_order = if order == "y" {
+                AnnotationSortOrder::YPosition
+            } else {
+                AnnotationSortOrder::XPosition
+            };
+        }
+        if let Some(mode) = settings.get("annotation_mode").and_then(serde_json::Value::as_str) {
+            self.annotation_mode = if mode == "reset" {
+                AnnotationMode::ResetExisting
+            } else {
+                AnnotationMode::KeepExisting
+            };
+        }
+        if let Some(numbering) =
+            settings.get("annotation_numbering").and_then(serde_json::Value::as_str)
+        {
+            self.annotation_numbering = match numbering {
+                "sheet100" => AnnotationNumbering::FirstFreeAfterSheet100,
+                "sheet1000" => AnnotationNumbering::FirstFreeAfterSheet1000,
+                _ => AnnotationNumbering::FirstFreeAfterStart,
+            };
+        }
+        if let Some(start) =
+            settings.get("annotation_start_number").and_then(serde_json::Value::as_u64)
+            && let Ok(value) = u32::try_from(start)
+        {
+            self.annotation_start_number = value;
+        }
     }
 
     /// Persist display settings under the `kaicad` key of the project JSON.
@@ -1452,6 +1611,25 @@ impl StudioApp {
             "show_search": self.show_search,
             "schematic_grid_mm": self.schematic_grid.pitch_mm(),
             "schematic_dock_width": f64::from(self.schematic_dock_width),
+            "annotation_scope": match self.annotation_scope {
+                AnnotationScope::EntireSchematic => "entire",
+                AnnotationScope::CurrentSheet => "current_sheet",
+                AnnotationScope::SelectedItems => "selected",
+            },
+            "annotation_sort": match self.annotation_sort_order {
+                AnnotationSortOrder::XPosition => "x",
+                AnnotationSortOrder::YPosition => "y",
+            },
+            "annotation_mode": match self.annotation_mode {
+                AnnotationMode::KeepExisting => "keep",
+                AnnotationMode::ResetExisting => "reset",
+            },
+            "annotation_numbering": match self.annotation_numbering {
+                AnnotationNumbering::FirstFreeAfterStart => "start",
+                AnnotationNumbering::FirstFreeAfterSheet100 => "sheet100",
+                AnnotationNumbering::FirstFreeAfterSheet1000 => "sheet1000",
+            },
+            "annotation_start_number": self.annotation_start_number,
         });
         if let Some(object) = project.value.as_object_mut() {
             object.insert("kaicad".to_string(), settings.clone());
@@ -1495,23 +1673,29 @@ impl StudioApp {
         }
     }
 
-    /// Resolve the symbol catalog for the current schematic or project folder.
-    fn refresh_schematic_catalog(&mut self) {
-        let base = self
-            .schematic
+    /// Base directory for project or schematic local files such as `sym-lib-table`.
+    fn project_base_dir(&self) -> PathBuf {
+        self.schematic
             .as_ref()
             .and_then(SchematicDocument::path)
             .and_then(Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .or_else(|| {
                 self.loaded_project
                     .as_ref()
                     .and_then(|bundle| bundle.project_path.as_deref())
                     .and_then(Path::parent)
+                    .filter(|parent| !parent.as_os_str().is_empty())
                     .map(Path::to_path_buf)
             })
             .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Resolve the symbol catalog for the current schematic or project folder.
+    fn refresh_schematic_catalog(&mut self) {
+        let base = self.project_base_dir();
         let table =
             self.loaded_project.as_ref().and_then(|bundle| bundle.symbol_library_table.as_ref());
         self.schematic_catalog = SymbolCatalog::load(&base, table);
@@ -1709,6 +1893,13 @@ impl StudioApp {
         self.file_dialog = None;
         self.picker_request = None;
         self.pending_after_save = None;
+        self.symbol_library_manager = None;
+        self.show_update_symbols = false;
+        self.update_symbols_messages.clear();
+        self.symbol_compare = None;
+        self.bulk_links = None;
+        self.show_annotate_schematic = false;
+        self.annotation_messages.clear();
         self.launcher_notice = Notice::info("Project closed.");
         self.schematic_notice = Notice::info("Project closed.");
         self.refresh_schematic_catalog();
@@ -1723,14 +1914,24 @@ impl StudioApp {
             LauncherAction::OpenTreeEntry(path, kind) => match kind {
                 ProjectTreeEntryKind::Schematic => self.open_schematic(path),
                 ProjectTreeEntryKind::Board => self.open_board(path),
-                ProjectTreeEntryKind::SymbolLibraryTable
-                | ProjectTreeEntryKind::FootprintLibraryTable => {
+                ProjectTreeEntryKind::SymbolLibraryTable => {
+                    self.open_symbol_library_manager();
+                    if self.symbol_library_manager.is_some() {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.launcher_notice =
+                            Notice::info(format!("Opened symbol library table {name}."));
+                    }
+                }
+                ProjectTreeEntryKind::FootprintLibraryTable => {
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string());
                     self.launcher_notice = Notice::info(format!(
-                        "Loaded library table {name}. Library table editing is not implemented in KaiCad."
+                        "Loaded library table {name}. Footprint library table editing is not implemented in KaiCad."
                     ));
                 }
                 ProjectTreeEntryKind::Project => {}
@@ -2433,7 +2634,12 @@ impl StudioApp {
             || self.show_preferences
             || self.show_schematic_setup
             || self.show_bus_syntax_help
-            || self.show_increment_annotations;
+            || self.show_increment_annotations
+            || self.symbol_library_manager.is_some()
+            || self.show_update_symbols
+            || self.symbol_compare.is_some()
+            || self.bulk_links.is_some()
+            || self.show_annotate_schematic;
         if self.mode == StudioMode::Schematic
             && !typing
             && self.file_dialog.is_none()
@@ -3259,16 +3465,72 @@ impl StudioApp {
         self.schematic_notice = Notice::info(format!("Line mode: {}.", mode.label()));
     }
 
-    fn annotate_schematic(&mut self) {
-        let result = self.schematic.as_mut().map(SchematicDocument::annotate);
-        self.schematic_notice = match result {
-            Some(Ok(0)) => Notice::info("No unannotated or duplicate references found."),
-            Some(Ok(count)) => Notice::info(format!("Annotated {count} reference(s).")),
-            Some(Err(error)) => Notice::error(error.to_string()),
-            None => Notice::error("No schematic is open."),
+    fn open_annotate_dialog(&mut self) {
+        if self.schematic.is_none() {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        }
+        self.annotation_messages.clear();
+        self.show_annotate_schematic = true;
+    }
+
+    fn annotation_options(&self) -> AnnotationOptions {
+        AnnotationOptions {
+            scope: self.annotation_scope,
+            sort_order: self.annotation_sort_order,
+            mode: self.annotation_mode,
+            numbering: self.annotation_numbering,
+            start_number: self.annotation_start_number,
+        }
+    }
+
+    fn apply_annotation_dialog(&mut self) {
+        let options = self.annotation_options();
+        let result =
+            self.schematic.as_mut().map(|document| document.annotate_with_options(options));
+        let (message, kind) = match result {
+            Some(Ok(0)) => {
+                ("No unannotated or duplicate references found.".to_string(), NoticeKind::Info)
+            }
+            Some(Ok(count)) => (format!("Annotated {count} reference(s)."), NoticeKind::Info),
+            Some(Err(SchematicEditError::NoSelection)) => {
+                ("Select one or more symbols to annotate.".to_string(), NoticeKind::Error)
+            }
+            Some(Err(error)) => (error.to_string(), NoticeKind::Error),
+            None => ("No schematic is open.".to_string(), NoticeKind::Error),
         };
-        self.schematic_property_component = None;
-        self.sync_schematic_property_editor();
+        self.annotation_messages.clear();
+        self.annotation_messages.push(message.clone());
+        self.schematic_notice = Notice { text: message, kind };
+        if kind == NoticeKind::Info {
+            self.schematic_erc = None;
+            self.selected_erc_marker = None;
+            self.schematic_property_component = None;
+            self.sync_schematic_property_editor();
+        }
+    }
+
+    fn clear_annotation_dialog(&mut self) {
+        let scope = self.annotation_scope;
+        let result = self.schematic.as_mut().map(|document| document.clear_annotation(scope));
+        let (message, kind) = match result {
+            Some(Ok(0)) => ("No annotated references to clear.".to_string(), NoticeKind::Info),
+            Some(Ok(count)) => (format!("Cleared {count} reference(s)."), NoticeKind::Info),
+            Some(Err(SchematicEditError::NoSelection)) => {
+                ("Select one or more symbols to clear.".to_string(), NoticeKind::Error)
+            }
+            Some(Err(error)) => (error.to_string(), NoticeKind::Error),
+            None => ("No schematic is open.".to_string(), NoticeKind::Error),
+        };
+        self.annotation_messages.clear();
+        self.annotation_messages.push(message.clone());
+        self.schematic_notice = Notice { text: message, kind };
+        if kind == NoticeKind::Info {
+            self.schematic_erc = None;
+            self.selected_erc_marker = None;
+            self.schematic_property_component = None;
+            self.sync_schematic_property_editor();
+        }
     }
 
     fn set_schematic_tool(&mut self, tool: SchematicTool) {
@@ -3980,6 +4242,10 @@ impl StudioApp {
                     .position(|sheet| Some(sheet.id) == active)
                     .is_some_and(|index| index + 1 < document.data().sheets.len())
             }),
+            SchematicMenuCommand::CompareSymbolWithLibrary => self
+                .schematic
+                .as_ref()
+                .is_some_and(|document| document.selected_component().is_some()),
             _ => true,
         }
     }
@@ -4168,6 +4434,10 @@ impl StudioApp {
                 self.increment_all_sheets = false;
                 self.show_increment_annotations = true;
             }
+            SchematicMenuCommand::CompareSymbolWithLibrary => self.open_symbol_compare(),
+            SchematicMenuCommand::UpdateSymbolsFromLibrary => self.open_update_symbols_dialog(),
+            SchematicMenuCommand::BulkEditSymbolLibraryLinks => self.open_bulk_edit_links(),
+            SchematicMenuCommand::ManageSymbolLibraries => self.open_symbol_library_manager(),
             SchematicMenuCommand::Preferences => self.show_preferences = true,
             SchematicMenuCommand::Help => {
                 self.open_help_link(ctx, "KiCad schematic documentation", KICAD_SCHEMATIC_DOCS_URL)
@@ -4668,7 +4938,7 @@ impl StudioApp {
             SchematicAction::LineModeFree => self.set_schematic_line_mode(WireLineMode::Free),
             SchematicAction::LineMode90 => self.set_schematic_line_mode(WireLineMode::Orthogonal),
             SchematicAction::LineMode45 => self.set_schematic_line_mode(WireLineMode::Diagonal45),
-            SchematicAction::AnnotateSchematic => self.annotate_schematic(),
+            SchematicAction::AnnotateSchematic => self.open_annotate_dialog(),
             SchematicAction::ShowGrid => {
                 self.grid.visible = !self.grid.visible;
                 self.persist_project_display_settings();
@@ -8389,6 +8659,796 @@ impl StudioApp {
         }
     }
 
+    fn symbol_library_row_status(row: &SymbolLibraryRow, base: &Path) -> String {
+        if !row.enabled {
+            return "Disabled".to_string();
+        }
+        let uri = row.uri.trim();
+        if uri.is_empty() {
+            return "Missing library path".to_string();
+        }
+        let nickname = row.nickname.trim();
+        let mut path = resolve_library_uri(uri, base);
+        if path.is_dir() {
+            path = path.join(format!("{nickname}.kicad_sym"));
+        }
+        if path.is_file() { "OK".to_string() } else { format!("Not found: {}", path.display()) }
+    }
+
+    fn open_symbol_library_manager(&mut self) {
+        let base = self.project_base_dir();
+        let table = match self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.symbol_library_table.clone())
+        {
+            Some(table) => table,
+            None => {
+                let path = base.join(kicad_parser::LibraryTableKind::Symbol.file_name());
+                if path.is_file() {
+                    match kicad_parser::LibraryTable::load(&path) {
+                        Ok(table) => table,
+                        Err(error) => {
+                            self.schematic_notice = Notice::error(format!(
+                                "Could not read {}: {error}",
+                                path.display()
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol)
+                }
+            }
+        };
+        let rows = table
+            .libraries
+            .iter()
+            .map(|entry| SymbolLibraryRow {
+                enabled: !entry.disabled,
+                nickname: entry.name.clone(),
+                library_type: entry.library_type.clone(),
+                uri: entry.uri.clone(),
+                options: entry.options.clone(),
+                description: entry.description.clone(),
+                preserved: entry.preserved.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.symbol_library_manager = Some(SymbolLibraryManagerState {
+            base,
+            version: table.version,
+            preserved: table.preserved,
+            rows,
+            selected: None,
+            error: None,
+        });
+    }
+
+    fn set_symbol_library_error(&mut self, message: String) {
+        if let Some(state) = self.symbol_library_manager.as_mut() {
+            state.error = Some(message);
+        }
+    }
+
+    fn save_symbol_library_manager(&mut self) {
+        let Some(state) = self.symbol_library_manager.clone() else {
+            return;
+        };
+        let mut libraries = Vec::with_capacity(state.rows.len());
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (index, row) in state.rows.iter().enumerate() {
+            let nickname = row.nickname.trim().to_string();
+            let uri = row.uri.trim().to_string();
+            if nickname.is_empty() {
+                self.set_symbol_library_error(format!(
+                    "Row {}: enter a library nickname.",
+                    index + 1
+                ));
+                return;
+            }
+            if !seen.insert(nickname.clone()) {
+                self.set_symbol_library_error(format!("Duplicate library nickname '{nickname}'."));
+                return;
+            }
+            if uri.is_empty() {
+                self.set_symbol_library_error(format!("Library '{nickname}' has no path."));
+                return;
+            }
+            let library_type = if row.library_type.trim().is_empty() {
+                "KiCad".to_string()
+            } else {
+                row.library_type.trim().to_string()
+            };
+            libraries.push(kicad_parser::LibraryEntry {
+                name: nickname,
+                library_type,
+                uri,
+                options: row.options.clone(),
+                description: row.description.clone(),
+                disabled: !row.enabled,
+                preserved: row.preserved.clone(),
+            });
+        }
+        let table = kicad_parser::LibraryTable {
+            kind: kicad_parser::LibraryTableKind::Symbol,
+            version: state.version.clone(),
+            libraries,
+            preserved: state.preserved.clone(),
+        };
+        let path = state.base.join(kicad_parser::LibraryTableKind::Symbol.file_name());
+        if let Err(error) = table.save(&path) {
+            self.set_symbol_library_error(format!("Could not save {}: {error}", path.display()));
+            return;
+        }
+        if let Some(bundle) = self.loaded_project.as_mut() {
+            bundle.symbol_library_table = Some(table);
+            bundle.symbol_library_table_path = Some(path.clone());
+        }
+        if let Some(bundle) = self.loaded_project.as_ref() {
+            self.project_tree = Some(ProjectTree::from_bundle(bundle));
+        }
+        self.refresh_schematic_catalog();
+        self.symbol_library_manager = None;
+        self.schematic_notice =
+            Notice::info(format!("Saved symbol library table to {}.", path.display()));
+    }
+
+    fn symbol_library_manager_window(&mut self, ctx: &egui::Context) {
+        let Some(mut next) = self.symbol_library_manager.take() else {
+            return;
+        };
+        let base = next.base.clone();
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("Symbol Library Table")
+            .id(egui::Id::new("kaicad-symbol-library-manager"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(920.0)
+            .default_height(460.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.heading("Project Specific Libraries");
+                ui.label(format!(
+                    "Editing project symbol library table at {}",
+                    base.join("sym-lib-table").display()
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Add Library").clicked() {
+                        next.add_row();
+                    }
+                    let has_selection = next.selected.is_some_and(|index| index < next.rows.len());
+                    if ui.add_enabled(has_selection, egui::Button::new("Move Up")).clicked() {
+                        next.move_up();
+                    }
+                    let can_move_down =
+                        next.selected.is_some_and(|index| index + 1 < next.rows.len());
+                    if ui.add_enabled(can_move_down, egui::Button::new("Move Down")).clicked() {
+                        next.move_down();
+                    }
+                    if ui.add_enabled(has_selection, egui::Button::new("Remove Library")).clicked()
+                    {
+                        next.remove_selected();
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::both().auto_shrink([false, false]).max_height(260.0).show(
+                    ui,
+                    |ui| {
+                        egui::Grid::new("kaicad-symbol-library-grid")
+                            .striped(true)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                for header in [
+                                    "#",
+                                    "Enabled",
+                                    "Nickname",
+                                    "Library Path",
+                                    "Type",
+                                    "Options",
+                                    "Description",
+                                    "Status",
+                                ] {
+                                    ui.label(RichText::new(header).strong());
+                                }
+                                ui.end_row();
+                                let row_count = next.rows.len();
+                                for index in 0..row_count {
+                                    let selected = next.selected == Some(index);
+                                    if ui
+                                        .selectable_label(selected, format!("{}", index + 1))
+                                        .clicked()
+                                    {
+                                        next.selected = Some(index);
+                                    }
+                                    let row = &mut next.rows[index];
+                                    ui.checkbox(&mut row.enabled, "");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.nickname)
+                                            .desired_width(110.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.uri)
+                                            .desired_width(230.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.library_type)
+                                            .desired_width(70.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.options)
+                                            .desired_width(70.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.description)
+                                            .desired_width(150.0),
+                                    );
+                                    let status = Self::symbol_library_row_status(row, &base);
+                                    ui.label(status);
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+                ui.separator();
+                ui.label(RichText::new("Available path substitutions:").strong());
+                ui.horizontal(|ui| {
+                    ui.label("${KIPRJMOD}");
+                    ui.label(base.display().to_string());
+                });
+                if let Some(error) = &next.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            next.error = None;
+            self.symbol_library_manager = Some(next);
+            self.save_symbol_library_manager();
+        } else if cancel || !open {
+            self.symbol_library_manager = None;
+        } else {
+            self.symbol_library_manager = Some(next);
+        }
+    }
+
+    fn open_update_symbols_dialog(&mut self) {
+        if self.schematic.is_none() {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        }
+        self.refresh_schematic_catalog();
+        self.update_symbols_selected_only = false;
+        self.update_symbols_value = true;
+        self.update_symbols_footprint = true;
+        self.update_symbols_messages.clear();
+        self.show_update_symbols = true;
+    }
+
+    fn apply_update_symbols(&mut self) {
+        let selected_only = self.update_symbols_selected_only;
+        let update_value = self.update_symbols_value;
+        let update_footprint = self.update_symbols_footprint;
+        let catalog = self.schematic_catalog.clone();
+        let result = self.schematic.as_mut().map(|document| {
+            document.update_symbols_from_catalog(
+                &catalog,
+                selected_only,
+                update_value,
+                update_footprint,
+            )
+        });
+        self.update_symbols_messages.clear();
+        let (message, kind) = match result {
+            Some(Ok(report)) => {
+                if report.updated > 0 {
+                    self.schematic_erc = None;
+                    self.selected_erc_marker = None;
+                    self.clear_schematic_property_editor();
+                    self.sync_schematic_property_editor();
+                }
+                if !report.missing.is_empty() {
+                    (
+                        format!("Not found in library: {}.", report.missing.join(", ")),
+                        NoticeKind::Error,
+                    )
+                } else if report.updated > 0 {
+                    (
+                        format!(
+                            "Updated {} component(s) from library ({} embedded symbol(s)).",
+                            report.updated, report.symbols
+                        ),
+                        NoticeKind::Info,
+                    )
+                } else {
+                    ("No symbol differences found.".to_string(), NoticeKind::Info)
+                }
+            }
+            Some(Err(SchematicEditError::NoSelection)) => {
+                ("Select one or more symbols to update.".to_string(), NoticeKind::Error)
+            }
+            Some(Err(error)) => (error.to_string(), NoticeKind::Error),
+            None => ("No schematic is open.".to_string(), NoticeKind::Error),
+        };
+        self.update_symbols_messages.push(message.clone());
+        self.schematic_notice = Notice { text: message, kind };
+    }
+
+    fn update_symbols_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update_symbols {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut update = false;
+        egui::Window::new("Update Symbols from Library")
+            .id(egui::Id::new("kaicad-update-symbols-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Update symbols that match the project symbol libraries.");
+                ui.separator();
+                ui.radio_value(&mut self.update_symbols_selected_only, false, "Update all symbols");
+                ui.radio_value(
+                    &mut self.update_symbols_selected_only,
+                    true,
+                    "Update selected symbols only",
+                );
+                ui.separator();
+                ui.checkbox(&mut self.update_symbols_value, "Update Value field");
+                ui.checkbox(&mut self.update_symbols_footprint, "Update Footprint field");
+                ui.separator();
+                if self.update_symbols_messages.is_empty() {
+                    ui.label(RichText::new("No update messages.").weak().small());
+                } else {
+                    for line in &self.update_symbols_messages {
+                        ui.label(line);
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Update").clicked() {
+                        update = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.show_update_symbols = false;
+            return;
+        }
+        if update {
+            self.apply_update_symbols();
+        }
+    }
+
+    fn symbol_compare_lines(&self, component_id: Uuid) -> Vec<String> {
+        let Some(document) = self.schematic.as_ref() else {
+            return vec!["No schematic is open.".to_string()];
+        };
+        let Some(component) =
+            document.data().components.iter().find(|component| component.id == component_id)
+        else {
+            return vec!["The selected symbol no longer exists.".to_string()];
+        };
+        let embedded = resolve_schematic_symbol(document.data(), component);
+        compare_symbol_with_library(&self.schematic_catalog, component, embedded)
+    }
+
+    fn open_symbol_compare(&mut self) {
+        let Some(component_id) = self
+            .schematic
+            .as_ref()
+            .and_then(|document| document.selected_component())
+            .map(|component| component.id)
+        else {
+            self.schematic_notice = Notice::error("Select a symbol to compare with the library.");
+            return;
+        };
+        self.refresh_schematic_catalog();
+        let lines = self.symbol_compare_lines(component_id);
+        self.symbol_compare = Some(SymbolCompareState { component: component_id, lines });
+    }
+
+    fn update_compared_symbol(&mut self) {
+        let Some(state) = self.symbol_compare.clone() else {
+            return;
+        };
+        let catalog = self.schematic_catalog.clone();
+        let result = self.schematic.as_mut().map(|document| {
+            document.update_component_from_catalog(&catalog, state.component, true, true)
+        });
+        match result {
+            Some(Ok(report)) if !report.missing.is_empty() => {
+                self.schematic_notice =
+                    Notice::error(format!("Not found in library: {}.", report.missing.join(", ")));
+            }
+            Some(Ok(report)) if report.updated > 0 => {
+                self.schematic_erc = None;
+                self.selected_erc_marker = None;
+                self.clear_schematic_property_editor();
+                self.sync_schematic_property_editor();
+                self.schematic_notice = Notice::info("Updated the symbol from the library.");
+            }
+            Some(Ok(_)) => {
+                self.schematic_notice = Notice::info("No symbol differences found.");
+            }
+            Some(Err(error)) => {
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => {
+                self.schematic_notice = Notice::error("No schematic is open.");
+            }
+        }
+        let mut lines = self.symbol_compare_lines(state.component);
+        if lines.is_empty() {
+            lines.push("No relevant differences detected.".to_string());
+        }
+        self.symbol_compare = Some(SymbolCompareState { component: state.component, lines });
+    }
+
+    fn symbol_compare_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.symbol_compare.clone() else {
+            return;
+        };
+        let reference = self
+            .schematic
+            .as_ref()
+            .and_then(|document| {
+                document.data().components.iter().find(|component| component.id == state.component)
+            })
+            .map(|component| (component.reference_designator.clone(), component.library_id.clone()))
+            .unwrap_or_else(|| (String::from("?"), String::new()));
+        let mut open = true;
+        let mut close = false;
+        let mut update = false;
+        egui::Window::new("Compare Symbol with Library")
+            .id(egui::Id::new("kaicad-symbol-compare-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("Symbol: {} ({})", reference.0, reference.1));
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
+                        for line in &state.lines {
+                            ui.label(line);
+                        }
+                    },
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Update Symbol from Library").clicked() {
+                        update = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.symbol_compare = None;
+            return;
+        }
+        if update {
+            self.update_compared_symbol();
+        }
+    }
+
+    fn open_bulk_edit_links(&mut self) {
+        if self.schematic.is_none() {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        }
+        self.refresh_schematic_catalog();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(document) = self.schematic.as_ref() {
+            for component in &document.data().components {
+                let key = if component.library_id.is_empty() {
+                    component.cache_lib_id().to_string()
+                } else {
+                    component.library_id.clone()
+                };
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let rows = counts
+            .into_iter()
+            .map(|(link, count)| BulkLinkRow { new_link: link.clone(), old_link: link, count })
+            .collect();
+        self.bulk_links = Some(BulkLinksState { rows, error: None });
+    }
+
+    fn apply_bulk_edit_links(&mut self) {
+        let Some(state) = self.bulk_links.clone() else {
+            return;
+        };
+        let mut pairs = Vec::new();
+        let mut error = None;
+        for row in &state.rows {
+            let new_link = row.new_link.trim().to_string();
+            if new_link == row.old_link {
+                continue;
+            }
+            if new_link.is_empty() {
+                error = Some(format!("Enter a library link to replace '{}'.", row.old_link));
+                break;
+            }
+            pairs.push((row.old_link.clone(), new_link));
+        }
+        if let Some(message) = error {
+            if let Some(current) = self.bulk_links.as_mut() {
+                current.error = Some(message.clone());
+            }
+            self.schematic_notice = Notice::error(message);
+            return;
+        }
+        if pairs.is_empty() {
+            self.bulk_links = None;
+            self.schematic_notice = Notice::info("No symbol library links changed.");
+            return;
+        }
+        let catalog = self.schematic_catalog.clone();
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.bulk_edit_symbol_links(&catalog, &pairs));
+        match result {
+            Some(Ok(report)) if !report.missing.is_empty() => {
+                let message =
+                    format!("Symbol link not found in libraries: {}.", report.missing.join(", "));
+                if let Some(current) = self.bulk_links.as_mut() {
+                    current.error = Some(message.clone());
+                }
+                self.schematic_notice = Notice::error(message);
+            }
+            Some(Ok(report)) if report.updated > 0 => {
+                self.schematic_erc = None;
+                self.selected_erc_marker = None;
+                self.clear_schematic_property_editor();
+                self.sync_schematic_property_editor();
+                self.bulk_links = None;
+                self.schematic_notice = Notice::info(format!(
+                    "Updated library links on {} component(s).",
+                    report.updated
+                ));
+            }
+            Some(Ok(_)) => {
+                self.bulk_links = None;
+                self.schematic_notice = Notice::info("No symbol library links changed.");
+            }
+            Some(Err(error)) => {
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => {
+                self.schematic_notice = Notice::error("No schematic is open.");
+            }
+        }
+    }
+
+    fn bulk_edit_links_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.bulk_links.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Bulk Edit Symbol Library Links")
+            .id(egui::Id::new("kaicad-bulk-edit-links-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Change the library link for each group of symbols.");
+                ui.separator();
+                if state.rows.is_empty() {
+                    ui.label(RichText::new("No symbols in the schematic.").weak());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("kaicad-bulk-links-grid")
+                                .striped(true)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Current Library Link").strong());
+                                    ui.label(RichText::new("Components").strong());
+                                    ui.label(RichText::new("New Library Link").strong());
+                                    ui.end_row();
+                                    for row in &mut state.rows {
+                                        let current = if row.old_link.is_empty() {
+                                            "(none)"
+                                        } else {
+                                            row.old_link.as_str()
+                                        };
+                                        ui.label(current);
+                                        ui.label(row.count.to_string());
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut row.new_link)
+                                                .hint_text("Library:Symbol")
+                                                .desired_width(180.0),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.bulk_links = None;
+            return;
+        }
+        self.bulk_links = Some(state);
+        if apply {
+            self.apply_bulk_edit_links();
+        }
+    }
+
+    fn annotate_window(&mut self, ctx: &egui::Context) {
+        if !self.show_annotate_schematic {
+            return;
+        }
+        let before = (
+            self.annotation_scope,
+            self.annotation_sort_order,
+            self.annotation_mode,
+            self.annotation_numbering,
+            self.annotation_start_number,
+        );
+        let mut open = true;
+        let mut annotate = false;
+        let mut clear = false;
+        let mut close = false;
+        egui::Window::new("Annotate Schematic")
+            .id(egui::Id::new("kaicad-annotate-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Scope").strong());
+                ui.radio_value(
+                    &mut self.annotation_scope,
+                    AnnotationScope::EntireSchematic,
+                    "Entire schematic",
+                );
+                ui.radio_value(
+                    &mut self.annotation_scope,
+                    AnnotationScope::CurrentSheet,
+                    "Current sheet only",
+                );
+                ui.radio_value(
+                    &mut self.annotation_scope,
+                    AnnotationScope::SelectedItems,
+                    "Selection",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Order").strong());
+                ui.radio_value(
+                    &mut self.annotation_sort_order,
+                    AnnotationSortOrder::XPosition,
+                    "Sort symbols by X position",
+                );
+                ui.radio_value(
+                    &mut self.annotation_sort_order,
+                    AnnotationSortOrder::YPosition,
+                    "Sort symbols by Y position",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Options").strong());
+                ui.radio_value(
+                    &mut self.annotation_mode,
+                    AnnotationMode::KeepExisting,
+                    "Keep existing annotations",
+                );
+                ui.radio_value(
+                    &mut self.annotation_mode,
+                    AnnotationMode::ResetExisting,
+                    "Reset existing annotations",
+                );
+                let mut regroup = false;
+                ui.add_enabled(false, egui::Checkbox::new(&mut regroup, "Regroup symbol units"));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Numbering").strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.annotation_numbering,
+                        AnnotationNumbering::FirstFreeAfterStart,
+                        "Use first free number after:",
+                    );
+                    ui.add(egui::DragValue::new(&mut self.annotation_start_number).range(0..=9999));
+                });
+                ui.radio_value(
+                    &mut self.annotation_numbering,
+                    AnnotationNumbering::FirstFreeAfterSheet100,
+                    "First free after sheet number X 100",
+                );
+                ui.radio_value(
+                    &mut self.annotation_numbering,
+                    AnnotationNumbering::FirstFreeAfterSheet1000,
+                    "First free after sheet number X 1000",
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Reused sheet instances and unit regrouping are not modeled in KaiCad.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.separator();
+                ui.label(RichText::new("Annotation Messages:").strong());
+                if self.annotation_messages.is_empty() {
+                    ui.label(RichText::new("No annotation messages.").weak().small());
+                } else {
+                    for line in &self.annotation_messages {
+                        ui.label(line);
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Clear Annotation").clicked() {
+                        clear = true;
+                    }
+                    if ui.button("Annotate").clicked() {
+                        annotate = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        let after = (
+            self.annotation_scope,
+            self.annotation_sort_order,
+            self.annotation_mode,
+            self.annotation_numbering,
+            self.annotation_start_number,
+        );
+        if after != before {
+            self.persist_project_display_settings();
+        }
+        if !open || close {
+            self.show_annotate_schematic = false;
+            return;
+        }
+        if annotate {
+            self.apply_annotation_dialog();
+        } else if clear {
+            self.clear_annotation_dialog();
+        }
+    }
+
     fn preferences_window(&mut self, ctx: &egui::Context) {
         if self.show_preferences {
             let mut open = true;
@@ -8462,7 +9522,7 @@ impl StudioApp {
         ui.separator();
         ui.label(
             RichText::new(
-                "Annotation styles, ERC rule severities and library tables are not editable here yet.",
+                "Annotation options live in the Annotate Schematic dialog; ERC rule severities and symbol editor settings are not editable here yet.",
             )
             .weak()
             .small(),
@@ -8663,6 +9723,7 @@ impl eframe::App for StudioApp {
                 self.file_dialog_window(ctx);
                 self.dirty_prompt_window(ctx);
                 self.about_window(ctx);
+                self.symbol_library_manager_window(ctx);
                 return;
             }
         }
@@ -8685,6 +9746,11 @@ impl eframe::App for StudioApp {
         self.preferences_window(ctx);
         self.bus_syntax_help_window(ctx);
         self.increment_annotations_window(ctx);
+        self.symbol_library_manager_window(ctx);
+        self.update_symbols_window(ctx);
+        self.symbol_compare_window(ctx);
+        self.bulk_edit_links_window(ctx);
+        self.annotate_window(ctx);
         self.file_dialog_window(ctx);
         self.dirty_prompt_window(ctx);
         self.about_window(ctx);
@@ -12294,6 +13360,9 @@ mod tests {
             .expect("duplicate reference");
         assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
         app.run_schematic_action(SchematicAction::AnnotateSchematic);
+        assert!(app.show_annotate_schematic);
+        app.apply_annotation_dialog();
+        app.show_annotate_schematic = false;
         {
             let document = app.schematic.as_ref().expect("schematic");
             let references: Vec<&str> = document
@@ -13902,5 +14971,519 @@ mod tests {
         app.run_schematic_action(SchematicAction::ShowHiddenPins);
         assert!(!app.show_hidden_pins);
         assert!(app.schematic_notice.text.contains("Hiding hidden symbol pins"));
+    }
+
+    fn write_test_symbol_library(
+        directory: &Path,
+        stem: &str,
+        symbol: &str,
+        value: &str,
+    ) -> PathBuf {
+        std::fs::create_dir_all(directory).expect("library directory");
+        let path = directory.join(format!("{stem}.kicad_sym"));
+        std::fs::write(
+            &path,
+            format!(
+                r##"(kicad_symbol_lib (version 20231120)
+              (symbol "{symbol}" (property "Reference" "R") (property "Value" "{value}") (property "Footprint" "Resistor_SMD:R_0402")
+                (symbol "{symbol}_1_1"
+                  (rectangle (start -1 -2) (end 1 2) (stroke (width 0.2)) (fill (type none)))
+                  (pin passive line (at -3 0 0) (length 2) (name "PIN_A") (number "1"))
+                  (pin passive line (at 3 0 180) (length 2) (name "~") (number "2")))))"##
+            ),
+        )
+        .expect("write symbol library");
+        path
+    }
+
+    fn write_library_project(directory: &Path, libraries: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(directory).expect("project directory");
+        let project_path = directory.join("project.kicad_pro");
+        let root_path = project_path.with_extension("kicad_sch");
+        SchematicDocument::empty().save_path(&root_path).expect("root schematic saves");
+        kicad_parser::ProjectFile::parse(
+            "{\"meta\":{\"filename\":\"project.kicad_pro\",\"version\":1}}",
+        )
+        .expect("valid project")
+        .save(&project_path)
+        .expect("project saves");
+        let mut table = kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol);
+        for (nickname, stem) in libraries {
+            table.libraries.push(kicad_parser::LibraryEntry::new(
+                *nickname,
+                format!("${{KIPRJMOD}}/{stem}.kicad_sym"),
+            ));
+        }
+        table.save(directory.join("sym-lib-table")).expect("symbol table saves");
+        (project_path, root_path)
+    }
+
+    #[test]
+    fn symbol_library_manager_window_edits_project_table_and_refreshes_catalog() {
+        let directory = temp_dir();
+        write_test_symbol_library(&directory, "parts", "R", "R");
+        write_test_symbol_library(&directory, "extra", "C", "C");
+        let (project_path, root_path) = write_library_project(&directory, &[("Parts", "parts")]);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project_path);
+        app.open_schematic(root_path);
+        assert!(app.schematic_catalog.find("Parts:R").is_some());
+        app.run_schematic_menu_command(SchematicMenuCommand::ManageSymbolLibraries, &context);
+        let state = app.symbol_library_manager.as_ref().expect("library manager");
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.rows[0].nickname, "Parts");
+        assert_eq!(StudioApp::symbol_library_row_status(&state.rows[0], &state.base), "OK");
+
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.symbol_library_manager_window(ctx));
+        let output = context.run(input(), |ctx| app.symbol_library_manager_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Symbol Library Table",
+            "Project Specific Libraries",
+            "Add Library",
+            "Move Up",
+            "Move Down",
+            "Remove Library",
+            "Enabled",
+            "Nickname",
+            "Library Path",
+            "Type",
+            "Options",
+            "Description",
+            "Status",
+            "Available path substitutions:",
+            "${KIPRJMOD}",
+            "OK",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing library manager label {label:?} in {texts:?}"
+            );
+        }
+
+        app.symbol_library_manager.as_mut().expect("state").rows[0].nickname.clear();
+        app.save_symbol_library_manager();
+        assert!(
+            app.symbol_library_manager
+                .as_ref()
+                .expect("state")
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("nickname"))
+        );
+        {
+            let state = app.symbol_library_manager.as_mut().expect("state");
+            state.rows[0].nickname = "Parts".to_string();
+            state.add_row();
+            state.rows[1].nickname = "Parts".to_string();
+            state.rows[1].uri = "${KIPRJMOD}/extra.kicad_sym".to_string();
+        }
+        app.save_symbol_library_manager();
+        assert!(
+            app.symbol_library_manager
+                .as_ref()
+                .expect("state")
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Duplicate"))
+        );
+        {
+            let state = app.symbol_library_manager.as_mut().expect("state");
+            state.rows[1].nickname = "Extra".to_string();
+            state.add_row();
+            state.rows[2].nickname = "Temp".to_string();
+            state.rows[2].uri = "${KIPRJMOD}/temp.kicad_sym".to_string();
+            state.move_up();
+            assert_eq!(state.rows[1].nickname, "Temp");
+            assert_eq!(state.rows[2].nickname, "Extra");
+            state.move_down();
+            assert_eq!(state.rows[1].nickname, "Extra");
+            state.remove_selected();
+            assert_eq!(state.rows.len(), 2);
+        }
+        app.save_symbol_library_manager();
+        assert!(app.symbol_library_manager.is_none());
+        assert!(app.schematic_notice.text.contains("Saved symbol library table"));
+        let saved =
+            kicad_parser::LibraryTable::load(directory.join("sym-lib-table")).expect("saved table");
+        assert_eq!(saved.libraries.len(), 2);
+        assert_eq!(saved.libraries[1].name, "Extra");
+        assert!(app.schematic_catalog.find("Extra:C").is_some());
+        let bundle = app.loaded_project.as_ref().expect("bundle");
+        assert_eq!(bundle.symbol_library_table.as_ref().expect("bundle table").libraries.len(), 2);
+        assert!(
+            app.project_tree
+                .as_ref()
+                .expect("tree")
+                .entries
+                .iter()
+                .any(|entry| entry.detail.contains("2 libraries"))
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn update_symbols_compare_and_bulk_links_work_headlessly() {
+        let directory = temp_dir();
+        write_test_symbol_library(&directory, "parts", "R", "R");
+        write_test_symbol_library(&directory, "other", "R", "R_OTHER");
+        let (project_path, root_path) =
+            write_library_project(&directory, &[("Parts", "parts"), ("Other", "other")]);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project_path);
+        app.open_schematic(root_path);
+        assert!(app.place_catalog_symbol_at("Parts:R", Point::new(50.8, 50.8), 1, 1));
+        assert!(app.place_catalog_symbol_at("Parts:R", Point::new(76.2, 50.8), 1, 1));
+        let mut data = app.schematic.as_ref().expect("schematic").data().clone();
+        let first_id = data.components[0].id;
+        for property in &mut data.components[0].properties {
+            if property.name == "Value" {
+                property.value = "OLD".to_string();
+            }
+            if property.name == "Footprint" {
+                property.value = "OLD_FP".to_string();
+            }
+        }
+        if let Some(symbol) = data.symbols.iter_mut().find(|symbol| symbol.name == "Parts:R") {
+            for property in &mut symbol.properties {
+                if property.name == "Value" {
+                    property.value = "OLD".to_string();
+                }
+            }
+            if let Some(pin) = symbol.pins.first_mut() {
+                pin.name = "OLD_PIN".to_string();
+            }
+        }
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.refresh_schematic_catalog();
+        assert!(matches!(
+            app.schematic_catalog.library_availability("Parts:R"),
+            crate::schematic_library::LibraryAvailability::Included
+        ));
+        assert!(app.schematic.as_mut().expect("schematic").select_component(first_id));
+        assert!(app.schematic_menu_command_enabled(SchematicMenuCommand::CompareSymbolWithLibrary));
+        app.run_schematic_menu_command(SchematicMenuCommand::CompareSymbolWithLibrary, &context);
+        let compare = app.symbol_compare.as_ref().expect("compare window");
+        assert!(
+            compare.lines.iter().any(|line| line.contains("Field \"Value\" differs")),
+            "{:?}",
+            compare.lines
+        );
+        assert!(
+            compare.lines.iter().any(|line| line.contains("Pin 1 differs")),
+            "{:?}",
+            compare.lines
+        );
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.symbol_compare_window(ctx));
+        let output = context.run(input(), |ctx| app.symbol_compare_window(ctx));
+        let texts = rendered_text(&output);
+        for label in ["Compare Symbol with Library", "Update Symbol from Library", "Close"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing compare label {label:?} in {texts:?}"
+            );
+        }
+        app.update_compared_symbol();
+        let compare = app.symbol_compare.as_ref().expect("compare window");
+        assert_eq!(compare.lines, ["No relevant differences detected."]);
+        assert!(app.schematic_notice.text.contains("Updated the symbol"));
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            assert_eq!(
+                document.data().components[0]
+                    .properties
+                    .iter()
+                    .find(|property| property.name == "Value")
+                    .map(|property| property.value.as_str()),
+                Some("R")
+            );
+            assert_eq!(
+                document.data().components[0]
+                    .properties
+                    .iter()
+                    .find(|property| property.name == "Footprint")
+                    .map(|property| property.value.as_str()),
+                Some("Resistor_SMD:R_0402")
+            );
+            let embedded = document
+                .data()
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == "Parts:R")
+                .expect("embedded symbol");
+            assert_eq!(embedded.pins[0].name, "PIN_A");
+            let lib_source = document
+                .data()
+                .source
+                .as_ref()
+                .expect("source")
+                .preserved
+                .iter()
+                .find(|node| node.head == "lib_symbols")
+                .expect("lib_symbols node");
+            assert!(lib_source.source.contains("PIN_A"), "{}", lib_source.source);
+            assert!(!lib_source.source.contains("OLD_PIN"));
+        }
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+        app.symbol_compare = None;
+
+        let mut data = app.schematic.as_ref().expect("schematic").data().clone();
+        for property in &mut data.components[0].properties {
+            if property.name == "Value" {
+                property.value = "OLD2".to_string();
+            }
+        }
+        if let Some(symbol) = data.symbols.iter_mut().find(|symbol| symbol.name == "Parts:R") {
+            if let Some(pin) = symbol.pins.first_mut() {
+                pin.name = "OLD_PIN2".to_string();
+            }
+        }
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.run_schematic_menu_command(SchematicMenuCommand::UpdateSymbolsFromLibrary, &context);
+        assert!(app.show_update_symbols);
+        let _ = context.run(input(), |ctx| app.update_symbols_window(ctx));
+        let output = context.run(input(), |ctx| app.update_symbols_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Update Symbols from Library",
+            "Update all symbols",
+            "Update selected symbols only",
+            "Update Value field",
+            "Update Footprint field",
+            "Update",
+            "Close",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing update symbols label {label:?} in {texts:?}"
+            );
+        }
+        app.update_symbols_selected_only = true;
+        app.apply_update_symbols();
+        assert!(app.schematic_notice.text.contains("Select one or more symbols"));
+        assert!(app.schematic.as_mut().expect("schematic").select_component(first_id));
+        app.update_symbols_selected_only = true;
+        app.apply_update_symbols();
+        assert!(
+            app.schematic_notice.text.contains("Updated 1 component(s) from library"),
+            "{}",
+            app.schematic_notice.text
+        );
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let embedded = document
+                .data()
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == "Parts:R")
+                .expect("embedded symbol");
+            assert_eq!(embedded.pins[0].name, "PIN_A");
+            assert_eq!(
+                document.data().components[0]
+                    .properties
+                    .iter()
+                    .find(|property| property.name == "Value")
+                    .map(|property| property.value.as_str()),
+                Some("R")
+            );
+        }
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+        app.apply_update_symbols();
+        assert!(app.schematic_notice.text.contains("No symbol differences found"));
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+        app.show_update_symbols = false;
+
+        app.run_schematic_menu_command(SchematicMenuCommand::BulkEditSymbolLibraryLinks, &context);
+        let state = app.bulk_links.as_ref().expect("bulk links");
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.rows[0].old_link, "Parts:R");
+        assert_eq!(state.rows[0].count, 2);
+        let _ = context.run(input(), |ctx| app.bulk_edit_links_window(ctx));
+        let output = context.run(input(), |ctx| app.bulk_edit_links_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Bulk Edit Symbol Library Links",
+            "Current Library Link",
+            "Components",
+            "New Library Link",
+            "OK",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing bulk links label {label:?} in {texts:?}"
+            );
+        }
+        app.bulk_links.as_mut().expect("bulk links").rows[0].new_link = "Missing:R".to_string();
+        app.apply_bulk_edit_links();
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Error);
+        assert!(app.schematic_notice.text.contains("not found"));
+        assert!(app.bulk_links.is_some());
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").data().components[0].library_id,
+            "Parts:R"
+        );
+        app.bulk_links.as_mut().expect("bulk links").rows[0].new_link = "Other:R".to_string();
+        app.apply_bulk_edit_links();
+        assert!(app.bulk_links.is_none());
+        assert!(
+            app.schematic_notice.text.contains("Updated library links on 2 component(s)"),
+            "{}",
+            app.schematic_notice.text
+        );
+        let document = app.schematic.as_ref().expect("schematic");
+        for component in &document.data().components {
+            assert_eq!(component.library_id, "Other:R");
+            assert!(component.lib_name.is_empty());
+        }
+        let other = document
+            .data()
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "Other:R")
+            .expect("embedded other symbol");
+        assert_eq!(
+            other
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .map(|property| property.value.as_str()),
+            Some("R_OTHER")
+        );
+        assert_eq!(document.undo_len(), 2);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn annotate_dialog_options_clear_and_persistence_work_headlessly() {
+        let directory = temp_dir();
+        let (project_path, root_path, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project_path.clone());
+        app.open_schematic(root_path);
+        let mut data = app.schematic.as_ref().expect("schematic").data().clone();
+        let template = data.components[0].clone();
+        let make = |id: u128, reference: &str, x: f64, y: f64| {
+            let mut component = template.clone();
+            component.id = Uuid::from_u128(id);
+            component.reference_designator = reference.to_string();
+            component.placement.position = Point::new(x, y);
+            for property in &mut component.properties {
+                if property.name == "Reference" {
+                    property.value = reference.to_string();
+                }
+            }
+            component
+        };
+        data.components = vec![make(1, "R?", 60.0, 20.0), make(2, "R?", 20.0, 20.0)];
+        data.sheets[0].components = data.components.iter().map(|component| component.id).collect();
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.run_schematic_action(SchematicAction::AnnotateSchematic);
+        assert!(app.show_annotate_schematic);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.annotate_window(ctx));
+        let output = context.run(input(), |ctx| app.annotate_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Annotate Schematic",
+            "Scope",
+            "Entire schematic",
+            "Current sheet only",
+            "Selection",
+            "Order",
+            "Sort symbols by X position",
+            "Sort symbols by Y position",
+            "Options",
+            "Keep existing annotations",
+            "Reset existing annotations",
+            "Regroup symbol units",
+            "Numbering",
+            "Use first free number after:",
+            "First free after sheet number X 100",
+            "First free after sheet number X 1000",
+            "Clear Annotation",
+            "Annotate",
+            "Close",
+            "Annotation Messages:",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing annotate label {label:?} in {texts:?}"
+            );
+        }
+        app.annotation_scope = AnnotationScope::EntireSchematic;
+        app.annotation_sort_order = AnnotationSortOrder::XPosition;
+        app.annotation_mode = AnnotationMode::ResetExisting;
+        app.annotation_numbering = AnnotationNumbering::FirstFreeAfterStart;
+        app.annotation_start_number = 5;
+        app.apply_annotation_dialog();
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let references: Vec<&str> = document
+                .data()
+                .components
+                .iter()
+                .map(|component| component.reference_designator.as_str())
+                .collect();
+            assert_eq!(references, ["R7", "R6"]);
+            assert_eq!(document.undo_len(), 1);
+        }
+        assert_eq!(app.schematic_notice.text, "Annotated 2 reference(s).");
+        assert!(app.annotation_messages.iter().any(|line| line == "Annotated 2 reference(s)."));
+        app.clear_annotation_dialog();
+        {
+            let references: Vec<&str> = app
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .data()
+                .components
+                .iter()
+                .map(|component| component.reference_designator.as_str())
+                .collect();
+            assert_eq!(references, ["R?", "R?"]);
+        }
+        assert_eq!(app.schematic_notice.text, "Cleared 2 reference(s).");
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 2);
+        app.show_annotate_schematic = false;
+        app.persist_project_display_settings();
+        let saved = kicad_parser::ProjectFile::load(&project_path).expect("project reload");
+        assert_eq!(saved.value["kaicad"]["annotation_scope"], "entire");
+        assert_eq!(saved.value["kaicad"]["annotation_sort"], "x");
+        assert_eq!(saved.value["kaicad"]["annotation_mode"], "reset");
+        assert_eq!(saved.value["kaicad"]["annotation_numbering"], "start");
+        assert_eq!(saved.value["kaicad"]["annotation_start_number"], 5);
+        let mut second = StudioApp::from_context(&context, None);
+        second.open_project(project_path);
+        assert_eq!(second.annotation_scope, AnnotationScope::EntireSchematic);
+        assert_eq!(second.annotation_sort_order, AnnotationSortOrder::XPosition);
+        assert_eq!(second.annotation_mode, AnnotationMode::ResetExisting);
+        assert_eq!(second.annotation_numbering, AnnotationNumbering::FirstFreeAfterStart);
+        assert_eq!(second.annotation_start_number, 5);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

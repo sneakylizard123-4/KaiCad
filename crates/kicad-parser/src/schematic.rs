@@ -328,6 +328,48 @@ fn write_lib_symbols(
     Ok(())
 }
 
+/// Replace or insert an embedded `lib_symbols` entry for `symbol.name`.
+///
+/// The typed `data.symbols` list is updated and the matching `(symbol ...)`
+/// node in each preserved `lib_symbols` source is rewritten. Other embedded
+/// symbols and unknown nodes stay intact. Callers use this after a library
+/// update or library-link change so saving does not keep the stale definition.
+pub fn set_embedded_symbol(data: &mut core::project::SchematicData, symbol: &Symbol) {
+    if let Some(existing) = data.symbols.iter_mut().find(|candidate| candidate.name == symbol.name)
+    {
+        *existing = symbol.clone();
+    } else {
+        data.symbols.push(symbol.clone());
+    }
+    rewrite_source_lib_symbol(&mut data.source, symbol);
+    for sheet in &mut data.sheets {
+        rewrite_source_lib_symbol(&mut sheet.source, symbol);
+    }
+}
+
+fn rewrite_source_lib_symbol(source: &mut Option<SourceDocument>, symbol: &Symbol) {
+    let Some(source) = source.as_mut() else {
+        return;
+    };
+    let Some(node) = source.preserved.iter_mut().find(|node| node.head == "lib_symbols") else {
+        return;
+    };
+    let Ok(SExpr::List(mut items)) = parse_document(&node.source) else {
+        return;
+    };
+    let replacement = symbol_expression(symbol);
+    let position = items.iter().skip(1).position(|item| {
+        item.head() == Some("symbol")
+            && item.items().and_then(|values| values.get(1)).and_then(SExpr::atom)
+                == Some(symbol.name.as_str())
+    });
+    match position {
+        Some(offset) => items[offset + 1] = replacement,
+        None => items.push(replacement),
+    }
+    node.source = SExpr::List(items).to_source();
+}
+
 fn symbol_expression(symbol: &Symbol) -> SExpr {
     let mut output = String::new();
     if write_symbol_definition_body(&mut output, symbol, 0).is_ok()

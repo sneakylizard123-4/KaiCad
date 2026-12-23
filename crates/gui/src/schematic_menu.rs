@@ -263,6 +263,10 @@ impl SchematicMenuCommand {
                 | Self::PreviousMarker
                 | Self::NextMarker
                 | Self::ExcludeMarker
+                | Self::CompareSymbolWithLibrary
+                | Self::UpdateSymbolsFromLibrary
+                | Self::BulkEditSymbolLibraryLinks
+                | Self::ManageSymbolLibraries
                 | Self::SwitchToProjectManager
                 | Self::IncrementAnnotationsFrom
                 | Self::Preferences
@@ -716,7 +720,10 @@ mod tests {
         assert!(SchematicMenuCommand::Help.supported());
         assert!(SchematicMenuCommand::ReportBug.supported());
         assert!(SchematicMenuCommand::About.supported());
-        assert!(!SchematicMenuCommand::ManageSymbolLibraries.supported());
+        assert!(SchematicMenuCommand::ManageSymbolLibraries.supported());
+        assert!(SchematicMenuCommand::CompareSymbolWithLibrary.supported());
+        assert!(SchematicMenuCommand::UpdateSymbolsFromLibrary.supported());
+        assert!(SchematicMenuCommand::BulkEditSymbolLibraryLinks.supported());
         assert!(!SchematicMenuCommand::ConfigurePaths.supported());
         assert!(!SchematicMenuCommand::AddDesignVariant.supported());
         assert_eq!(SchematicMenuCommand::Delete.shortcut(), Some("Del"));

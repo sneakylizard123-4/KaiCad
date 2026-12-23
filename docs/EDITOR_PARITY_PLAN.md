@@ -12,10 +12,11 @@ placement, recursive hierarchy editing, geometry-derived connectivity/ERC,
 fields table, find/replace, autosave/backup and project display-setting slices,
 the UI-15 KiCad schematic view/keybind alignment slice, the UI-16 schematic
 grid-preset and dock-control slice, the UI-17 Properties-grid/Hierarchy-tree
-slice and the UI-18 schematic top-bar action slice are implemented and verified
-(553 workspace tests). Full library management, buses/graphics,
-lasso/pin selection, pin-conflict rules, output workflows and a bounded
-standalone PCB slice remain open.
+slice, the UI-18 schematic top-bar action slice, the UI-19 schematic library
+management slice and the UI-20 schematic annotation dialog slice are implemented
+and verified (558 workspace tests). Global/system library discovery, full
+library/symbol editing, buses/graphics, lasso/pin selection, pin-conflict rules,
+output workflows and a bounded standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -84,7 +85,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 553.
+the current verified workspace total is 558.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -650,6 +651,71 @@ labels, removed legacy text and active-ancestor expansion.
 cover the menu-backed file/edit/attributes/exports, annotation and interactive
 delete, ERC marker navigation/exclusions and Help links, preferences/Schematic
 Setup/hidden pins, plus component attribute and annotation undo tests.
+
+### UI-19 — Schematic library management
+
+**Status: complete for the documented subset.**
+
+- Preferences → Manage Symbol Libraries opens a project `sym-lib-table` editor
+  with Enabled, Nickname, Library Path, Type, Options, Description and Status
+  columns, Add Library, Move Up, Move Down, Remove Library, OK and Cancel.
+  Nicknames must be non-empty and unique and library paths must be non-empty;
+  validation errors stay in the window without writing. OK rewrites the
+  project/schematic base `sym-lib-table` through `LibraryTable::save`, updates
+  the loaded bundle table/path and Project Files tree, refreshes the symbol
+  catalog and shows the `${KIPRJMOD}` path substitution. Global and system
+  libraries are out of scope and are not edited.
+- Tools → Update Symbols from Library updates all or selected placed symbols
+  from the catalog, with optional Value and Footprint field updates. Missing
+  links are reported without changing the document. Updates replace the
+  embedded `lib_symbols` entry, including its preserved source node, and commit
+  as one undoable edit; a no-op adds no history.
+- Inspect → Compare Symbol with Library opens a headless-testable report window
+  that compares component fields and the embedded symbol with the catalog
+  definition: properties, pins, graphics, power flag, pin-name/number
+  visibility and offset. Missing, disabled and removed library items use the
+  KiCad messages; identical symbols report `No relevant differences detected.`
+  The window can update the selected symbol from the library.
+- Tools → Bulk Edit Symbol Library Links groups components by library link,
+  lets each group's new link be edited, validates every changed link against
+  the catalog and then applies link changes plus embedded catalog definitions
+  in one undoable edit without partial changes.
+- Symbol Editor, Rescue Symbols and Remap Legacy Library Symbols stay visible
+  and disabled.
+
+**Verified evidence:** covered in the 558-test total by a catalog availability
+and compare test plus a headless GUI test for the manager window, validation,
+row movement, save/round trip, catalog refresh and Project Files tree refresh.
+
+### UI-20 — Schematic annotation dialog
+
+**Status: complete for the documented subset.**
+
+- Tools → Annotate Schematic opens a KiCad-like Annotate Schematic window with
+  Scope (Entire schematic, Current sheet only, Selection), Order, Options (Keep
+  existing annotations, Reset existing annotations, disabled Regroup symbol
+  units), Numbering (Use first free number after with a start value, First free
+  after sheet number X 100, First free after sheet number X 1000), an annotation
+  message area and Clear Annotation, Annotate and Close buttons.
+- `AnnotationOptions`, scope/order/mode/numbering types and
+  `annotate_with_options`/`clear_annotation` implement deterministic KiCad-style
+  behavior: prefix (case-insensitive), DFS sheet page, X or Y position, other
+  coordinate and UUID sort; incremental numbering starting after the start
+  value; sheet page × 100/1000 numbering; keep mode preserves the first unique
+  annotated reference and renumbers unannotated and later duplicate references;
+  reset renumbers the whole scope while keeping out-of-scope references
+  reserved. Clear Annotation resets references in scope to `<prefix>?`. Each
+  edit is one undoable step and a no-op adds no history. Legacy `annotate()` is
+  unchanged.
+- Dialog options persist under the project `kaicad` settings key alongside
+  display settings. Reused-sheet instances and unit regrouping are not modeled
+  and stay disabled/noted; front/back annotation remains out of scope.
+  Annotate Automatically remains unsupported.
+
+**Verified evidence:** covered in the 558-test total by a document test for
+sort order, reset, keep, sheet numbering, scope reservation, clear and undo,
+plus a headless GUI test for the dialog labels, apply, clear, persisted options
+and reload.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 

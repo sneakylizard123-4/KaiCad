@@ -16,7 +16,7 @@ EDA tool**.
 
 ## Features
 - Rust port of the KiCad 10.99 Project Manager launcher with original CC-BY-SA-4.0 icons, eight editor/utility entries, New/Open Project workflows, persistent recent projects, a loaded Project Files tree and native OS file dialogs (only Schematic Editor is currently available; board rows report the schematic-only build)
-- Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing; the schematic editor has the eight KiCad schematic menus, KiCad-style stacked left dock with pane close buttons and saved width (Net Navigator hidden by default, Schematic Hierarchy, Properties, automatic Selection Filter), top variant/lock controls, bottom message panel, KiCad status fields, selectable KiCad schematic grids, Help → List Hotkeys, enabled top-bar actions for Revert, netlist/BOM export, component attributes, interactive delete, ERC marker visibility/navigation/exclusions, annotation increment, hidden pins, Preferences/Schematic Setup and Help links, and Linux/non-mac shortcut defaults; also Search, Symbol Fields Table and ERC window (footprint placement planned)
+- Native KiCad 10-style Studio GUI with compact toolbars, vector icons, Appearance/Properties docks, board viewing, 2D zoom/pan, layer visibility, named-net creation, navigable DRC and undoable track routing; the schematic editor has the eight KiCad schematic menus, KiCad-style stacked left dock with pane close buttons and saved width (Net Navigator hidden by default, Schematic Hierarchy, Properties, automatic Selection Filter), top variant/lock controls, bottom message panel, KiCad status fields, selectable KiCad schematic grids, Help → List Hotkeys, enabled top-bar actions for Revert, netlist/BOM export, component attributes, interactive delete, ERC marker visibility/navigation/exclusions, annotation increment, hidden pins, Preferences/Schematic Setup, the project symbol library manager, update/compare/bulk-link symbol dialogs, the Annotate Schematic dialog and Help links, and Linux/non-mac shortcut defaults; also Search, Symbol Fields Table and ERC window (footprint placement planned)
 - Deterministic software 2D/3D rendering using KiCad's default PCB palette (Vulkan GPU backend planned)
 - KiCad `.kicad_sym` symbol import and `.kicad_pcb`, `.kicad_sch`, `.kicad_mod` and `.kicad_pro` file interchange through `kai-cad`, including semantic board objects, library tables and recursive project bundles (integrated schematic/board project document not implemented)
 - Light-worksheet schematic workspace for `.kicad_sch` with parsed symbol graphics and body/pin hit testing, Select/Wire/Junction/No-Connect/Local/Global/Hierarchical Label tools, continuous wire chains with pin/wire/junction snapping, automatic T junctions, free/90°/45° line modes, Shift grid override, no-connect toggling, UUID-based selection, Shift/Ctrl and rectangle multi-select, Cut/Copy/Paste/Duplicate, pointer drag-to-move with grid snap, keyboard-cursor click-to-move (M/G), rotate/mirror/delete, atomic Reference/Value/Footprint/custom-field editing, field visibility/style controls, reference annotation, Find select-and-center, find/replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value placement typography, project `sym-lib-table` symbol and power placement with unit/body-style choice, recursive child-sheet editing/navigation with sheet-pin sync, geometry-derived nets with Net Navigator highlight and interactive ERC markers, Edit component attributes (exclude from simulation/BOM/board/position files, DNP), interactive delete, undoable annotation increment, File Revert, KiCad netlist and CSV BOM export, ERC marker visibility/navigation/session exclusions, Bus Syntax Help, Preferences/Schematic Setup display controls and Help links, canvas context menus, KiCad schematic menus and Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter panes, autosave/backup and per-project display settings with 64-step history (full library editor, buses, lasso/pin selection, pin-conflict rules, output workflows and cross-probing planned)
@@ -54,7 +54,7 @@ cd KaiCad
 # Build the workspace
 cargo build --workspace
 
-# Run tests (553 tests across the workspace)
+# Run tests (558 tests across the workspace)
 cargo test --workspace
 
 # Run the desktop GUI launcher (choose a new/open/demo board or schematic)
@@ -215,7 +215,7 @@ Start with the [documentation index](docs/README.md).
 
 Weeks 1–15, the Phase 2 PCB/renderer scope, the first Studio editing
 increment and the P2 KiCad interoperability milestone are complete and verified:
-**553 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
+**558 tests pass**, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` are clean, and the release build succeeds.
 Phase 2 added pad rotation, blind/buried vias, deterministic push-and-shove
 routing, interactive route previews, and a headless software 2D/3D renderer
@@ -273,10 +273,14 @@ junctions, build a continuous preview chain with free/90°/45° line modes, add
 automatic junctions at T connections, and commit all segments in one history
 step; double-click or Enter commits, Backspace removes a fixed vertex and Shift
 bypasses snapping. Clicking an existing no-connect with the No-Connect tool
-removes it. Annotate Schematic fills unannotated and duplicate references while
-preserving unique references. Project `sym-lib-table` libraries load into a
+removes it. Annotate Schematic opens a dialog with scope, order, keep/reset, first-free or
+sheet-based numbering and Clear Annotation; edits stay one undo step and options
+persist in the project. Project `sym-lib-table` libraries load into a
 searchable symbol/power chooser with unit/body-style selection, deterministic
-references, embedded `lib_symbols` and repeatable placement. Recursive child
+references, embedded `lib_symbols` and repeatable placement. Preferences →
+Manage Symbol Libraries edits the project table; Update Symbols from Library,
+Compare Symbol with Library and Bulk Edit Symbol Library Links update, inspect
+and remap symbols against the catalog. Recursive child
 sheets load and save; the hierarchy pane and canvas double-click switch the
 active edit sheet, with Back/Up/Forward navigation, breadcrumbs, child-sheet
 creation and synchronized typed sheet pins. Field style/position/visibility

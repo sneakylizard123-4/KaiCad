@@ -27,6 +27,7 @@ use renderer::BoardView;
 use uuid::Uuid;
 
 use crate::document::DocumentError;
+use crate::schematic_library::SymbolCatalog;
 
 /// Smallest 2D schematic zoom multiplier supported by KiCad.
 pub const MIN_SCHEMATIC_ZOOM: f64 = 0.01;
@@ -416,6 +417,88 @@ impl fmt::Display for SchematicEditError {
 }
 
 impl std::error::Error for SchematicEditError {}
+
+/// Which symbols an annotation operation touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotationScope {
+    /// Every sheet in the schematic.
+    #[default]
+    EntireSchematic,
+    /// Components on the active sheet only.
+    CurrentSheet,
+    /// Only components in the current selection.
+    SelectedItems,
+}
+
+/// Reading order used when assigning new references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotationSortOrder {
+    /// Sort by X position, then Y position.
+    #[default]
+    XPosition,
+    /// Sort by Y position, then X position.
+    YPosition,
+}
+
+/// How existing references in scope are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotationMode {
+    /// Keep unique existing references and fix only unannotated or duplicate ones.
+    #[default]
+    KeepExisting,
+    /// Give every symbol in scope a new reference.
+    ResetExisting,
+}
+
+/// Numbering method used for new references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotationNumbering {
+    /// Start after the explicit start number.
+    #[default]
+    FirstFreeAfterStart,
+    /// Start after sheet page number × 100.
+    FirstFreeAfterSheet100,
+    /// Start after sheet page number × 1000.
+    FirstFreeAfterSheet1000,
+}
+
+/// Options for [`SchematicDocument::annotate_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnnotationOptions {
+    /// Symbols to annotate.
+    pub scope: AnnotationScope,
+    /// Order used to assign new references.
+    pub sort_order: AnnotationSortOrder,
+    /// Whether to keep existing references.
+    pub mode: AnnotationMode,
+    /// Numbering method.
+    pub numbering: AnnotationNumbering,
+    /// Number to start after for [`AnnotationNumbering::FirstFreeAfterStart`].
+    pub start_number: u32,
+}
+
+impl Default for AnnotationOptions {
+    fn default() -> Self {
+        Self {
+            scope: AnnotationScope::EntireSchematic,
+            sort_order: AnnotationSortOrder::XPosition,
+            mode: AnnotationMode::KeepExisting,
+            numbering: AnnotationNumbering::FirstFreeAfterStart,
+            start_number: 0,
+        }
+    }
+}
+
+/// Result of updating symbols or library links from the catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolUpdateReport {
+    /// Components changed by the operation.
+    pub updated: usize,
+    /// Embedded symbol definitions replaced in the schematic cache.
+    pub symbols: usize,
+    /// Library links that were not found in the catalog.
+    pub missing: Vec<String>,
+}
 
 /// Mapping between schematic millimetres and logical viewport points.
 ///
@@ -2211,6 +2294,210 @@ impl SchematicDocument {
         Ok(changed)
     }
 
+    /// Annotate symbols using KiCad-style scope, order and numbering options.
+    ///
+    /// `KeepExisting` preserves the first unique annotated reference in sorted
+    /// order and renumbers unannotated references and later duplicates.
+    /// `ResetExisting` assigns new references to every symbol in scope.
+    /// References of symbols outside the scope stay reserved. Changes commit
+    /// as one undoable edit; a no-op adds no history.
+    pub fn annotate_with_options(
+        &mut self,
+        options: AnnotationOptions,
+    ) -> Result<usize, SchematicEditError> {
+        let target_ids = self.annotation_scope_ids(options.scope)?;
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+        let page_numbers = sheet_page_numbers(&self.data);
+        let scope_set: BTreeSet<Uuid> = target_ids.into_iter().collect();
+        let mut candidate = self.data.clone();
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        for component in &candidate.components {
+            if scope_set.contains(&component.id) {
+                continue;
+            }
+            let reference = component.reference_designator.trim();
+            if annotated_reference_prefix(reference).is_some() {
+                used.insert(reference.to_string());
+            }
+        }
+        let mut order: Vec<usize> = candidate
+            .components
+            .iter()
+            .enumerate()
+            .filter(|(_, component)| scope_set.contains(&component.id))
+            .map(|(index, _)| index)
+            .collect();
+        order.sort_by(|left, right| {
+            let a = &candidate.components[*left];
+            let b = &candidate.components[*right];
+            annotation_prefix(&a.reference_designator)
+                .to_lowercase()
+                .cmp(&annotation_prefix(&b.reference_designator).to_lowercase())
+                .then_with(|| {
+                    let page_a = self
+                        .sheet_of_component(a.id)
+                        .and_then(|sheet| page_numbers.get(&sheet).copied())
+                        .unwrap_or(1);
+                    let page_b = self
+                        .sheet_of_component(b.id)
+                        .and_then(|sheet| page_numbers.get(&sheet).copied())
+                        .unwrap_or(1);
+                    page_a.cmp(&page_b)
+                })
+                .then_with(|| match options.sort_order {
+                    AnnotationSortOrder::XPosition => a
+                        .placement
+                        .position
+                        .x
+                        .total_cmp(&b.placement.position.x)
+                        .then_with(|| a.placement.position.y.total_cmp(&b.placement.position.y)),
+                    AnnotationSortOrder::YPosition => a
+                        .placement
+                        .position
+                        .y
+                        .total_cmp(&b.placement.position.y)
+                        .then_with(|| a.placement.position.x.total_cmp(&b.placement.position.x)),
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut kept: BTreeSet<Uuid> = BTreeSet::new();
+        if options.mode == AnnotationMode::KeepExisting {
+            for &index in &order {
+                let component = &candidate.components[index];
+                let current = component.reference_designator.trim();
+                if annotated_reference_prefix(current).is_some() && used.insert(current.to_string())
+                {
+                    kept.insert(component.id);
+                }
+            }
+        }
+        let mut next_number: BTreeMap<String, u32> = BTreeMap::new();
+        let mut changed = 0usize;
+        for index in order {
+            let (current, page, kept_existing) = {
+                let component = &candidate.components[index];
+                let page = self
+                    .sheet_of_component(component.id)
+                    .and_then(|sheet| page_numbers.get(&sheet).copied())
+                    .unwrap_or(1);
+                (
+                    component.reference_designator.trim().to_string(),
+                    page,
+                    kept.contains(&component.id),
+                )
+            };
+            if kept_existing {
+                continue;
+            }
+            let prefix = annotation_prefix(&current);
+            let min = match options.numbering {
+                AnnotationNumbering::FirstFreeAfterStart => options.start_number.saturating_add(1),
+                AnnotationNumbering::FirstFreeAfterSheet100 => {
+                    page.saturating_mul(100).saturating_add(1)
+                }
+                AnnotationNumbering::FirstFreeAfterSheet1000 => {
+                    page.saturating_mul(1000).saturating_add(1)
+                }
+            };
+            let mut number = next_number.get(&prefix).copied().map_or(min, |value| value.max(min));
+            let reference = loop {
+                let generated = format!("{prefix}{number}");
+                if generated.chars().count() <= REFERENCE_MAX_LEN && !used.contains(&generated) {
+                    used.insert(generated.clone());
+                    next_number.insert(prefix.clone(), number.saturating_add(1));
+                    break generated;
+                }
+                let Some(next) = number.checked_add(1) else {
+                    return Err(SchematicEditError::InvalidReference);
+                };
+                number = next;
+            };
+            let component = &mut candidate.components[index];
+            if component.reference_designator == reference {
+                continue;
+            }
+            component.reference_designator = reference.clone();
+            for property in &mut component.properties {
+                if property.name == "Reference" {
+                    property.value = reference.clone();
+                }
+            }
+            changed += 1;
+        }
+        if changed > 0 {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
+    }
+
+    /// Reset references in scope to their unannotated form, for example `R?`.
+    ///
+    /// Changes commit as one undoable edit; a no-op adds no history.
+    pub fn clear_annotation(
+        &mut self,
+        scope: AnnotationScope,
+    ) -> Result<usize, SchematicEditError> {
+        let ids = self.annotation_scope_ids(scope)?;
+        let scope_set: BTreeSet<Uuid> = ids.into_iter().collect();
+        let mut candidate = self.data.clone();
+        let mut changed = 0usize;
+        for component in &mut candidate.components {
+            if !scope_set.contains(&component.id) {
+                continue;
+            }
+            let reference = format!("{}?", annotation_prefix(&component.reference_designator));
+            if component.reference_designator == reference {
+                continue;
+            }
+            component.reference_designator = reference.clone();
+            for property in &mut component.properties {
+                if property.name == "Reference" {
+                    property.value = reference.clone();
+                }
+            }
+            changed += 1;
+        }
+        if changed > 0 {
+            self.commit_candidate(candidate);
+        }
+        Ok(changed)
+    }
+
+    fn annotation_scope_ids(
+        &self,
+        scope: AnnotationScope,
+    ) -> Result<Vec<Uuid>, SchematicEditError> {
+        match scope {
+            AnnotationScope::EntireSchematic => {
+                Ok(self.data.components.iter().map(|component| component.id).collect())
+            }
+            AnnotationScope::CurrentSheet => {
+                let active = self.active_sheet_id();
+                Ok(self
+                    .data
+                    .components
+                    .iter()
+                    .filter(|component| self.sheet_of_component(component.id) == active)
+                    .map(|component| component.id)
+                    .collect())
+            }
+            AnnotationScope::SelectedItems => {
+                let ids: Vec<Uuid> = self
+                    .selections
+                    .iter()
+                    .filter_map(|selection| match selection {
+                        SchematicSelection::Component(id) => Some(*id),
+                        _ => None,
+                    })
+                    .filter(|id| self.data.components.iter().any(|component| component.id == *id))
+                    .collect();
+                if ids.is_empty() { Err(SchematicEditError::NoSelection) } else { Ok(ids) }
+            }
+        }
+    }
+
     /// Increment annotated references from `start_reference` by `increment`.
     ///
     /// Only symbols with the same reference prefix and a number at or above
@@ -2266,6 +2553,182 @@ impl SchematicDocument {
             self.commit_candidate(candidate);
         }
         Ok(changed)
+    }
+
+    /// Update placed symbols and optional fields from the project catalog.
+    ///
+    /// With `selected_only`, only selected components are considered. Library
+    /// entries that are not in the catalog are reported without changing the
+    /// document. Changes commit as one undoable edit; a no-op adds no history.
+    pub fn update_symbols_from_catalog(
+        &mut self,
+        catalog: &SymbolCatalog,
+        selected_only: bool,
+        update_value: bool,
+        update_footprint: bool,
+    ) -> Result<SymbolUpdateReport, SchematicEditError> {
+        let indices: Vec<usize> = if selected_only {
+            let ids: BTreeSet<Uuid> = self
+                .selections
+                .iter()
+                .filter_map(|selection| match selection {
+                    SchematicSelection::Component(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            if ids.is_empty() {
+                return Err(SchematicEditError::NoSelection);
+            }
+            self.data
+                .components
+                .iter()
+                .enumerate()
+                .filter(|(_, component)| ids.contains(&component.id))
+                .map(|(index, _)| index)
+                .collect()
+        } else {
+            (0..self.data.components.len()).collect()
+        };
+        let mut report = SymbolUpdateReport::default();
+        let mut candidate = self.data.clone();
+        let mut changed = false;
+        for index in indices {
+            let key = component_library_key(&candidate.components[index]);
+            match apply_catalog_symbol_update(
+                &mut candidate,
+                catalog,
+                index,
+                update_value,
+                update_footprint,
+            ) {
+                CatalogUpdateOutcome::Updated { symbol_updated } => {
+                    changed = true;
+                    report.updated += 1;
+                    if symbol_updated {
+                        report.symbols += 1;
+                    }
+                }
+                CatalogUpdateOutcome::Unchanged => {}
+                CatalogUpdateOutcome::Missing => {
+                    let missing =
+                        if key.is_empty() { "(empty library link)".to_string() } else { key };
+                    if !report.missing.contains(&missing) {
+                        report.missing.push(missing);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.commit_candidate(candidate);
+        }
+        Ok(report)
+    }
+
+    /// Update one component and its embedded symbol from the catalog.
+    pub(crate) fn update_component_from_catalog(
+        &mut self,
+        catalog: &SymbolCatalog,
+        component_id: Uuid,
+        update_value: bool,
+        update_footprint: bool,
+    ) -> Result<SymbolUpdateReport, SchematicEditError> {
+        let index = self
+            .data
+            .components
+            .iter()
+            .position(|component| component.id == component_id)
+            .ok_or(SchematicEditError::MissingComponent)?;
+        let key = component_library_key(&self.data.components[index]);
+        let mut candidate = self.data.clone();
+        let mut report = SymbolUpdateReport::default();
+        match apply_catalog_symbol_update(
+            &mut candidate,
+            catalog,
+            index,
+            update_value,
+            update_footprint,
+        ) {
+            CatalogUpdateOutcome::Updated { symbol_updated } => {
+                self.commit_candidate(candidate);
+                report.updated = 1;
+                if symbol_updated {
+                    report.symbols = 1;
+                }
+            }
+            CatalogUpdateOutcome::Unchanged => {}
+            CatalogUpdateOutcome::Missing => {
+                report.missing.push(if key.is_empty() {
+                    "(empty library link)".to_string()
+                } else {
+                    key
+                });
+            }
+        }
+        Ok(report)
+    }
+
+    /// Change component library links and embed the new catalog definitions.
+    ///
+    /// `links` holds `(old link, new link)` pairs. Every changed link must
+    /// exist in the catalog; otherwise nothing changes and the missing links
+    /// are returned. Changes commit as one undoable edit.
+    pub(crate) fn bulk_edit_symbol_links(
+        &mut self,
+        catalog: &SymbolCatalog,
+        links: &[(String, String)],
+    ) -> Result<SymbolUpdateReport, SchematicEditError> {
+        let mut replacements: BTreeMap<String, String> = BTreeMap::new();
+        let mut report = SymbolUpdateReport::default();
+        for (old_link, new_link) in links {
+            let old_link = old_link.trim();
+            let new_link = new_link.trim();
+            if old_link == new_link {
+                continue;
+            }
+            if catalog.find(new_link).is_none() {
+                if !report.missing.contains(&new_link.to_string()) {
+                    report.missing.push(new_link.to_string());
+                }
+                continue;
+            }
+            replacements.insert(old_link.to_string(), new_link.to_string());
+        }
+        if !report.missing.is_empty() || replacements.is_empty() {
+            return Ok(report);
+        }
+        let mut candidate = self.data.clone();
+        let mut embedded_links: BTreeSet<String> = BTreeSet::new();
+        let mut changed = false;
+        for index in 0..candidate.components.len() {
+            let current = component_library_key(&candidate.components[index]);
+            let Some(new_link) = replacements.get(&current) else {
+                continue;
+            };
+            if new_link == &current {
+                continue;
+            }
+            let Some(entry) = catalog.find(new_link) else {
+                continue;
+            };
+            if embedded_links.insert(new_link.clone()) {
+                let embedded = entry.symbol.clone();
+                kicad_parser::set_embedded_symbol(&mut candidate, &embedded);
+                report.symbols += 1;
+            }
+            let component = &mut candidate.components[index];
+            component.library_id = new_link.clone();
+            component.lib_name.clear();
+            component.symbol_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("kicad-schematic-symbol|{new_link}").as_bytes(),
+            );
+            report.updated += 1;
+            changed = true;
+        }
+        if changed {
+            self.commit_candidate(candidate);
+        }
+        Ok(report)
     }
 
     pub fn copy_selection(&mut self) -> Result<usize, SchematicEditError> {
@@ -3510,6 +3973,152 @@ fn annotation_prefix(reference: &str) -> String {
         bounded = "U".to_string();
     }
     bounded
+}
+
+fn sheet_page_numbers(data: &SchematicData) -> BTreeMap<Uuid, u32> {
+    fn visit(
+        data: &SchematicData,
+        sheet_id: Uuid,
+        pages: &mut BTreeMap<Uuid, u32>,
+        next: &mut u32,
+        visited: &mut BTreeSet<Uuid>,
+    ) {
+        if !visited.insert(sheet_id) {
+            return;
+        }
+        let Some(sheet) = data.sheets.iter().find(|sheet| sheet.id == sheet_id) else {
+            return;
+        };
+        pages.insert(sheet_id, *next);
+        *next = next.saturating_add(1);
+        let mut children = sheet.children.clone();
+        for candidate in &data.sheets {
+            if candidate.parent == Some(sheet_id) && !children.contains(&candidate.id) {
+                children.push(candidate.id);
+            }
+        }
+        for child in children {
+            visit(data, child, pages, next, visited);
+        }
+    }
+    let mut pages = BTreeMap::new();
+    let mut next = 1;
+    let mut visited = BTreeSet::new();
+    if let Some(root) = data.sheets.iter().find(|sheet| sheet.parent.is_none()) {
+        visit(data, root.id, &mut pages, &mut next, &mut visited);
+    }
+    for sheet in &data.sheets {
+        visit(data, sheet.id, &mut pages, &mut next, &mut visited);
+    }
+    pages
+}
+
+fn component_library_key(component: &Component) -> String {
+    if component.library_id.is_empty() {
+        component.cache_lib_id().to_string()
+    } else {
+        component.library_id.clone()
+    }
+}
+
+fn symbol_definitions_equal(left: &core::Symbol, right: &core::Symbol) -> bool {
+    left.name == right.name
+        && left.power == right.power
+        && left.pin_names_visible == right.pin_names_visible
+        && left.pin_numbers_visible == right.pin_numbers_visible
+        && (left.pin_name_offset - right.pin_name_offset).abs() <= 1e-9
+        && left.properties.len() == right.properties.len()
+        && left
+            .properties
+            .iter()
+            .zip(&right.properties)
+            .all(|(a, b)| a.name == b.name && a.value == b.value)
+        && left.pins.len() == right.pins.len()
+        && left.pins.iter().zip(&right.pins).all(|(a, b)| symbol_pins_equal(a, b))
+        && left.graphics == right.graphics
+}
+
+fn symbol_pins_equal(left: &core::Pin, right: &core::Pin) -> bool {
+    left.number == right.number
+        && left.name == right.name
+        && left.electrical_type == right.electrical_type
+        && (left.position.x - right.position.x).abs() <= 1e-9
+        && (left.position.y - right.position.y).abs() <= 1e-9
+        && (left.position.angle - right.position.angle).abs() <= 1e-9
+        && (left.length - right.length).abs() <= 1e-9
+        && left.unit == right.unit
+        && left.body_style == right.body_style
+        && left.graphic == right.graphic
+        && left.visible == right.visible
+}
+
+fn set_property_value(properties: &mut Vec<ComponentProperty>, name: &str, value: &str) -> bool {
+    if let Some(property) = properties.iter_mut().find(|property| property.name == name) {
+        if property.value == value {
+            return false;
+        }
+        property.value = value.to_string();
+        true
+    } else {
+        properties.push(ComponentProperty { name: name.to_string(), value: value.to_string() });
+        true
+    }
+}
+
+enum CatalogUpdateOutcome {
+    Updated { symbol_updated: bool },
+    Unchanged,
+    Missing,
+}
+
+fn apply_catalog_symbol_update(
+    data: &mut SchematicData,
+    catalog: &SymbolCatalog,
+    index: usize,
+    update_value: bool,
+    update_footprint: bool,
+) -> CatalogUpdateOutcome {
+    let key = component_library_key(&data.components[index]);
+    let Some(entry) = catalog.find(&key) else {
+        return CatalogUpdateOutcome::Missing;
+    };
+    let embedded = entry.symbol.clone();
+    let symbol_updated = data
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == embedded.name)
+        .is_none_or(|current| !symbol_definitions_equal(current, &embedded));
+    if symbol_updated {
+        kicad_parser::set_embedded_symbol(data, &embedded);
+    }
+    let mut fields_updated = false;
+    let component = &mut data.components[index];
+    if symbol_updated {
+        component.lib_name.clear();
+    }
+    if update_value
+        && let Some(value) = embedded
+            .properties
+            .iter()
+            .find(|property| property.name == "Value")
+            .map(|property| property.value.clone())
+    {
+        fields_updated |= set_property_value(&mut component.properties, "Value", &value);
+    }
+    if update_footprint
+        && let Some(footprint) = embedded
+            .properties
+            .iter()
+            .find(|property| property.name == "Footprint")
+            .map(|property| property.value.clone())
+    {
+        fields_updated |= set_property_value(&mut component.properties, "Footprint", &footprint);
+    }
+    if symbol_updated || fields_updated {
+        CatalogUpdateOutcome::Updated { symbol_updated }
+    } else {
+        CatalogUpdateOutcome::Unchanged
+    }
 }
 
 fn constrain_wire_point(start: Point, point: Point, mode: WireLineMode) -> Point {
@@ -5636,6 +6245,163 @@ mod tests {
         assert_eq!(document.data().components[2].reference_designator, "R1");
         assert!(document.redo());
         assert_eq!(document.data().components[2].reference_designator, "R4");
+    }
+
+    fn annotation_component(
+        template: &Component,
+        id: u128,
+        reference: &str,
+        position: Point,
+        unit: u32,
+    ) -> Component {
+        let mut component = template.clone();
+        component.id = Uuid::from_u128(id);
+        component.reference_designator = reference.to_string();
+        component.placement.position = position;
+        component.placement.unit = unit;
+        for property in &mut component.properties {
+            if property.name == "Reference" {
+                property.value = reference.to_string();
+            }
+        }
+        component
+    }
+
+    #[test]
+    fn annotation_options_sort_scope_numbering_and_clear_work_atomically() {
+        let mut data = SchematicDocument::demo().data().clone();
+        let template = data.components[0].clone();
+        data.components = vec![
+            annotation_component(&template, 1, "R?", Point::new(60.0, 20.0), 1),
+            annotation_component(&template, 2, "R?", Point::new(20.0, 20.0), 1),
+            annotation_component(&template, 3, "R?", Point::new(20.0, 50.0), 1),
+            annotation_component(&template, 4, "C?", Point::new(10.0, 90.0), 1),
+        ];
+        data.sheets[0].components = data.components.iter().map(|component| component.id).collect();
+        let mut document = SchematicDocument::from_data(data);
+        assert_eq!(
+            document
+                .annotate_with_options(AnnotationOptions {
+                    scope: AnnotationScope::EntireSchematic,
+                    sort_order: AnnotationSortOrder::XPosition,
+                    mode: AnnotationMode::KeepExisting,
+                    numbering: AnnotationNumbering::FirstFreeAfterStart,
+                    start_number: 0,
+                })
+                .expect("annotate"),
+            4
+        );
+        let references: Vec<&str> = document
+            .data()
+            .components
+            .iter()
+            .map(|component| component.reference_designator.as_str())
+            .collect();
+        assert_eq!(references, ["R3", "R1", "R2", "C1"]);
+        assert_eq!(document.undo_len(), 1);
+
+        assert_eq!(
+            document
+                .annotate_with_options(AnnotationOptions {
+                    scope: AnnotationScope::EntireSchematic,
+                    sort_order: AnnotationSortOrder::YPosition,
+                    mode: AnnotationMode::ResetExisting,
+                    numbering: AnnotationNumbering::FirstFreeAfterStart,
+                    start_number: 9,
+                })
+                .expect("reset annotate"),
+            4
+        );
+        let references: Vec<&str> = document
+            .data()
+            .components
+            .iter()
+            .map(|component| component.reference_designator.as_str())
+            .collect();
+        assert_eq!(references, ["R11", "R10", "R12", "C10"]);
+        assert_eq!(document.undo_len(), 2);
+
+        let mut keep_data = SchematicDocument::demo().data().clone();
+        let keep_template = keep_data.components[0].clone();
+        keep_data.components = vec![
+            annotation_component(&keep_template, 1, "R?", Point::new(10.0, 10.0), 1),
+            annotation_component(&keep_template, 2, "R5", Point::new(20.0, 10.0), 1),
+            annotation_component(&keep_template, 3, "R5", Point::new(30.0, 10.0), 1),
+        ];
+        keep_data.sheets[0].components =
+            keep_data.components.iter().map(|component| component.id).collect();
+        let mut keep = SchematicDocument::from_data(keep_data);
+        assert_eq!(keep.annotate_with_options(AnnotationOptions::default()).expect("keep"), 2);
+        let references: Vec<&str> = keep
+            .data()
+            .components
+            .iter()
+            .map(|component| component.reference_designator.as_str())
+            .collect();
+        assert_eq!(references, ["R1", "R5", "R2"]);
+
+        let mut scoped = SchematicDocument::demo();
+        let child_id = scoped
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_some())
+            .expect("child sheet")
+            .id;
+        let mut data = scoped.data().clone();
+        let template = data.components[0].clone();
+        data.components = vec![
+            annotation_component(&template, 1, "R10", Point::new(10.0, 10.0), 1),
+            annotation_component(&template, 2, "R?", Point::new(20.0, 20.0), 1),
+        ];
+        for sheet in &mut data.sheets {
+            sheet.components.clear();
+        }
+        data.sheets[0].components.push(Uuid::from_u128(1));
+        data.sheets
+            .iter_mut()
+            .find(|sheet| sheet.id == child_id)
+            .expect("child sheet in data")
+            .components
+            .push(Uuid::from_u128(2));
+        scoped = SchematicDocument::from_data(data);
+        assert!(scoped.set_active_sheet(child_id));
+        assert_eq!(
+            scoped
+                .annotate_with_options(AnnotationOptions {
+                    scope: AnnotationScope::CurrentSheet,
+                    sort_order: AnnotationSortOrder::XPosition,
+                    mode: AnnotationMode::KeepExisting,
+                    numbering: AnnotationNumbering::FirstFreeAfterSheet100,
+                    start_number: 0,
+                })
+                .expect("sheet annotate"),
+            1
+        );
+        assert_eq!(scoped.data().components[0].reference_designator, "R10");
+        assert_eq!(scoped.data().components[1].reference_designator, "R201");
+
+        assert!(scoped.select_component(Uuid::from_u128(2)));
+        assert_eq!(
+            scoped.clear_annotation(AnnotationScope::SelectedItems).expect("clear selected"),
+            1
+        );
+        assert_eq!(scoped.data().components[0].reference_designator, "R10");
+        assert_eq!(scoped.data().components[1].reference_designator, "R?");
+        let undo_before = scoped.undo_len();
+        assert_eq!(
+            scoped.clear_annotation(AnnotationScope::SelectedItems).expect("clear no-op"),
+            0
+        );
+        assert_eq!(scoped.undo_len(), undo_before);
+        assert!(scoped.undo());
+        assert_eq!(scoped.data().components[1].reference_designator, "R201");
+        assert_eq!(
+            scoped.clear_annotation(AnnotationScope::EntireSchematic).expect("clear all"),
+            2
+        );
+        assert_eq!(scoped.data().components[0].reference_designator, "R?");
+        assert_eq!(scoped.data().components[1].reference_designator, "R?");
     }
 
     fn test_symbol(power: bool) -> core::Symbol {
