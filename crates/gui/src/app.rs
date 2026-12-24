@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use core::Point;
 use core::component::ComponentMirror;
-use core::sheet::{LabelType, SheetPin};
+use core::sheet::{LabelType, SheetGraphic, SheetPin};
 use core::symbol::PinType;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use pcb::{DrcReport, DrcSeverity, PcbDesign, run_drc};
@@ -26,10 +26,11 @@ use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
 use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
 use crate::schematic::{
     AnnotationMode, AnnotationNumbering, AnnotationOptions, AnnotationScope, AnnotationSortOrder,
-    NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError,
-    SchematicSearchKind, SchematicSelection, SchematicSelectionMode, SchematicTool,
-    SchematicTransform, WireClick, WireLineMode, arc_polyline, component_library_key,
-    resolve_schematic_symbol, schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
+    BUS_ENTRY_SIZE, NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument,
+    SchematicEditError, SchematicSearchKind, SchematicSelection, SchematicSelectionMode,
+    SchematicTool, SchematicTransform, WireClick, WireLineMode, arc_polyline,
+    component_library_key, resolve_schematic_symbol, schematic_symbol_bounds,
+    symbol_graphic_applies, symbol_pin_applies,
 };
 use crate::schematic_library::{
     CatalogEntry, DefaultSymbolIndex, SymbolCatalog, compare_symbol_with_library,
@@ -214,7 +215,8 @@ impl StudioState {
     }
 
     /// Start with a caller-supplied board.
-    pub fn from_design(design: PcbDesign) -> Self {
+    pub fn from_design(mut design: PcbDesign) -> Self {
+        design.ensure_footprint_ids();
         let report = run_drc(&design, &design.rules);
         let notice = report_notice(&report, "Board loaded");
         let editor = TrackEditor::new(&design);
@@ -500,14 +502,14 @@ impl StudioState {
         selection
     }
 
-    /// Select a footprint by its index in the design.
-    pub fn select_footprint(&mut self, index: usize) {
-        let Some(footprint) = self.design.footprints.get(index) else {
+    /// Select a footprint by its stable id.
+    pub fn select_footprint(&mut self, id: Uuid) {
+        let Some(footprint) = self.design.footprint_by_id(id) else {
             self.notice = Notice::error("That footprint is no longer on the board.");
             return;
         };
         let label = format!("Footprint {}", footprint.reference_designator);
-        self.editor.select_footprint(index);
+        self.editor.select_footprint(id);
         self.notice = Notice::info(format!("Selected {label}."));
     }
 
@@ -731,7 +733,7 @@ impl StudioState {
 
 fn selection_summary(design: &PcbDesign, selection: BoardSelection) -> (String, String) {
     match selection {
-        BoardSelection::Footprint(index) => match design.footprints.get(index) {
+        BoardSelection::Footprint(id) => match design.footprint_by_id(id) {
             Some(footprint) => (
                 format!("Footprint {}", footprint.reference_designator),
                 format!(
@@ -801,8 +803,8 @@ fn draw_selection_overlay(
     let stroke = egui::Stroke::new(1.5_f32, ACCENT);
 
     match selection {
-        BoardSelection::Footprint(index) => {
-            let Some(footprint) = design.footprints.get(index) else {
+        BoardSelection::Footprint(id) => {
+            let Some(footprint) = design.footprint_by_id(id) else {
                 return;
             };
             let bounds = footprint_board_bounds(footprint);
@@ -1227,6 +1229,7 @@ pub struct StudioApp {
     schematic_notice: Notice,
     schematic_property_component: Option<Uuid>,
     schematic_property_label: Option<Uuid>,
+    schematic_property_graphic: Option<Uuid>,
     schematic_reference_input: String,
     schematic_value_input: String,
     schematic_footprint_input: String,
@@ -1234,6 +1237,7 @@ pub struct StudioApp {
     schematic_new_field_name: String,
     schematic_new_field_value: String,
     schematic_label_input: String,
+    schematic_graphic_text_input: String,
     path_input: String,
     #[allow(dead_code)]
     viewport: Viewport,
@@ -1370,6 +1374,7 @@ impl StudioApp {
             ),
             schematic_property_component: None,
             schematic_property_label: None,
+            schematic_property_graphic: None,
             schematic_reference_input: String::new(),
             schematic_value_input: String::new(),
             schematic_footprint_input: String::new(),
@@ -1377,6 +1382,7 @@ impl StudioApp {
             schematic_new_field_name: String::new(),
             schematic_new_field_value: String::new(),
             schematic_label_input: "NET".to_string(),
+            schematic_graphic_text_input: String::new(),
             path_input: String::new(),
             viewport: Viewport::new(),
             file_dialog: None,
@@ -3118,6 +3124,12 @@ impl StudioApp {
             if bus {
                 self.run_schematic_action(SchematicAction::DrawBuses);
             }
+            if lines {
+                self.run_schematic_action(SchematicAction::DrawLines);
+            }
+            if wire_to_bus {
+                self.run_schematic_action(SchematicAction::PlaceWireToBusEntries);
+            }
             if text {
                 self.run_schematic_action(SchematicAction::DrawText);
             }
@@ -3157,15 +3169,9 @@ impl StudioApp {
             if drag_selected {
                 self.run_schematic_action(SchematicAction::Drag);
             }
-            for (pressed, label) in [
-                (unfold_bus, "Unfold from Bus"),
-                (lines, "Draw Lines"),
-                (wire_to_bus, "Place Wire to Bus Entries"),
-            ] {
-                if pressed {
-                    self.schematic_notice =
-                        Notice::info(format!("{label} is not implemented in KaiCad yet."));
-                }
+            if unfold_bus {
+                self.schematic_notice =
+                    Notice::info("Unfold from Bus is not implemented in KaiCad yet.");
             }
         }
 
@@ -3196,7 +3202,16 @@ impl StudioApp {
                 self.cancel_schematic_wire();
             } else if self.mode == StudioMode::Schematic
                 && self.schematic.as_ref().is_some_and(|document| {
-                    matches!(document.tool(), SchematicTool::Wire | SchematicTool::Bus)
+                    matches!(
+                        document.tool(),
+                        SchematicTool::Wire
+                            | SchematicTool::Bus
+                            | SchematicTool::Line
+                            | SchematicTool::Rectangle
+                            | SchematicTool::Circle
+                            | SchematicTool::Arc
+                            | SchematicTool::BusEntry
+                    )
                 })
             {
                 self.set_schematic_tool(SchematicTool::Select);
@@ -3498,12 +3513,14 @@ impl StudioApp {
         self.schematic_box_select = None;
         self.schematic_property_component = None;
         self.schematic_property_label = None;
+        self.schematic_property_graphic = None;
         self.schematic_reference_input.clear();
         self.schematic_value_input.clear();
         self.schematic_footprint_input.clear();
         self.schematic_custom_fields.clear();
         self.schematic_new_field_name.clear();
         self.schematic_new_field_value.clear();
+        self.schematic_graphic_text_input.clear();
         self.schematic_add_field_active = false;
         self.schematic_field_style_target = None;
     }
@@ -3537,9 +3554,16 @@ impl StudioApp {
         let selected_label = self.schematic.as_ref().and_then(|document| {
             document.selected_label().map(|label| (label.id, label.name.clone()))
         });
+        let selected_graphic = self.schematic.as_ref().and_then(|document| {
+            document.selected_sheet_graphic().and_then(|graphic| match graphic {
+                core::sheet::SheetGraphic::Text { id, text, .. } => Some((*id, text.clone())),
+                _ => None,
+            })
+        });
         match fields {
             Some((id, reference, value, footprint, custom)) => {
                 self.schematic_property_label = None;
+                self.schematic_property_graphic = None;
                 if self.schematic_property_component != Some(id) {
                     self.schematic_property_component = Some(id);
                     self.schematic_reference_input = reference;
@@ -3565,14 +3589,33 @@ impl StudioApp {
                         self.schematic_label_input = name;
                     }
                     self.schematic_property_label = Some(id);
+                    self.schematic_property_graphic = None;
+                    self.schematic_graphic_text_input.clear();
                 }
-                None => {
-                    if self.schematic_property_component.is_some()
-                        || self.schematic_property_label.is_some()
-                    {
-                        self.clear_schematic_property_editor();
+                None => match selected_graphic {
+                    Some((id, text)) => {
+                        if self.schematic_property_component.is_some() {
+                            self.schematic_reference_input.clear();
+                            self.schematic_value_input.clear();
+                            self.schematic_footprint_input.clear();
+                            self.schematic_custom_fields.clear();
+                            self.schematic_property_component = None;
+                        }
+                        self.schematic_property_label = None;
+                        if self.schematic_property_graphic != Some(id) {
+                            self.schematic_graphic_text_input = text;
+                        }
+                        self.schematic_property_graphic = Some(id);
                     }
-                }
+                    None => {
+                        if self.schematic_property_component.is_some()
+                            || self.schematic_property_label.is_some()
+                            || self.schematic_property_graphic.is_some()
+                        {
+                            self.clear_schematic_property_editor();
+                        }
+                    }
+                },
             },
         }
     }
@@ -3675,6 +3718,19 @@ impl StudioApp {
             SchematicTool::Bus => Notice::info(
                 "Bus tool: click points; double-click or press Enter to finish the bus.",
             ),
+            SchematicTool::Line => Notice::info(
+                "Line tool: click points; double-click or press Enter to finish the line.",
+            ),
+            SchematicTool::Rectangle => Notice::info("Rectangle tool: click two opposite corners."),
+            SchematicTool::Circle => {
+                Notice::info("Circle tool: click the centre, then a point on the circle.")
+            }
+            SchematicTool::Arc => {
+                Notice::info("Arc tool: click the start, the end, then the midpoint.")
+            }
+            SchematicTool::BusEntry => {
+                Notice::info("Bus entry tool: click to place a wire-to-bus entry.")
+            }
             SchematicTool::Text => {
                 Notice::info("Text tool: edit the text in Properties, then click to place it.")
             }
@@ -3697,21 +3753,27 @@ impl StudioApp {
         let Some(document) = self.schematic.as_mut() else {
             return;
         };
-        let is_bus = document.tool() == SchematicTool::Bus;
-        let kind = if is_bus { "bus" } else { "wire" };
-        let result = if is_bus { document.finish_bus() } else { document.finish_wire() };
+        let tool = document.tool();
+        let (kind, label, result) = match tool {
+            SchematicTool::Bus => ("bus", "Bus", document.finish_bus()),
+            SchematicTool::Line => ("line", "Line", document.finish_line()),
+            _ => ("wire", "Wire", document.finish_wire()),
+        };
         match result {
             Ok(0) => {
-                self.schematic_notice = Notice::info(format!(
-                    "{} start discarded; no object was added.",
-                    if is_bus { "Bus" } else { "Wire" }
-                ))
+                self.schematic_notice =
+                    Notice::info(format!("{label} start discarded; no object was added."))
             }
             Ok(segments) => {
                 self.clear_schematic_property_editor();
-                self.schematic_notice = Notice::info(format!(
-                    "Added {segments} {kind} segment(s) in one edit. Click to start another {kind}."
-                ));
+                let message = if tool == SchematicTool::Line {
+                    "Added sheet line in one edit. Click to start another line.".to_string()
+                } else {
+                    format!(
+                        "Added {segments} {kind} segment(s) in one edit. Click to start another {kind}."
+                    )
+                };
+                self.schematic_notice = Notice::info(message);
             }
             Err(error) => self.schematic_notice = Notice::error(error.to_string()),
         }
@@ -3762,6 +3824,12 @@ impl StudioApp {
                 Ok(_) => Notice::info("Text note placed."),
                 Err(error) => Notice::error(error.to_string()),
             },
+            SchematicTool::BusEntry => match document
+                .place_bus_entry(point, Point::new(BUS_ENTRY_SIZE, BUS_ENTRY_SIZE))
+            {
+                Ok(_) => Notice::info("Bus entry placed. Click to place another, or press Escape."),
+                Err(error) => Notice::error(error.to_string()),
+            },
             SchematicTool::PlaceSymbol | SchematicTool::PlacePower => {
                 let Some(pending) = self.pending_symbol.clone() else {
                     return;
@@ -3780,7 +3848,13 @@ impl StudioApp {
                     Err(error) => Notice::error(error.to_string()),
                 }
             }
-            SchematicTool::Select | SchematicTool::Wire | SchematicTool::Bus => return,
+            SchematicTool::Select
+            | SchematicTool::Wire
+            | SchematicTool::Bus
+            | SchematicTool::Line
+            | SchematicTool::Rectangle
+            | SchematicTool::Circle
+            | SchematicTool::Arc => return,
         };
         self.schematic_erc = None;
         self.sync_schematic_property_editor();
@@ -4360,6 +4434,10 @@ impl StudioApp {
             SchematicMenuCommand::ShowErcErrors => self.show_erc_errors,
             SchematicMenuCommand::ShowErcWarnings => self.show_erc_warnings,
             SchematicMenuCommand::ShowErcExclusions => self.show_erc_exclusions,
+            SchematicMenuCommand::DrawArcs => self
+                .schematic
+                .as_ref()
+                .is_some_and(|document| document.tool() == SchematicTool::Arc),
             _ => false,
         }
     }
@@ -4493,6 +4571,69 @@ impl StudioApp {
                                         no_connect.position.x, no_connect.position.y
                                     )
                                 }),
+                            SchematicSelection::Bus(id) => document
+                                .active_sheet()?
+                                .buses
+                                .iter()
+                                .find(|bus| bus.id == id)
+                                .map(|bus| {
+                                    format!(
+                                        "Bus {}",
+                                        bus.points
+                                            .iter()
+                                            .map(|point| format!("{:.2}, {:.2}", point.x, point.y))
+                                            .collect::<Vec<_>>()
+                                            .join(" -> ")
+                                    )
+                                }),
+                            SchematicSelection::BusEntry(id) => document
+                                .active_sheet()?
+                                .bus_entries
+                                .iter()
+                                .find(|entry| entry.id == id)
+                                .map(|entry| {
+                                    let end = entry.end();
+                                    format!(
+                                        "Bus entry {:.2}, {:.2} -> {:.2}, {:.2}",
+                                        entry.position.x, entry.position.y, end.x, end.y
+                                    )
+                                }),
+                            SchematicSelection::SheetGraphic(id) => document
+                                .active_sheet()?
+                                .graphics
+                                .iter()
+                                .find(|graphic| graphic.id() == id)
+                                .map(|graphic| match graphic {
+                                    core::sheet::SheetGraphic::Text { text, .. } => text.clone(),
+                                    core::sheet::SheetGraphic::Polyline { points, .. } => format!(
+                                        "Polyline {}",
+                                        points
+                                            .iter()
+                                            .map(|point| format!("{:.2}, {:.2}", point.x, point.y))
+                                            .collect::<Vec<_>>()
+                                            .join(" -> ")
+                                    ),
+                                    core::sheet::SheetGraphic::Rectangle { start, end, .. } => {
+                                        format!(
+                                            "Rectangle {:.2}, {:.2} -> {:.2}, {:.2}",
+                                            start.x, start.y, end.x, end.y
+                                        )
+                                    }
+                                    core::sheet::SheetGraphic::Circle {
+                                        center, radius, ..
+                                    } => {
+                                        format!(
+                                            "Circle {:.2}, {:.2} r {:.2}",
+                                            center.x, center.y, radius
+                                        )
+                                    }
+                                    core::sheet::SheetGraphic::Arc { start, mid, end, .. } => {
+                                        format!(
+                                            "Arc {:.2}, {:.2} -> {:.2}, {:.2} via {:.2}, {:.2}",
+                                            start.x, start.y, end.x, end.y, mid.x, mid.y
+                                        )
+                                    }
+                                }),
                         }
                     },
                 );
@@ -4582,6 +4723,7 @@ impl StudioApp {
                 });
                 self.persist_project_display_settings();
             }
+            SchematicMenuCommand::DrawArcs => self.set_schematic_tool(SchematicTool::Arc),
             SchematicMenuCommand::ShowBusSyntaxHelp => self.show_bus_syntax_help = true,
             SchematicMenuCommand::PreviousMarker => self.navigate_erc_marker(true),
             SchematicMenuCommand::NextMarker => self.navigate_erc_marker(false),
@@ -4900,6 +5042,11 @@ impl StudioApp {
             | SchematicAction::Millimeters
             | SchematicAction::DrawWires
             | SchematicAction::DrawBuses
+            | SchematicAction::DrawLines
+            | SchematicAction::DrawRectangles
+            | SchematicAction::DrawCircles
+            | SchematicAction::DrawArcStartEndMidpoint
+            | SchematicAction::PlaceWireToBusEntries
             | SchematicAction::DrawText
             | SchematicAction::PlaceJunctions
             | SchematicAction::PlaceNoConnectFlags
@@ -4961,6 +5108,11 @@ impl StudioApp {
             }
             SchematicAction::DrawWires => tool == SchematicTool::Wire,
             SchematicAction::DrawBuses => tool == SchematicTool::Bus,
+            SchematicAction::DrawLines => tool == SchematicTool::Line,
+            SchematicAction::DrawRectangles => tool == SchematicTool::Rectangle,
+            SchematicAction::DrawCircles => tool == SchematicTool::Circle,
+            SchematicAction::DrawArcStartEndMidpoint => tool == SchematicTool::Arc,
+            SchematicAction::PlaceWireToBusEntries => tool == SchematicTool::BusEntry,
             SchematicAction::DrawText => tool == SchematicTool::Text,
             SchematicAction::PlaceJunctions => tool == SchematicTool::Junction,
             SchematicAction::PlaceNoConnectFlags => tool == SchematicTool::NoConnect,
@@ -5157,6 +5309,13 @@ impl StudioApp {
             SchematicAction::Paste => self.paste_schematic_clipboard(),
             SchematicAction::DrawWires => self.set_schematic_tool(SchematicTool::Wire),
             SchematicAction::DrawBuses => self.set_schematic_tool(SchematicTool::Bus),
+            SchematicAction::DrawLines => self.set_schematic_tool(SchematicTool::Line),
+            SchematicAction::DrawRectangles => self.set_schematic_tool(SchematicTool::Rectangle),
+            SchematicAction::DrawCircles => self.set_schematic_tool(SchematicTool::Circle),
+            SchematicAction::DrawArcStartEndMidpoint => self.set_schematic_tool(SchematicTool::Arc),
+            SchematicAction::PlaceWireToBusEntries => {
+                self.set_schematic_tool(SchematicTool::BusEntry)
+            }
             SchematicAction::DrawText => self.set_schematic_tool(SchematicTool::Text),
             SchematicAction::PlaceJunctions => self.set_schematic_tool(SchematicTool::Junction),
             SchematicAction::PlaceNoConnectFlags => {
@@ -5242,7 +5401,12 @@ impl StudioApp {
                 self.mirror_schematic_selection(ComponentMirror::Y)
             }
             SchematicAction::Finish => {
-                if self.schematic.as_ref().is_some_and(|d| !d.pending_points().is_empty()) {
+                if self.schematic.as_ref().is_some_and(|d| {
+                    matches!(
+                        d.tool(),
+                        SchematicTool::Wire | SchematicTool::Bus | SchematicTool::Line
+                    ) && !d.pending_points().is_empty()
+                }) {
                     self.finish_schematic_wire();
                 }
             }
@@ -5864,6 +6028,11 @@ impl StudioApp {
             None => property_caption(ui, "No objects selected"),
             Some(SchematicSelection::Component(_)) => self.schematic_component_properties(ui),
             Some(SchematicSelection::Wire(_)) => self.schematic_wire_properties(ui),
+            Some(SchematicSelection::Bus(_)) => self.schematic_bus_properties(ui),
+            Some(SchematicSelection::BusEntry(_)) => self.schematic_bus_entry_properties(ui),
+            Some(SchematicSelection::SheetGraphic(_)) => {
+                self.schematic_sheet_graphic_properties(ui)
+            }
             Some(SchematicSelection::Label(_)) => self.schematic_label_properties(ui),
             Some(SchematicSelection::Junction(id)) => {
                 let point = self.schematic.as_ref().and_then(|document| {
@@ -6124,6 +6293,384 @@ impl StudioApp {
             &mut self.schematic_property_collapsed,
             None,
         );
+    }
+
+    fn schematic_bus_properties(&mut self, ui: &mut egui::Ui) {
+        let bus = self.schematic.as_ref().and_then(|document| document.selected_bus().cloned());
+        property_caption(ui, "Bus");
+        let _ = property_category_header(
+            ui,
+            "Basic Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+        if !self.schematic_property_collapsed.contains("Basic Properties") {
+            if let Some(bus) = bus {
+                let start = bus.points.first().copied().unwrap_or_default();
+                let end = bus.points.last().copied().unwrap_or_default();
+                property_static_row(ui, "Start X", &format_property_length(self.units, start.x));
+                property_static_row(ui, "Start Y", &format_property_length(self.units, start.y));
+                property_static_row(ui, "End X", &format_property_length(self.units, end.x));
+                property_static_row(ui, "End Y", &format_property_length(self.units, end.y));
+                let length: f64 = bus
+                    .points
+                    .windows(2)
+                    .map(|pair| {
+                        ((pair[1].x - pair[0].x).powi(2) + (pair[1].y - pair[0].y).powi(2)).sqrt()
+                    })
+                    .sum();
+                property_static_row(ui, "Length", &format_property_length(self.units, length));
+            }
+        }
+        let _ = property_category_header(
+            ui,
+            "Custom Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+    }
+
+    fn schematic_bus_entry_properties(&mut self, ui: &mut egui::Ui) {
+        let entry =
+            self.schematic.as_ref().and_then(|document| document.selected_bus_entry().cloned());
+        property_caption(ui, "Bus Entry");
+        let _ = property_category_header(
+            ui,
+            "Basic Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+        if !self.schematic_property_collapsed.contains("Basic Properties") {
+            if let Some(entry) = entry {
+                let end = entry.end();
+                property_static_row(
+                    ui,
+                    "Start X",
+                    &format_property_length(self.units, entry.position.x),
+                );
+                property_static_row(
+                    ui,
+                    "Start Y",
+                    &format_property_length(self.units, entry.position.y),
+                );
+                property_static_row(ui, "End X", &format_property_length(self.units, end.x));
+                property_static_row(ui, "End Y", &format_property_length(self.units, end.y));
+                property_static_row(
+                    ui,
+                    "Size X",
+                    &format_property_length(self.units, entry.size.x),
+                );
+                property_static_row(
+                    ui,
+                    "Size Y",
+                    &format_property_length(self.units, entry.size.y),
+                );
+            }
+        }
+        let _ = property_category_header(
+            ui,
+            "Custom Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+    }
+
+    fn schematic_sheet_graphic_properties(&mut self, ui: &mut egui::Ui) {
+        let graphic =
+            self.schematic.as_ref().and_then(|document| document.selected_sheet_graphic().cloned());
+        property_caption(
+            ui,
+            match graphic.as_ref() {
+                Some(SheetGraphic::Text { .. }) => "Text",
+                Some(SheetGraphic::Polyline { .. }) => "Line",
+                Some(SheetGraphic::Rectangle { .. }) => "Rectangle",
+                Some(SheetGraphic::Circle { .. }) => "Circle",
+                Some(SheetGraphic::Arc { .. }) => "Arc",
+                None => "Graphic",
+            },
+        );
+        let focused = self.focus_property_field.take();
+        let _ = property_category_header(
+            ui,
+            "Basic Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+        let mut width_change: Option<f64> = None;
+        let mut fill_change: Option<bool> = None;
+        let mut rotation_change: Option<f64> = None;
+        let mut font_change: Option<f64> = None;
+        let mut commit_text = false;
+        if !self.schematic_property_collapsed.contains("Basic Properties") {
+            if let Some(graphic) = &graphic {
+                match graphic {
+                    SheetGraphic::Text { position, rotation, font_size, .. } => {
+                        let response = property_text_row(
+                            ui,
+                            "Text",
+                            &mut self.schematic_graphic_text_input,
+                            focused == Some("GraphicText"),
+                        );
+                        if response.lost_focus() {
+                            commit_text = true;
+                        }
+                        property_static_row(
+                            ui,
+                            "Position X",
+                            &format_property_length(self.units, position.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Position Y",
+                            &format_property_length(self.units, position.y),
+                        );
+                        let mut angle = *rotation;
+                        ui.horizontal(|ui| {
+                            ui.label("Orientation");
+                            egui::ComboBox::from_id_salt("sheet-graphic-orientation")
+                                .selected_text(format!("{}°", format_property_number(angle)))
+                                .show_ui(ui, |ui| {
+                                    for value in [0.0, 90.0, 180.0, 270.0] {
+                                        ui.selectable_value(
+                                            &mut angle,
+                                            value,
+                                            format!("{}°", format_property_number(value)),
+                                        );
+                                    }
+                                });
+                        });
+                        if (angle - *rotation).abs() > f64::EPSILON {
+                            rotation_change = Some(angle);
+                        }
+                        let mut size = *font_size;
+                        ui.horizontal(|ui| {
+                            ui.label("Font Size");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut size)
+                                    .speed(0.05)
+                                    .range(0.5..=10.0)
+                                    .suffix(" mm"),
+                            );
+                            if response.changed() {
+                                font_change = Some(size);
+                            }
+                        });
+                    }
+                    SheetGraphic::Polyline { points, width, fill, .. } => {
+                        let start = points.first().copied().unwrap_or_default();
+                        let end = points.last().copied().unwrap_or_default();
+                        property_static_row(ui, "Points", &points.len().to_string());
+                        property_static_row(
+                            ui,
+                            "Start X",
+                            &format_property_length(self.units, start.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Start Y",
+                            &format_property_length(self.units, start.y),
+                        );
+                        property_static_row(
+                            ui,
+                            "End X",
+                            &format_property_length(self.units, end.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "End Y",
+                            &format_property_length(self.units, end.y),
+                        );
+                        let mut stroke_width = *width;
+                        ui.horizontal(|ui| {
+                            ui.label("Stroke Width");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut stroke_width)
+                                    .speed(0.05)
+                                    .range(0.0..=10.0)
+                                    .suffix(" mm"),
+                            );
+                            if response.changed() {
+                                width_change = Some(stroke_width);
+                            }
+                        });
+                        let mut filled = *fill;
+                        if ui.checkbox(&mut filled, "Filled").changed() {
+                            fill_change = Some(filled);
+                        }
+                    }
+                    SheetGraphic::Rectangle { start, end, width, fill, .. } => {
+                        property_static_row(
+                            ui,
+                            "Start X",
+                            &format_property_length(self.units, start.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Start Y",
+                            &format_property_length(self.units, start.y),
+                        );
+                        property_static_row(
+                            ui,
+                            "End X",
+                            &format_property_length(self.units, end.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "End Y",
+                            &format_property_length(self.units, end.y),
+                        );
+                        let mut stroke_width = *width;
+                        ui.horizontal(|ui| {
+                            ui.label("Stroke Width");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut stroke_width)
+                                    .speed(0.05)
+                                    .range(0.0..=10.0)
+                                    .suffix(" mm"),
+                            );
+                            if response.changed() {
+                                width_change = Some(stroke_width);
+                            }
+                        });
+                        let mut filled = *fill;
+                        if ui.checkbox(&mut filled, "Filled").changed() {
+                            fill_change = Some(filled);
+                        }
+                    }
+                    SheetGraphic::Circle { center, radius, width, fill, .. } => {
+                        property_static_row(
+                            ui,
+                            "Center X",
+                            &format_property_length(self.units, center.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Center Y",
+                            &format_property_length(self.units, center.y),
+                        );
+                        property_static_row(
+                            ui,
+                            "Radius",
+                            &format_property_length(self.units, *radius),
+                        );
+                        let mut stroke_width = *width;
+                        ui.horizontal(|ui| {
+                            ui.label("Stroke Width");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut stroke_width)
+                                    .speed(0.05)
+                                    .range(0.0..=10.0)
+                                    .suffix(" mm"),
+                            );
+                            if response.changed() {
+                                width_change = Some(stroke_width);
+                            }
+                        });
+                        let mut filled = *fill;
+                        if ui.checkbox(&mut filled, "Filled").changed() {
+                            fill_change = Some(filled);
+                        }
+                    }
+                    SheetGraphic::Arc { start, mid, end, width, fill, .. } => {
+                        property_static_row(
+                            ui,
+                            "Start X",
+                            &format_property_length(self.units, start.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Start Y",
+                            &format_property_length(self.units, start.y),
+                        );
+                        property_static_row(
+                            ui,
+                            "End X",
+                            &format_property_length(self.units, end.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "End Y",
+                            &format_property_length(self.units, end.y),
+                        );
+                        property_static_row(
+                            ui,
+                            "Mid X",
+                            &format_property_length(self.units, mid.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Mid Y",
+                            &format_property_length(self.units, mid.y),
+                        );
+                        let mut stroke_width = *width;
+                        ui.horizontal(|ui| {
+                            ui.label("Stroke Width");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut stroke_width)
+                                    .speed(0.05)
+                                    .range(0.0..=10.0)
+                                    .suffix(" mm"),
+                            );
+                            if response.changed() {
+                                width_change = Some(stroke_width);
+                            }
+                        });
+                        let mut filled = *fill;
+                        if ui.checkbox(&mut filled, "Filled").changed() {
+                            fill_change = Some(filled);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = property_category_header(
+            ui,
+            "Custom Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+        if commit_text {
+            let current = graphic.as_ref().and_then(|graphic| match graphic {
+                SheetGraphic::Text { text: stored, .. } => Some(stored.as_str()),
+                _ => None,
+            });
+            if current.is_some_and(|stored| stored != self.schematic_graphic_text_input.trim()) {
+                let text = self.schematic_graphic_text_input.clone();
+                let result = self
+                    .schematic
+                    .as_mut()
+                    .map(|document| document.set_selected_sheet_graphic_text(&text));
+                self.schematic_notice = match result {
+                    Some(Ok(true)) => {
+                        self.schematic_graphic_text_input = text.trim().to_string();
+                        Notice::info("Renamed text note.")
+                    }
+                    Some(Ok(false)) => Notice::info("Text unchanged."),
+                    Some(Err(error)) => Notice::error(error.to_string()),
+                    None => Notice::error("No schematic is open."),
+                };
+            }
+        }
+        if width_change.is_some()
+            || fill_change.is_some()
+            || rotation_change.is_some()
+            || font_change.is_some()
+        {
+            let result = self.schematic.as_mut().map(|document| {
+                document.set_selected_sheet_graphic_style(
+                    width_change,
+                    fill_change,
+                    rotation_change,
+                    font_change,
+                )
+            });
+            self.schematic_notice = match result {
+                Some(Ok(true)) => Notice::info("Updated sheet graphic style."),
+                Some(Ok(false)) => Notice::info("Sheet graphic style unchanged."),
+                Some(Err(error)) => Notice::error(error.to_string()),
+                None => Notice::error("No schematic is open."),
+            };
+        }
     }
 
     fn schematic_label_properties(&mut self, ui: &mut egui::Ui) {
@@ -7565,9 +8112,16 @@ impl StudioApp {
             filter.no_connects = view.other_items;
             changed = true;
         }
-        if changed || filter != original_filter {
+        let graphics = view.graphics;
+        let text = view.text;
+        let graphic_filter_changed = self
+            .schematic
+            .as_ref()
+            .is_some_and(|document| document.graphic_selection_filter() != (graphics, text));
+        if changed || filter != original_filter || graphic_filter_changed {
             if let Some(document) = self.schematic.as_mut() {
                 document.set_selection_filter(filter);
+                document.set_graphic_selection_filter(graphics, text);
             }
             self.schematic_notice = Notice::info("Updated the schematic selection filter.");
         }
@@ -8259,6 +8813,83 @@ impl StudioApp {
                     ]
                 })
                 .unwrap_or_default(),
+            SchematicSelection::Bus(id) => document
+                .active_sheet()
+                .and_then(|sheet| sheet.buses.iter().find(|bus| bus.id == id))
+                .map(|bus| {
+                    let start = bus.points.first().copied().unwrap_or_default();
+                    let end = bus.points.last().copied().unwrap_or_default();
+                    let length: f64 = bus
+                        .points
+                        .windows(2)
+                        .map(|pair| {
+                            ((pair[1].x - pair[0].x).powi(2) + (pair[1].y - pair[0].y).powi(2))
+                                .sqrt()
+                        })
+                        .sum();
+                    vec![
+                        ("Item", "Bus".to_string()),
+                        ("Start", format!("{:.2}, {:.2} mm", start.x, start.y)),
+                        ("End", format!("{:.2}, {:.2} mm", end.x, end.y)),
+                        ("Length", format!("{:.2} mm", length)),
+                    ]
+                })
+                .unwrap_or_default(),
+            SchematicSelection::BusEntry(id) => document
+                .active_sheet()
+                .and_then(|sheet| sheet.bus_entries.iter().find(|entry| entry.id == id))
+                .map(|entry| {
+                    let end = entry.end();
+                    vec![
+                        ("Item", "Bus Entry".to_string()),
+                        ("Start", format!("{:.2}, {:.2} mm", entry.position.x, entry.position.y)),
+                        ("End", format!("{:.2}, {:.2} mm", end.x, end.y)),
+                    ]
+                })
+                .unwrap_or_default(),
+            SchematicSelection::SheetGraphic(id) => document
+                .active_sheet()
+                .and_then(|sheet| sheet.graphics.iter().find(|graphic| graphic.id() == id))
+                .map(|graphic| match graphic {
+                    SheetGraphic::Text { text, position, rotation, .. } => vec![
+                        ("Item", "Text".to_string()),
+                        ("Text", text.clone()),
+                        ("Position", format!("{:.2}, {:.2} mm", position.x, position.y)),
+                        ("Orientation", format!("{}°", format_property_number(*rotation))),
+                    ],
+                    SheetGraphic::Polyline { points, .. } => {
+                        let start = points.first().copied().unwrap_or_default();
+                        let end = points.last().copied().unwrap_or_default();
+                        vec![
+                            ("Item", "Line".to_string()),
+                            ("Start", format!("{:.2}, {:.2} mm", start.x, start.y)),
+                            ("End", format!("{:.2}, {:.2} mm", end.x, end.y)),
+                        ]
+                    }
+                    SheetGraphic::Rectangle { start, end, width, fill, .. } => vec![
+                        ("Item", "Rectangle".to_string()),
+                        ("Start", format!("{:.2}, {:.2} mm", start.x, start.y)),
+                        ("End", format!("{:.2}, {:.2} mm", end.x, end.y)),
+                        ("Stroke Width", format!("{:.2} mm", width)),
+                        ("Filled", if *fill { "Yes".to_string() } else { "No".to_string() }),
+                    ],
+                    SheetGraphic::Circle { center, radius, width, fill, .. } => vec![
+                        ("Item", "Circle".to_string()),
+                        ("Center", format!("{:.2}, {:.2} mm", center.x, center.y)),
+                        ("Radius", format!("{:.2} mm", radius)),
+                        ("Stroke Width", format!("{:.2} mm", width)),
+                        ("Filled", if *fill { "Yes".to_string() } else { "No".to_string() }),
+                    ],
+                    SheetGraphic::Arc { start, mid, end, width, fill, .. } => vec![
+                        ("Item", "Arc".to_string()),
+                        ("Start", format!("{:.2}, {:.2} mm", start.x, start.y)),
+                        ("End", format!("{:.2}, {:.2} mm", end.x, end.y)),
+                        ("Mid", format!("{:.2}, {:.2} mm", mid.x, mid.y)),
+                        ("Stroke Width", format!("{:.2} mm", width)),
+                        ("Filled", if *fill { "Yes".to_string() } else { "No".to_string() }),
+                    ],
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -8588,6 +9219,9 @@ impl StudioApp {
                             .net_at_point(sheet_id, point)
                             .map(|net| (net.id, net.name.clone()))
                     }
+                    SchematicSelection::Bus(_)
+                    | SchematicSelection::BusEntry(_)
+                    | SchematicSelection::SheetGraphic(_) => None,
                 }
             });
             let context_net_for_menu = context_net.clone();
@@ -8835,10 +9469,12 @@ impl StudioApp {
                         rect.min + egui::vec2(x as f32, y as f32)
                     };
                     let stroke = egui::Stroke::new(1.5_f32, ACCENT);
-                    for segment in document.pending_points().windows(2) {
+                    let thin = egui::Stroke::new(1.0_f32, ACCENT);
+                    let pending = document.pending_points();
+                    for segment in pending.windows(2) {
                         ui.painter().line_segment([map(segment[0]), map(segment[1])], stroke);
                     }
-                    for point in document.pending_points() {
+                    for point in pending {
                         ui.painter().circle_filled(map(*point), 2.5, ACCENT);
                     }
                     let screen = map(start);
@@ -8851,23 +9487,135 @@ impl StudioApp {
                         [screen - egui::vec2(0.0, 9.0), screen + egui::vec2(0.0, 9.0)],
                         stroke,
                     );
-                    if let Some(pointer) = response.hover_pos() {
+                    let hover = response.hover_pos().map(|pointer| {
                         let local = pointer - rect.min;
                         let [hover_x, hover_y] = transform.screen_to_schematic(
                             local.x as f64,
                             local.y as f64,
                         );
-                        let snap_to_grid = !ui.input(|input| input.modifiers.shift);
-                        if let Ok(end_point) = document.resolve_wire_preview(
-                            Point::new(hover_x, hover_y),
-                            snap_to_grid,
-                        ) {
-                            ui.painter().line_segment(
-                                [screen, map(end_point)],
-                                egui::Stroke::new(1.0_f32, ACCENT),
-                            );
+                        Point::new(hover_x, hover_y)
+                    });
+                    let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                    let tool = document.tool();
+                    match tool {
+                        SchematicTool::Wire | SchematicTool::Bus => {
+                            if let Some(hover) = hover
+                                && let Ok(end_point) =
+                                    document.resolve_wire_preview(hover, snap_to_grid)
+                            {
+                                ui.painter().line_segment([screen, map(end_point)], thin);
+                            }
                         }
+                        SchematicTool::Line => {
+                            if let Some(hover) = hover
+                                && let Ok(end_point) =
+                                    document.resolve_sheet_point(hover, snap_to_grid)
+                            {
+                                ui.painter().line_segment([screen, map(end_point)], thin);
+                            }
+                        }
+                        SchematicTool::Rectangle => {
+                            if let (Some(origin), Some(hover)) = (pending.first(), hover)
+                                && let Ok(end_point) =
+                                    document.resolve_sheet_point(hover, snap_to_grid)
+                            {
+                                let preview_rect =
+                                    egui::Rect::from_two_pos(map(*origin), map(end_point));
+                                ui.painter().rect_filled(
+                                    preview_rect,
+                                    0.0,
+                                    Color32::from_rgba_unmultiplied(58, 150, 221, 36),
+                                );
+                                ui.painter().rect_stroke(
+                                    preview_rect,
+                                    0.0,
+                                    thin,
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        SchematicTool::Circle => {
+                            if let (Some(center), Some(hover)) = (pending.first(), hover)
+                                && let Ok(edge) =
+                                    document.resolve_sheet_point(hover, snap_to_grid)
+                            {
+                                let radius = center.distance_to(&edge) * transform.scale();
+                                ui.painter().circle_stroke(
+                                    map(*center),
+                                    radius as f32,
+                                    thin,
+                                );
+                                ui.painter().line_segment([map(*center), map(edge)], thin);
+                            }
+                        }
+                        SchematicTool::Arc => match pending.len() {
+                            1 => {
+                                if let Some(hover) = hover
+                                    && let Ok(end_point) =
+                                        document.resolve_sheet_point(hover, snap_to_grid)
+                                {
+                                    ui.painter().line_segment([screen, map(end_point)], thin);
+                                }
+                            }
+                            _ => {
+                                if let (Some(end), Some(hover)) =
+                                    (pending.get(1).copied(), hover)
+                                    && let Ok(mid) = document.resolve_sheet_point(hover, snap_to_grid)
+                                {
+                                    let points = arc_display_points(pending[0], mid, end);
+                                    for segment in points.windows(2) {
+                                        ui.painter().line_segment(
+                                            [map(segment[0]), map(segment[1])],
+                                            thin,
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                        SchematicTool::BusEntry => {
+                            if let Some(hover) = hover
+                                && let Ok(entry_start) =
+                                    document.resolve_sheet_point(hover, snap_to_grid)
+                            {
+                                let entry_end = Point::new(
+                                    entry_start.x + BUS_ENTRY_SIZE,
+                                    entry_start.y + BUS_ENTRY_SIZE,
+                                );
+                                ui.painter().line_segment(
+                                    [map(entry_start), map(entry_end)],
+                                    stroke,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
+                }
+            }
+
+            if let (Some(document), Some(transform)) = (self.schematic.as_ref(), transform)
+                && document.tool() == SchematicTool::BusEntry
+                && let Some(pointer) = response.hover_pos()
+            {
+                let local = pointer - rect.min;
+                let [hover_x, hover_y] =
+                    transform.screen_to_schematic(local.x as f64, local.y as f64);
+                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                if let Ok(entry_start) = document.resolve_sheet_point(
+                    Point::new(hover_x, hover_y),
+                    snap_to_grid,
+                ) {
+                    let entry_end = Point::new(
+                        entry_start.x + BUS_ENTRY_SIZE,
+                        entry_start.y + BUS_ENTRY_SIZE,
+                    );
+                    let map = |point: Point| {
+                        let [x, y] = transform.schematic_to_screen(point.x, point.y);
+                        rect.min + egui::vec2(x as f32, y as f32)
+                    };
+                    ui.painter().line_segment(
+                        [map(entry_start), map(entry_end)],
+                        egui::Stroke::new(1.5_f32, ACCENT),
+                    );
                 }
             }
 
@@ -8881,7 +9629,10 @@ impl StudioApp {
                     )
                 })
             {
-                if matches!(double_click_tool, Some(SchematicTool::Wire | SchematicTool::Bus)) {
+                if matches!(
+                    double_click_tool,
+                    Some(SchematicTool::Wire | SchematicTool::Bus | SchematicTool::Line)
+                ) {
                     self.finish_schematic_wire();
                 } else {
                     self.set_schematic_tool(SchematicTool::Select);
@@ -8994,6 +9745,18 @@ impl StudioApp {
                                                 &id.simple().to_string()[..8]
                                             )
                                         }
+                                        Some(SchematicSelection::Bus(id)) => {
+                                            format!("Selected bus {}.", &id.simple().to_string()[..8])
+                                        }
+                                        Some(SchematicSelection::BusEntry(id)) => {
+                                            format!(
+                                                "Selected bus entry {}.",
+                                                &id.simple().to_string()[..8]
+                                            )
+                                        }
+                                        Some(SchematicSelection::SheetGraphic(_)) => {
+                                            "Selected sheet graphic.".to_string()
+                                        }
                                         Some(
                                             SchematicSelection::Junction(_)
                                             | SchematicSelection::NoConnect(_)
@@ -9038,7 +9801,109 @@ impl StudioApp {
                                     Err(error) => Notice::error(error.to_string()),
                                 };
                             }
+                            SchematicTool::Line => {
+                                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                                let result = document.line_click(Point::new(x, y), snap_to_grid);
+                                self.schematic_notice = match result {
+                                    Ok(WireClick::Started) => document
+                                        .pending_start()
+                                        .map(|start| {
+                                            Notice::info(format!(
+                                                "Line start set at {:.2}, {:.2} mm. Click the next point.",
+                                                start.x, start.y
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Notice::error("Line start was not set.")
+                                        }),
+                                    Ok(WireClick::Continued) => Notice::info(
+                                        "Line point added. Continue, or double-click/Enter to finish.",
+                                    ),
+                                    Ok(WireClick::Added) => {
+                                        Notice::info("Line added. Click another start point.")
+                                    }
+                                    Err(error) => Notice::error(error.to_string()),
+                                };
+                            }
+                            SchematicTool::Rectangle => {
+                                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                                let result = document.rectangle_click(Point::new(x, y), snap_to_grid);
+                                self.schematic_notice = match result {
+                                    Ok(WireClick::Started) => document
+                                        .pending_start()
+                                        .map(|start| {
+                                            Notice::info(format!(
+                                                "Rectangle first corner set at {:.2}, {:.2} mm. Click the opposite corner.",
+                                                start.x, start.y
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Notice::error("Rectangle start was not set.")
+                                        }),
+                                    Ok(WireClick::Added) => {
+                                        refresh_editor = true;
+                                        Notice::info("Rectangle placed. Click to draw another.")
+                                    }
+                                    Ok(WireClick::Continued) => {
+                                        Notice::info("Rectangle point added.")
+                                    }
+                                    Err(error) => Notice::error(error.to_string()),
+                                };
+                            }
+                            SchematicTool::Circle => {
+                                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                                let result = document.circle_click(Point::new(x, y), snap_to_grid);
+                                self.schematic_notice = match result {
+                                    Ok(WireClick::Started) => document
+                                        .pending_start()
+                                        .map(|center| {
+                                            Notice::info(format!(
+                                                "Circle centre set at {:.2}, {:.2} mm. Click a point on the circle.",
+                                                center.x, center.y
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Notice::error("Circle centre was not set.")
+                                        }),
+                                    Ok(WireClick::Added) => {
+                                        refresh_editor = true;
+                                        Notice::info("Circle placed. Click to draw another.")
+                                    }
+                                    Ok(WireClick::Continued) => {
+                                        Notice::info("Circle point added.")
+                                    }
+                                    Err(error) => Notice::error(error.to_string()),
+                                };
+                            }
+                            SchematicTool::Arc => {
+                                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                                let result = document.arc_click(Point::new(x, y), snap_to_grid);
+                                self.schematic_notice = match result {
+                                    Ok(WireClick::Started) => document
+                                        .pending_start()
+                                        .map(|start| {
+                                            Notice::info(format!(
+                                                "Arc start set at {:.2}, {:.2} mm. Click the end point.",
+                                                start.x, start.y
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Notice::error("Arc start was not set.")
+                                        }),
+                                    Ok(WireClick::Continued) => Notice::info(
+                                        "Arc end set. Click a point on the arc to finish it.",
+                                    ),
+                                    Ok(WireClick::Added) => {
+                                        refresh_editor = true;
+                                        Notice::info("Arc placed. Click to draw another.")
+                                    }
+                                    Err(error) => Notice::error(error.to_string()),
+                                };
+                            }
                             SchematicTool::Text => {
+                                placement = Some(Point::new(x, y));
+                            }
+                            SchematicTool::BusEntry => {
                                 placement = Some(Point::new(x, y));
                             }
                             SchematicTool::Junction
@@ -10582,13 +11447,15 @@ fn draw_sheet_graphic(
     origin: egui::Pos2,
     transform: &SchematicTransform,
     graphic: &core::sheet::SheetGraphic,
+    offset: Point,
+    selected: bool,
 ) {
     use core::sheet::SheetGraphic;
     let map = |point: Point| {
-        let [x, y] = transform.schematic_to_screen(point.x, point.y);
+        let [x, y] = transform.schematic_to_screen(point.x + offset.x, point.y + offset.y);
         egui::pos2(origin.x + x as f32, origin.y + y as f32)
     };
-    let color = theme::schematic::NOTE;
+    let color = if selected { Color32::from_rgb(255, 215, 90) } else { theme::schematic::NOTE };
     let width = |value: f64| crate::schematic_canvas::mm(transform, value).max(1.0_f32);
     let fill_color = Color32::from_rgba_unmultiplied(0, 0, 194, 32);
     match graphic {
@@ -11340,23 +12207,46 @@ fn draw_schematic(
 
     if let Some(root) = active_sheet {
         for graphic in &root.graphics {
-            draw_sheet_graphic(&painter, rect.min, &transform, graphic);
+            let selection = SchematicSelection::SheetGraphic(graphic.id());
+            let selected = selections.contains(&selection);
+            let offset = preview_offset(selection);
+            draw_sheet_graphic(&painter, rect.min, &transform, graphic, offset, selected);
         }
         let bus_stroke = egui::Stroke::new(3.0_f32, theme::schematic::BUS);
         for bus in &root.buses {
+            let selection = SchematicSelection::Bus(bus.id);
+            let selected = selections.contains(&selection);
+            let offset = preview_offset(selection);
+            let stroke =
+                if selected { egui::Stroke::new(3.5_f32, selection_color) } else { bus_stroke };
             for segment in bus.points.windows(2) {
                 painter.line_segment(
-                    [map(segment[0].x, segment[0].y), map(segment[1].x, segment[1].y)],
-                    bus_stroke,
+                    [map_point(segment[0], offset), map_point(segment[1], offset)],
+                    stroke,
                 );
+            }
+            if selected {
+                for point in &bus.points {
+                    painter.circle_filled(map_point(*point, offset), 3.0, selection_color);
+                }
             }
         }
         for entry in &root.bus_entries {
+            let selection = SchematicSelection::BusEntry(entry.id);
+            let selected = selections.contains(&selection);
+            let offset = preview_offset(selection);
             let end = entry.end();
-            painter.line_segment(
-                [map(entry.position.x, entry.position.y), map(end.x, end.y)],
-                egui::Stroke::new(1.5_f32, theme::schematic::BUS),
-            );
+            let stroke = if selected {
+                egui::Stroke::new(2.5_f32, selection_color)
+            } else {
+                egui::Stroke::new(1.5_f32, theme::schematic::BUS)
+            };
+            painter
+                .line_segment([map_point(entry.position, offset), map_point(end, offset)], stroke);
+            if selected {
+                painter.circle_filled(map_point(entry.position, offset), 3.0, selection_color);
+                painter.circle_filled(map_point(end, offset), 3.0, selection_color);
+            }
         }
         let wire_stroke = egui::Stroke::new(1.5_f32, theme::schematic::WIRE);
         for wire in &root.wires {
@@ -12593,8 +13483,9 @@ mod tests {
         let revision = state.revision();
         let original = state.design().footprints[1].position;
 
+        let selected_id = state.design().footprints[1].id;
         let selection = state.select_at(Point::new(28.0, 15.0), 0.5).expect("footprint selected");
-        assert!(matches!(selection, BoardSelection::Footprint(1)));
+        assert_eq!(selection, BoardSelection::Footprint(selected_id));
         assert_eq!(state.revision(), revision);
         assert!(!state.dirty());
 
@@ -12855,6 +13746,8 @@ mod tests {
         document
             .place_sheet_arc(Point::new(10.0, 50.0), Point::new(15.0, 55.0), Point::new(20.0, 50.0))
             .expect("arc");
+        document.set_tool(SchematicTool::Select);
+        assert!(document.select_all() >= 6);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -12866,6 +13759,81 @@ mod tests {
             app.central_panel(context);
         });
         assert!(!output.shapes.is_empty(), "bus and graphics did not paint");
+
+        let document = app.schematic.as_mut().expect("schematic");
+        document.line_click(Point::new(10.0, 10.0), true).expect("start line preview");
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |context| {
+                app.central_panel(context);
+            },
+        );
+        assert!(!output.shapes.is_empty(), "line preview did not paint");
+    }
+
+    #[test]
+    fn schematic_bus_and_sheet_graphic_properties_render_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let document = app.schematic.as_mut().expect("schematic");
+        document.begin_bus(Point::new(10.16, 10.16)).expect("start bus");
+        document.bus_click(Point::new(30.48, 10.16), true).expect("bus point");
+        document.finish_bus().expect("finish bus");
+        document
+            .place_bus_entry(Point::new(20.32, 10.16), Point::new(2.54, -2.54))
+            .expect("bus entry");
+        document.place_sheet_text("Note", Point::new(60.96, 20.32)).expect("text");
+        document
+            .place_sheet_rectangle(Point::new(10.16, 25.4), Point::new(30.48, 40.64))
+            .expect("rectangle");
+        document.set_tool(SchematicTool::Select);
+        let render = |app: &mut StudioApp| {
+            let output = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    app.schematic_selection_editor(ui);
+                });
+            });
+            rendered_text(&output)
+        };
+        document.select_at(Point::new(25.4, 10.16), 0.5).expect("select bus");
+        let texts = render(&mut app);
+        assert!(texts.iter().any(|text| text == "Bus"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Length"), "{texts:?}");
+
+        app.schematic
+            .as_mut()
+            .expect("schematic")
+            .select_at(Point::new(21.59, 8.89), 0.2)
+            .expect("select bus entry");
+        let texts = render(&mut app);
+        assert!(texts.iter().any(|text| text == "Bus Entry"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Size X"), "{texts:?}");
+
+        app.schematic
+            .as_mut()
+            .expect("schematic")
+            .select_at(Point::new(61.5, 20.6), 0.2)
+            .expect("select text");
+        let texts = render(&mut app);
+        assert!(texts.iter().any(|text| text == "Text"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Font Size"), "{texts:?}");
+
+        app.schematic
+            .as_mut()
+            .expect("schematic")
+            .select_at(Point::new(20.32, 25.4), 0.2)
+            .expect("select rectangle");
+        let texts = render(&mut app);
+        assert!(texts.iter().any(|text| text == "Rectangle"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Stroke Width"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Filled"), "{texts:?}");
     }
 
     #[test]
@@ -14783,6 +15751,31 @@ mod tests {
         });
         let filter = app.schematic.as_ref().expect("schematic").selection_filter();
         assert!(filter.junctions && filter.no_connects);
+
+        let text_id = app
+            .schematic
+            .as_mut()
+            .expect("schematic")
+            .place_sheet_text("Note", Point::new(250.0, 180.0))
+            .expect("text note");
+        app.schematic_filter_view.graphics = false;
+        app.schematic_filter_view.text = false;
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.schematic_selection_filter(ui));
+        });
+        assert_eq!(
+            app.schematic.as_mut().expect("schematic").select_at(Point::new(251.0, 180.5), 0.2),
+            None
+        );
+        app.schematic_filter_view.graphics = true;
+        app.schematic_filter_view.text = true;
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.schematic_selection_filter(ui));
+        });
+        assert_eq!(
+            app.schematic.as_mut().expect("schematic").select_at(Point::new(251.0, 180.5), 0.2),
+            Some(SchematicSelection::SheetGraphic(text_id))
+        );
     }
 
     #[test]
@@ -14957,6 +15950,14 @@ mod tests {
         assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Text);
         press_key(&context, &mut app, egui::Key::B, egui::Modifiers::NONE);
         assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Bus);
+        press_key(&context, &mut app, egui::Key::I, egui::Modifiers::NONE);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Line);
+        press_key(&context, &mut app, egui::Key::Z, egui::Modifiers::NONE);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::BusEntry);
+        app.run_schematic_menu_command(SchematicMenuCommand::DrawArcs, &context);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Arc);
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Select);
 
         let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
         app.select_schematic_component(component_id);

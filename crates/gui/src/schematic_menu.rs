@@ -260,6 +260,7 @@ impl SchematicMenuCommand {
                 | Self::ShowErcWarnings
                 | Self::ShowErcExclusions
                 | Self::ShowBusSyntaxHelp
+                | Self::DrawArcs
                 | Self::PreviousMarker
                 | Self::NextMarker
                 | Self::ExcludeMarker

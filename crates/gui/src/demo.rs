@@ -37,6 +37,10 @@ fn footprint(
     outline: Outline,
 ) -> Footprint {
     Footprint {
+        id: Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("kaicad-demo-footprint|{name}|{reference}").as_bytes(),
+        ),
         name: name.to_string(),
         reference_designator: reference.to_string(),
         position,

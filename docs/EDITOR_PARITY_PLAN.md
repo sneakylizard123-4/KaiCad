@@ -14,12 +14,14 @@ the UI-15 KiCad schematic view/keybind alignment slice, the UI-16 schematic
 grid-preset and dock-control slice, the UI-17 Properties-grid/Hierarchy-tree
 slice, the UI-18 schematic top-bar action slice, the UI-19 schematic library
 management slice, the UI-20 schematic annotation dialog slice, the UI-21
-connectivity ERC slice and the UI-24 bus/graphics/reused-sheet-instance slice
-are implemented and verified (585 workspace tests). Editing global/system
-library tables and user/third-party global libraries, full library/symbol
-editing, bus unfolding/member connectivity, directive labels, full graphic tool
-dialogs, reused-sheet annotation tables, lasso/pin selection, remaining ERC
-providers and output workflows and a bounded standalone PCB slice remain open.
+connectivity ERC slice, the UI-24 bus/graphics/reused-sheet-instance slice and
+the UI-25 bus/graphics editing and bus-aware ERC slice are implemented and
+verified (603 workspace tests). Editing global/system library tables and
+user/third-party global libraries, full library/symbol editing, bus unfolding
+and bus-net connectivity, directive labels, remaining graphic tool dialogs and
+text boxes/tables/rule areas, reused-sheet annotation tables, lasso/pin
+selection, remaining ERC providers and output workflows and a bounded
+standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -88,7 +90,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 585.
+the current verified workspace total is 603.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -494,10 +496,10 @@ no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests
   hidden `.autosave.kicad_sch` snapshot while dirty and clears it on save, and
   persists schematic display settings under the `.kicad_pro` `kaicad` key.
 - **Still open:** lasso/pin selection, general object property dialogs,
-  full bus unfolding/connectivity, full graphic tool dialogs, full library
-  manager/editor, remaining ERC providers, reused-sheet annotation tables,
-  full import/export workflows, configurable grid/preferences and PCB
-  integration.
+  full bus unfolding and bus-net connectivity, remaining graphic tool dialogs
+  and text boxes/tables/rule areas, full library manager/editor, remaining ERC
+  providers, reused-sheet annotation tables, full import/export workflows,
+  configurable grid/preferences and PCB integration.
 
 **Verified evidence:** 535 workspace tests pass. New tests cover catalog
 resolution and filtering, chooser/unit/power placement, field style edits,
@@ -742,7 +744,7 @@ and reload.
 
 - `schematic::run_connectivity_erc` now builds a physical connectivity graph
   from wires, pins, labels, child-sheet pins, junctions and no-connect markers
-  and evaluates 25 KiCad-keyed rules with KiCad default severities and messages,
+  and evaluates KiCad-keyed rules (26 after UI-25) with KiCad default severities and messages,
   including the 12×12 pin conflict matrix and signal/power driver rules.
   `CONNECTIVITY_ERC_RULES` lists every rule and default severity;
   `apply_erc_severity_overrides` ignores or rewrites findings deterministically.
@@ -830,14 +832,49 @@ Sheet Properties dialog labels, apply/error handling and targeted Add Child.
   deterministic UUIDv5 ids; true ancestor-path cycles are skipped with a
   warning. Bundle and hierarchy save write each shared child file once and
   `sheet_file_count` counts distinct files.
-- **Still open:** bus unfolding and member/net connectivity, bus labels in
+- **Still open at UI-24:** bus unfolding and member/net connectivity, bus labels in
   connectivity/ERC, directive labels, rectangle/circle/arc/line GUI tools,
   bus/graphic selection, editing and deletion, text-box/table/image objects and
-  KiCad per-instance symbol reference/page tables.
+  KiCad per-instance symbol reference/page tables. UI-25 later closed the
+  interactive tools, selection/editing and bus-label ERC items; bus unfolding,
+  text-box/table/image objects and per-instance tables remain open.
 
 **Verified evidence:** parser tests cover bus/entry/graphics parse-write-reopen
 and repeated-sheet load/save; GUI document and headless paint tests cover bus
 chains, graphic placement, undo/redo, round-trip and rendering without a window.
+
+### UI-25 — Interactive bus/graphic tools, editing and bus-aware ERC
+
+**Status: complete for the documented subset.**
+
+- `SchematicTool` adds `Line`, `Rectangle`, `Circle`, `Arc` and `BusEntry`;
+  `SchematicSelection` adds `Bus`, `BusEntry` and `SheetGraphic`. Buses and
+  entries follow the `wires` selection filter; app-local graphics/text flags
+  gate non-electrical sheet graphics and text notes without changing the
+  public `SelectionFilter` API.
+- Undoable document APIs add shape tool clicks/finish, bus/entry/graphic
+  clipboard copy/paste, move, delete, selection bounds/hit tests and text/style
+  editing (`set_selected_sheet_graphic_text`,
+  `set_selected_sheet_graphic_style`). Studio wires `I` Draw Lines, `Z`
+  Wire-to-Bus Entries, toolbar/menu rectangle, circle and arc tools with
+  previews, selection rendering, Properties editing, context/delete support
+  and message-panel fields.
+- `schematic::parse_bus_members` expands vector buses (`DATA[0..7]`) and group
+  buses (`CTRL{EN RST}`), unnamed groups and nested vector tokens. Bus labels
+  are excluded from signal nets and dangling-label checks; conflicting bus
+  labels on connected buses use `multiple_net_names`; wire labels connected
+  through bus entries must match a bus member or report `net_not_bus_member`;
+  bus-entry endpoints count for dangling-wire checks while entries remain
+  graphical.
+- **Still open:** bus unfolding and bus-net synthesis, bus aliases, directive
+  labels, rule areas, text-box/table/image objects and full graphic style
+  dialogs.
+
+**Verified evidence:** document tests cover shape tools, selection, style/text
+editing, clipboard, filters and round-trip; app headless tests cover keybinds,
+menus, selection filter mapping, properties and canvas paint; schematic tests
+cover bus expansion rules, bus-label exclusion, dangling endpoints, membership
+and conflicting bus names.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
@@ -903,10 +940,11 @@ correct netlist.
 **Status: partial; UI-14 delivered the core slice and UI-21 expanded ERC.**
 Deterministic connection points and net identity cover component pins, wires,
 junctions, labels, power symbols and sheet pins, with a netlist adapter, Net
-Navigator highlight, ERC window/markers/navigation and 25 KiCad-keyed rules
-including the 12×12 pin conflict matrix, driver rules, severity configuration
-and persistent exclusions. Remaining KiCad ERC providers, full net-name
-priority edge cases, buses and a user-editable conflict matrix remain open.
+Navigator highlight, ERC window/markers/navigation and 26 KiCad-keyed rules
+including the 12×12 pin conflict matrix, driver rules, bus-label member checks,
+severity configuration and persistent exclusions. Remaining KiCad ERC providers,
+full net-name priority edge cases, full bus unfolding/bus-net connectivity, rule
+areas and a user-editable conflict matrix remain open.
 Child-sheet files and active-sheet editing landed in UI-14; reused-sheet
 instances and full sheet management remain open.
 
@@ -929,9 +967,19 @@ This gate precedes reliable schematic-to-board synchronization.
 
 ### PCB-1 — Standalone board editing foundation
 
-**Status: planned; may proceed in parallel with schematic M2–M4.** This is
-manual board editing, not schematic-derived connectivity, forward annotation or
-a ratsnest.
+**Status: partial; the engine and headless-editor slice landed on 2026-12-23.**
+The Studio PCB surface is still schematic-only, so the inspector and file
+placement UI are not wired yet. This is manual board editing, not
+schematic-derived connectivity, forward annotation or a ratsnest.
+
+Landed: stable footprint UUIDs (KiCad source UUIDs preserved, deterministic
+UUIDv5 ids for old JSON), validated board-local nets and pad-net assignment,
+explicit `.kicad_mod` placement with preview/commit/cancel, unique reference
+allocation, one shared KiCad-axis placed-pad transform used by DRC, routing,
+rendering and editor snapping/hit testing, DRC preflight and undo for each edit.
+Board rotation maps `(x, y)` to `(x cos + y sin, y cos - x sin)`; pad angles
+are absolute; flipping mirrors local `y` and maps angles to `180 - angle`.
+Still open: the Studio PCB inspector and file placement workflow.
 
 - Add stable footprint UUID identity and migrate board selection away from
   vector indices. Preserve KiCad footprint UUIDs and provide deterministic IDs

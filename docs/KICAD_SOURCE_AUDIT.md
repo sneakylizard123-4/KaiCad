@@ -17,7 +17,7 @@ KaiCad?** It is a source-inventory companion to the
 - **KaiCad reference:** current workspace on 2026-12-20: `crates/core`,
   `gui`, `schematic`, `pcb`, `renderer`, `kicad-parser`, `kai-cad`, `plugin`,
   `store`, `ai`, `collab`, current tests and documentation. Verified baseline:
-  **585 passing workspace tests**.
+  **603 passing workspace tests**.
 - **Method:** walked the KiCad top-level application and `common/` source trees,
   counted source/dialog/CLI command units, inspected key source files where
   behavior mattered, and checked each area against KaiCad code, tests and docs.
@@ -35,7 +35,7 @@ KaiCad?** It is a source-inventory companion to the
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic opening, dirty prompts, native file dialogs, schematic autosave/backup, per-project display settings | Templates/import, jobsets, local history, update manager, PCM, general project settings, diff/merge |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering and editing APIs, fields table, find/replace, geometry-derived nets, 25 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, menus/panels | Full library manager/editor, bus unfolding/member connectivity, directive labels, complete graphic tools, lasso/pin selection, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, geometry-derived nets with bus-label member expansion, 26 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, menus/panels | Full library manager/editor, bus unfolding and bus-net connectivity, directive labels, remaining graphic tools and text boxes/tables/rule areas, lasso/pin selection, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
@@ -175,12 +175,14 @@ Unported workflows include:
 ### 1.2 ERC (`eeschema/erc`)
 
 KiCad's ERC is a full rule engine plus interactive marker/exclusion/settings UI
-and job output. KaiCad implements 25 KiCad-keyed connectivity rules in a GUI ERC
+and job output. KaiCad implements 26 KiCad-keyed connectivity rules in a GUI ERC
 window with severity text, active-sheet markers and go-to-sheet links, including
-the 12×12 pin-conflict matrix, driver rules, naming/grid/ground issues and
-annotation/duplicate checks, plus persisted per-rule severities and marker
-exclusions. Remaining providers include embedded-symbol/library mismatch and
-simulation-model checks. KiCad
+the 12×12 pin-conflict matrix, driver rules, naming/grid/ground issues,
+bus-label exclusion, vector/group bus member expansion, `net_not_bus_member`,
+conflicting bus label names and annotation/duplicate checks, plus persisted
+per-rule severities and marker exclusions. Remaining providers include
+embedded-symbol/library mismatch and simulation-model checks; full bus
+unfolding/net synthesis and rule areas remain open. KiCad
 tests visible in `erc.cpp` cover, among others: duplicate sheet names and
 suffixes, reference suffixes/mismatches, annotation state, multi-unit and
 missing-unit footprints, stale/duplicate/bad/unmapped pin maps, empty power

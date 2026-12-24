@@ -41,8 +41,8 @@ pub use document::{
     load_schematic, save_design, save_schematic,
 };
 pub use editor::{
-    BoardSelection, MAX_EDIT_HISTORY, MOVE_GRID, PAD_SNAP_RADIUS, RouteClick, RouteEditError,
-    SelectionEditError, TrackEditor, footprint_board_bounds,
+    BoardSelection, MAX_EDIT_HISTORY, MOVE_GRID, PAD_SNAP_RADIUS, PadNetEditError, PlacementError,
+    RouteClick, RouteEditError, SelectionEditError, TrackEditor, footprint_board_bounds,
 };
 pub use launcher::{
     LauncherDocumentKind, MAX_RECENT_DOCUMENTS, MAX_RECENT_PROJECTS, RecentDocument,

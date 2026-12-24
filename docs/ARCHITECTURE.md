@@ -30,7 +30,7 @@
 > sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
 > persisted severities and exclusions, label orientation editing, find/replace,
 > Symbol Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 585 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 603 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -143,11 +143,14 @@ find/replace, right-click context menus,
 geometry-derived connectivity with Net Navigator and ERC markers with
 persisted rule severities and exclusions, the eight KiCad schematic menus and
 Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter
-panes, plus typed bus/bus-entry/sheet-graphic rendering, a continuous bus
-tool, a text tool, and reused child-sheet instances with deterministic cloned
-object ids. Footprint/pad editing, full bus unfolding/member connectivity,
-directive labels, full graphic tool dialogs, lasso/pin selection, a full symbol
-library manager/editor, reused-sheet annotation tables and cross-probing remain
+panes, plus typed bus/bus-entry/sheet-graphic rendering, continuous bus/line
+tools, text/rectangle/circle/arc and bus-entry tools, selection/move/copy/paste/
+delete and style/text editing for buses, entries and graphics, bus-label member
+expansion with bus-aware ERC, and reused child-sheet instances with deterministic
+cloned object ids. Footprint/pad editing, full bus unfolding and bus-net
+connectivity, directive labels, remaining graphic tool dialogs and text
+boxes/tables/rule areas, lasso/pin selection, a full symbol library
+manager/editor, reused-sheet annotation tables and cross-probing remain
 unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
@@ -253,10 +256,13 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
 - `board` — `BoardZone`, `ZoneFill`, `ZoneKeepout`, `BoardArc`,
   `BoardGraphic`/`BoardGraphicKind`, arc sampling and polygon-distance helpers
   used by DRC and the KiCad parser.
-- `footprint` — `Footprint` (with a board `position`), `PadPosition` (with
-  copper `width`/`height`, counter-clockwise `rotation` in degrees and optional
-  `net_id`), `PadType`, `PadShape` (rect, roundrect, oval, circle, trapezoid),
-  `PadPosition::local_outline`, `Outline`,
+- `footprint` — `Footprint` (with a stable `id`, board `position`, `rotation`
+  and side `layer`, plus `rotate_by`/`flip` and the shared `placed_pads`
+  transform), `PlacedPad` (board-space pad centre, absolute rotation, net and
+  shape outline), `PadPosition` (with copper `width`/`height`, KiCad-axis
+  absolute `rotation` in degrees and optional `net_id`), `PadType`, `PadShape`
+  (rect, roundrect, oval, circle, trapezoid), `PadPosition::local_outline`,
+  `rotate_board_xy`, `Outline`,
   `OutlineShape::{Rectangle, RoundedRectangle}`, plus `FootprintLibrary`
   (`sorted`, `find`, `to_json`, `from_json`, `save`, `load`) and
   `FootprintLibraryError`. Missing placement and pad-size fields default, so
@@ -297,8 +303,10 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
   `core::PcbOutline`/`core::PcbLayer`/`core::Stackup`/`core::Point`, plus
   `Track` (copper `width`, default `0.25` mm), `Via` (optional `net_id`,
   `diameter`/`drill`, defaults `0.6`/`0.3` mm) and the semantic zone/arc/
-  graphic types in `pcb::board`. Missing fields load with their defaults, so
-  older documents still open.
+  graphic types in `pcb::board`. Footprint ids are preserved or assigned
+  deterministically by `ensure_footprint_ids`; `footprint_by_id`,
+  `placed_pads`, `create_net` and `assign_pad_net` provide PCB-1 board APIs.
+  Missing fields load with their defaults, so older documents still open.
 
 `PcbDesign::copper_layer_count` is implemented and honours the stackup.
 `copper_layer_ids` exposes stackup order and `net_ids` returns sorted, unique
@@ -926,7 +934,7 @@ plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
 semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
 reused-sheet instance loading and opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
-coverage job), and documentation. The workspace has **585 passing tests**.
+coverage job), and documentation. The workspace has **603 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

@@ -3,9 +3,14 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use uuid::Uuid;
+
 /// A PCB footprint representing a component's physical dimensions and properties.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Footprint {
+    /// Stable footprint UUID, preserved from KiCad or assigned deterministically.
+    #[serde(default)]
+    pub id: Uuid,
     pub name: String,
     pub reference_designator: String,
     /// Placement origin on the board in millimetres. Pad coordinates are
@@ -32,6 +37,7 @@ fn default_footprint_layer() -> String {
 impl Default for Footprint {
     fn default() -> Self {
         Self {
+            id: Uuid::nil(),
             name: String::new(),
             reference_designator: String::new(),
             position: core::Point::default(),
@@ -41,6 +47,131 @@ impl Default for Footprint {
             outline: Outline::default(),
             preserved: Vec::new(),
         }
+    }
+}
+
+/// Normalize an angle in degrees to the `0..360` range.
+pub fn normalize_degrees(degrees: f64) -> f64 {
+    degrees.rem_euclid(360.0)
+}
+
+/// Rotate a board-space offset by `degrees`, matching KiCad's board axes.
+///
+/// Board `y` grows downward. A positive angle rotates counter-clockwise on
+/// screen: `(1, 0)` becomes `(0, -1)` at 90 degrees.
+pub fn rotate_board_xy(x: f64, y: f64, degrees: f64) -> (f64, f64) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    (x * cos + y * sin, y * cos - x * sin)
+}
+
+/// Rotate a board-space point offset by `degrees`, matching KiCad's board axes.
+pub fn rotate_board_point(point: core::Point, degrees: f64) -> core::Point {
+    let (x, y) = rotate_board_xy(point.x, point.y, degrees);
+    core::Point::new(x, y)
+}
+
+/// One footprint pad placed in board coordinates.
+///
+/// This is the single authoritative pad transform shared by the board model,
+/// DRC, routing, rendering and editor snapping. Pad angles are absolute
+/// board-frame angles, as stored by KiCad.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedPad {
+    /// Stable id of the owning footprint.
+    pub footprint_id: Uuid,
+    /// Zero-based index of the pad inside the footprint.
+    pub pad_index: usize,
+    /// Owning footprint reference.
+    pub reference: String,
+    /// Pad number or name.
+    pub number: String,
+    /// Pad centre in board coordinates.
+    pub center: core::Point,
+    /// Pad orientation in board degrees.
+    pub rotation: f64,
+    /// Copper width in millimetres.
+    pub width: f64,
+    /// Copper height in millimetres.
+    pub height: f64,
+    /// Pad type.
+    pub pad_type: PadType,
+    /// Assigned net, when one is set.
+    pub net_id: Option<Uuid>,
+    /// Shape-accurate copper outline in board coordinates.
+    pub outline: Vec<core::Point>,
+}
+
+impl Footprint {
+    /// Whether this footprint is placed on a bottom-side layer.
+    pub fn is_bottom(&self) -> bool {
+        self.layer.starts_with('B')
+    }
+
+    /// Rotate the footprint and all pad orientations by `degrees`.
+    ///
+    /// Pad positions stay in the footprint frame. Pad angles are absolute, so
+    /// they change with the footprint orientation, matching KiCad.
+    pub fn rotate_by(&mut self, degrees: f64) {
+        if !degrees.is_finite() {
+            return;
+        }
+        self.rotation = normalize_degrees(self.rotation + degrees);
+        for pad in &mut self.pad_positions {
+            if pad.rotation.is_finite() {
+                pad.rotation = normalize_degrees(pad.rotation + degrees);
+            }
+        }
+    }
+
+    /// Flip the footprint to the other side of the board.
+    ///
+    /// Matches KiCad around the footprint origin: local `y` is mirrored, the
+    /// footprint angle becomes `180 - angle` and pad angles become
+    /// `180 - angle`.
+    pub fn flip(&mut self) {
+        self.layer = if self.is_bottom() { "F.Cu" } else { "B.Cu" }.to_string();
+        if self.rotation.is_finite() {
+            self.rotation = normalize_degrees(180.0 - self.rotation);
+        }
+        for pad in &mut self.pad_positions {
+            pad.y = -pad.y;
+            if pad.rotation.is_finite() {
+                pad.rotation = normalize_degrees(180.0 - pad.rotation);
+            }
+        }
+    }
+
+    /// Place one pad in board coordinates.
+    pub fn placed_pad(&self, index: usize) -> Option<PlacedPad> {
+        let pad = self.pad_positions.get(index)?;
+        let (offset_x, offset_y) = rotate_board_xy(pad.x, pad.y, self.rotation);
+        let center = core::Point::new(self.position.x + offset_x, self.position.y + offset_y);
+        let outline = pad
+            .base_outline()
+            .into_iter()
+            .map(|point| {
+                let rotated = rotate_board_point(point, pad.rotation);
+                core::Point::new(center.x + rotated.x, center.y + rotated.y)
+            })
+            .collect();
+        Some(PlacedPad {
+            footprint_id: self.id,
+            pad_index: index,
+            reference: self.reference_designator.clone(),
+            number: pad.number.clone(),
+            center,
+            rotation: pad.rotation,
+            width: pad.width,
+            height: pad.height,
+            pad_type: pad.pad_type,
+            net_id: pad.net_id,
+            outline,
+        })
+    }
+
+    /// Place every pad in board coordinates in footprint order.
+    pub fn placed_pads(&self) -> Vec<PlacedPad> {
+        (0..self.pad_positions.len()).filter_map(|index| self.placed_pad(index)).collect()
     }
 }
 
@@ -162,6 +293,14 @@ impl PadPosition {
     /// bounding rectangle because their primitives remain source-preserved;
     /// the DRC reports that approximation separately.
     pub fn local_outline(&self) -> Vec<core::Point> {
+        self.base_outline()
+            .into_iter()
+            .map(|point| rotate_board_point(point, self.rotation))
+            .collect()
+    }
+
+    /// Unrotated pad outline in pad-local coordinates.
+    pub(crate) fn base_outline(&self) -> Vec<core::Point> {
         if !self.width.is_finite()
             || !self.height.is_finite()
             || self.width <= 0.0
@@ -171,7 +310,7 @@ impl PadPosition {
         }
         let half_width = self.width / 2.0;
         let half_height = self.height / 2.0;
-        let mut points = match self.shape_kind() {
+        match self.shape_kind() {
             PadShape::Rect | PadShape::Custom | PadShape::Other => vec![
                 core::Point::new(-half_width, -half_height),
                 core::Point::new(half_width, -half_height),
@@ -196,17 +335,8 @@ impl PadPosition {
                     core::Point::new(-half_width - dx, half_height + dy),
                 ]
             }
-        };
-        for point in &mut points {
-            *point = rotate_point(*point, self.rotation);
         }
-        points
     }
-}
-
-fn rotate_point(point: core::Point, degrees: f64) -> core::Point {
-    let (sin, cos) = degrees.to_radians().sin_cos();
-    core::Point::new(point.x * cos - point.y * sin, point.x * sin + point.y * cos)
 }
 
 fn ellipse_outline(rx: f64, ry: f64, segments: usize) -> Vec<core::Point> {
@@ -629,5 +759,61 @@ mod tests {
         value.as_object_mut().expect("pad is an object").remove("number");
         let old: PadPosition = serde_json::from_value(value).expect("old pad parses");
         assert!(old.number.is_empty());
+    }
+
+    #[test]
+    fn footprint_ids_default_to_nil_and_load_from_old_json() {
+        assert!(Footprint::default().id.is_nil());
+        let footprint: Footprint = serde_json::from_str(
+            r#"{"name":"R","reference_designator":"R1","pad_positions":[],"outline":{"shape":{"Rectangle":{"x":0.0,"y":0.0,"width":1.0,"height":1.0}},"copper":false}}"#,
+        )
+        .expect("old footprint JSON loads");
+        assert!(footprint.id.is_nil());
+    }
+
+    #[test]
+    fn placed_pads_follow_kicad_rotation_and_flip_rules() {
+        let mut footprint = Footprint {
+            name: "T".into(),
+            reference_designator: "U1".into(),
+            position: core::Point::new(25.0, 15.0),
+            rotation: 90.0,
+            pad_positions: vec![PadPosition {
+                number: "1".into(),
+                x: 1.0,
+                y: 2.0,
+                pad_type: PadType::SurfaceMount,
+                width: 2.0,
+                height: 1.0,
+                rotation: 0.0,
+                ..PadPosition::default()
+            }],
+            ..Footprint::default()
+        };
+        let placed = footprint.placed_pad(0).expect("placed pad");
+        assert!((placed.center.x - 27.0).abs() < 1e-9);
+        assert!((placed.center.y - 14.0).abs() < 1e-9);
+        assert_eq!(placed.rotation, 0.0);
+
+        footprint.rotate_by(90.0);
+        assert_eq!(footprint.rotation, 180.0);
+        assert_eq!(footprint.pad_positions[0].rotation, 90.0);
+        let rotated = footprint.placed_pad(0).expect("rotated pad");
+        assert!((rotated.center.x - 24.0).abs() < 1e-9);
+        assert!((rotated.center.y - 13.0).abs() < 1e-9);
+        assert_eq!(rotated.rotation, 90.0);
+
+        footprint.rotation = 0.0;
+        footprint.position = core::Point::new(10.0, 10.0);
+        footprint.pad_positions[0].rotation = 0.0;
+        footprint.flip();
+        assert_eq!(footprint.layer, "B.Cu");
+        assert_eq!(footprint.rotation, 180.0);
+        assert_eq!(footprint.pad_positions[0].y, -2.0);
+        assert_eq!(footprint.pad_positions[0].rotation, 180.0);
+        let flipped = footprint.placed_pad(0).expect("flipped pad");
+        assert!((flipped.center.x - 9.0).abs() < 1e-9);
+        assert!((flipped.center.y - 12.0).abs() < 1e-9);
+        assert_eq!(flipped.rotation, 180.0);
     }
 }

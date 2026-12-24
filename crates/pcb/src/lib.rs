@@ -11,7 +11,8 @@ pub use board::{
 };
 pub use drc::{DrcReport, DrcRules, DrcRulesError, DrcSeverity, DrcViolation, run_drc};
 pub use footprint::{
-    Footprint, FootprintLibrary, FootprintLibraryError, PadPosition, PadShape, PadType,
+    Footprint, FootprintLibrary, FootprintLibraryError, PadPosition, PadShape, PadType, PlacedPad,
+    normalize_degrees, rotate_board_point, rotate_board_xy,
 };
 pub use layer::{LayerIssue, LayerIssueKind, LayerStack};
 
@@ -57,6 +58,56 @@ pub struct PcbNet {
     pub name: String,
 }
 
+/// Why a board-local net could not be created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetError {
+    /// Net names must contain a non-whitespace character.
+    EmptyName,
+    /// A declared net already has this exact name.
+    DuplicateName(String),
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyName => write!(formatter, "enter a non-empty net name"),
+            Self::DuplicateName(name) => write!(formatter, "net `{name}` already exists"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+/// Why a pad net assignment was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PadNetError {
+    /// No footprint has this stable id.
+    MissingFootprint(uuid::Uuid),
+    /// The footprint has no pad at this index.
+    MissingPad {
+        /// Footprint that owns the pad.
+        footprint: uuid::Uuid,
+        /// Requested pad index.
+        pad: usize,
+    },
+    /// The requested net is not declared on the board.
+    UnknownNet(uuid::Uuid),
+}
+
+impl std::fmt::Display for PadNetError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingFootprint(id) => write!(formatter, "footprint {id} is not on the board"),
+            Self::MissingPad { footprint, pad } => {
+                write!(formatter, "footprint {footprint} has no pad {pad}")
+            }
+            Self::UnknownNet(id) => write!(formatter, "net {id} is not declared on the board"),
+        }
+    }
+}
+
+impl std::error::Error for PadNetError {}
+
 impl Default for PcbDesign {
     fn default() -> Self {
         Self {
@@ -100,8 +151,9 @@ impl CopperRect {
     fn local_point(&self, point: &core::Point) -> core::Point {
         let dx = point.x - self.center.x;
         let dy = point.y - self.center.y;
-        let (sin, cos) = self.rotation.sin_cos();
-        core::Point::new(dx * cos + dy * sin, -dx * sin + dy * cos)
+        let degrees = self.rotation.to_degrees();
+        let (x, y) = footprint::rotate_board_xy(dx, dy, -degrees);
+        core::Point::new(x, y)
     }
 
     pub(crate) fn corners(&self) -> [core::Point; 4] {
@@ -111,12 +163,10 @@ impl CopperRect {
             core::Point::new(self.half_width, self.half_height),
             core::Point::new(-self.half_width, self.half_height),
         ];
-        let (sin, cos) = self.rotation.sin_cos();
+        let degrees = self.rotation.to_degrees();
         local.map(|point| {
-            core::Point::new(
-                self.center.x + point.x * cos - point.y * sin,
-                self.center.y + point.x * sin + point.y * cos,
-            )
+            let (x, y) = footprint::rotate_board_xy(point.x, point.y, degrees);
+            core::Point::new(self.center.x + x, self.center.y + y)
         })
     }
 
@@ -347,12 +397,105 @@ impl PcbDesign {
         }
     }
 
+    /// Assign deterministic ids to footprints that have none or duplicate one.
+    ///
+    /// Imported KiCad footprints keep their source UUID. Older KaiCad JSON
+    /// documents get deterministic UUIDv5 ids derived from document order and
+    /// footprint content, so repeated loads give the same ids.
+    pub fn ensure_footprint_ids(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for (index, footprint) in self.footprints.iter_mut().enumerate() {
+            let duplicate = !footprint.id.is_nil() && !seen.insert(footprint.id);
+            if footprint.id.is_nil() || duplicate {
+                let base = if footprint.id.is_nil() {
+                    format!(
+                        "kaicad-footprint|{}|{}|{}|{}|{}|{}|{}",
+                        index,
+                        footprint.name,
+                        footprint.reference_designator,
+                        footprint.position.x.to_bits(),
+                        footprint.position.y.to_bits(),
+                        footprint.rotation.to_bits(),
+                        footprint.layer
+                    )
+                } else {
+                    format!("kaicad-footprint-duplicate|{}|{}", index, footprint.id)
+                };
+                let mut salt = 0u32;
+                loop {
+                    let source = if salt == 0 { base.clone() } else { format!("{base}|{salt}") };
+                    let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, source.as_bytes());
+                    if seen.insert(id) {
+                        footprint.id = id;
+                        break;
+                    }
+                    salt += 1;
+                }
+            }
+        }
+    }
+
+    /// Look up a footprint by its stable id.
+    pub fn footprint_by_id(&self, id: uuid::Uuid) -> Option<&footprint::Footprint> {
+        self.footprints.iter().find(|footprint| footprint.id == id)
+    }
+
+    /// Index of a footprint with this stable id.
+    pub fn footprint_index(&self, id: uuid::Uuid) -> Option<usize> {
+        self.footprints.iter().position(|footprint| footprint.id == id)
+    }
+
+    /// Every placed pad in board coordinates.
+    pub fn placed_pads(&self) -> Vec<footprint::PlacedPad> {
+        self.footprints.iter().flat_map(|footprint| footprint.placed_pads()).collect()
+    }
+
+    /// Create and validate a board-local named net.
+    pub fn create_net(&mut self, name: &str) -> Result<uuid::Uuid, NetError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(NetError::EmptyName);
+        }
+        if self.nets.iter().any(|net| net.name == name) {
+            return Err(NetError::DuplicateName(name.to_string()));
+        }
+        let id = uuid::Uuid::new_v4();
+        self.nets.push(PcbNet { id, name: name.to_string() });
+        Ok(id)
+    }
+
+    /// Assign an existing declared net, or no net, to a footprint pad.
+    pub fn assign_pad_net(
+        &mut self,
+        footprint_id: uuid::Uuid,
+        pad_index: usize,
+        net_id: Option<uuid::Uuid>,
+    ) -> Result<(), PadNetError> {
+        if let Some(id) = net_id {
+            if id.is_nil() || !self.nets.iter().any(|net| net.id == id) {
+                return Err(PadNetError::UnknownNet(id));
+            }
+        }
+        if self.footprint_index(footprint_id).is_none() {
+            return Err(PadNetError::MissingFootprint(footprint_id));
+        }
+        let footprint = self
+            .footprints
+            .iter_mut()
+            .find(|footprint| footprint.id == footprint_id)
+            .expect("footprint index was checked");
+        let Some(pad) = footprint.pad_positions.get_mut(pad_index) else {
+            return Err(PadNetError::MissingPad { footprint: footprint_id, pad: pad_index });
+        };
+        pad.net_id = net_id;
+        Ok(())
+    }
+
     /// Placed pad copper with absolute coordinates and layer coverage.
     ///
     /// Through-hole pads occupy every copper layer; surface-mount and tented
     /// pads occupy the copper layer named by [`footprint::Footprint::layer`].
-    /// Pads keep their relative coordinates, rotate with the footprint and are
-    /// offset by [`footprint::Footprint::position`].
+    /// Pads use the shared [`footprint::Footprint::placed_pads`] transform.
     pub(crate) fn pad_copper(&self) -> Vec<PadCopper> {
         let copper = self.copper_layer_ids();
         let top = self.top_copper_layer();
@@ -365,58 +508,36 @@ impl PcbDesign {
                 .iter()
                 .find(|layer| layer.name == footprint.layer)
                 .map(|layer| layer.id);
-            let half_turn = if footprint.layer.starts_with('B') { 180.0 } else { 0.0 };
-            let (footprint_sin, footprint_cos) = footprint.rotation.to_radians().sin_cos();
-            let placed = |x: f64, y: f64| {
-                core::Point::new(
-                    footprint.position.x + x * footprint_cos - y * footprint_sin,
-                    footprint.position.y + x * footprint_sin + y * footprint_cos,
-                )
-            };
-            for (pad_index, pad) in footprint.pad_positions.iter().enumerate() {
-                let center = placed(pad.x, pad.y);
-                let rotation = pad.rotation + footprint.rotation + half_turn;
-                let (outline_sin, outline_cos) =
-                    (footprint.rotation + half_turn).to_radians().sin_cos();
-                let outline = pad
-                    .local_outline()
-                    .into_iter()
-                    .map(|point| {
-                        core::Point::new(
-                            center.x + point.x * outline_cos - point.y * outline_sin,
-                            center.y + point.x * outline_sin + point.y * outline_cos,
-                        )
-                    })
-                    .collect();
-                let layers = match pad.pad_type {
+            for placed in footprint.placed_pads() {
+                let layers = match placed.pad_type {
                     footprint::PadType::ThroughHole => copper.clone(),
                     footprint::PadType::SurfaceMount | footprint::PadType::Tented => side_layer
-                        .or_else(|| if footprint.layer.starts_with('B') { bottom } else { top })
+                        .or_else(|| if footprint.is_bottom() { bottom } else { top })
                         .into_iter()
                         .collect(),
                 };
-                let name = format!(
-                    "pad:{}:{}:{}:{}:{}:{}:{}:{}",
-                    footprint.name,
-                    footprint.reference_designator,
-                    footprint_index,
-                    pad_index,
-                    pad.x.to_bits(),
-                    pad.y.to_bits(),
-                    footprint.position.x.to_bits(),
-                    footprint.rotation.to_bits(),
-                );
+                let label = if placed.number.is_empty() {
+                    (placed.pad_index + 1).to_string()
+                } else {
+                    placed.number.clone()
+                };
+                let name = format!("pad:{}:{}:{}", footprint.id, placed.pad_index, label);
                 pads.push(PadCopper {
                     id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()),
                     footprint_index,
-                    center,
-                    rect: CopperRect::from_center(center, pad.width, pad.height, rotation),
-                    width: pad.width,
-                    height: pad.height,
-                    rotation,
-                    outline,
+                    center: placed.center,
+                    rect: CopperRect::from_center(
+                        placed.center,
+                        placed.width,
+                        placed.height,
+                        placed.rotation,
+                    ),
+                    width: placed.width,
+                    height: placed.height,
+                    rotation: placed.rotation,
+                    outline: placed.outline,
                     layers,
-                    net_id: pad.net_id,
+                    net_id: placed.net_id,
                 });
             }
         }
@@ -695,5 +816,84 @@ mod tests {
         let restored: Via = serde_json::from_str(&json).expect("via should parse");
         assert_eq!(restored.diameter, 0.8);
         assert_eq!(restored.drill, 0.4);
+    }
+
+    #[test]
+    fn footprint_ids_are_assigned_deterministically_and_duplicates_are_replaced() {
+        let mut design = PcbDesign {
+            footprints: vec![
+                crate::Footprint {
+                    name: "R".into(),
+                    reference_designator: "R1".into(),
+                    ..crate::Footprint::default()
+                },
+                crate::Footprint {
+                    id: uuid::Uuid::from_u128(5),
+                    name: "R".into(),
+                    reference_designator: "R2".into(),
+                    ..crate::Footprint::default()
+                },
+                crate::Footprint {
+                    id: uuid::Uuid::from_u128(5),
+                    name: "R".into(),
+                    reference_designator: "R3".into(),
+                    ..crate::Footprint::default()
+                },
+            ],
+            ..PcbDesign::default()
+        };
+        design.ensure_footprint_ids();
+        let ids: Vec<uuid::Uuid> = design.footprints.iter().map(|footprint| footprint.id).collect();
+        assert!(ids.iter().all(|id| !id.is_nil()));
+        assert_eq!(ids[1], uuid::Uuid::from_u128(5));
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_eq!(design.footprint_index(ids[2]), Some(2));
+
+        let mut again = design.clone();
+        again.footprints[0].id = uuid::Uuid::nil();
+        again.footprints[2].id = uuid::Uuid::from_u128(5);
+        again.ensure_footprint_ids();
+        let again_ids: Vec<uuid::Uuid> =
+            again.footprints.iter().map(|footprint| footprint.id).collect();
+        assert_eq!(ids, again_ids);
+    }
+
+    #[test]
+    fn nets_and_pad_assignment_are_validated() {
+        let mut design = PcbDesign {
+            footprints: vec![crate::Footprint {
+                id: uuid::Uuid::from_u128(1),
+                name: "R".into(),
+                reference_designator: "R1".into(),
+                pad_positions: vec![crate::PadPosition {
+                    net_id: Some(uuid::Uuid::from_u128(9)),
+                    ..crate::PadPosition::default()
+                }],
+                ..crate::Footprint::default()
+            }],
+            ..PcbDesign::default()
+        };
+        assert_eq!(design.create_net("  "), Err(super::NetError::EmptyName));
+        let gnd = design.create_net(" GND ").expect("GND net");
+        assert_eq!(design.net_name(gnd), Some("GND"));
+        assert_eq!(design.create_net("GND"), Err(super::NetError::DuplicateName("GND".into())));
+
+        assert_eq!(
+            design.assign_pad_net(uuid::Uuid::from_u128(1), 0, Some(uuid::Uuid::nil())),
+            Err(super::PadNetError::UnknownNet(uuid::Uuid::nil()))
+        );
+        assert_eq!(
+            design.assign_pad_net(uuid::Uuid::from_u128(2), 0, Some(gnd)),
+            Err(super::PadNetError::MissingFootprint(uuid::Uuid::from_u128(2)))
+        );
+        assert_eq!(
+            design.assign_pad_net(uuid::Uuid::from_u128(1), 3, Some(gnd)),
+            Err(super::PadNetError::MissingPad { footprint: uuid::Uuid::from_u128(1), pad: 3 })
+        );
+        design.assign_pad_net(uuid::Uuid::from_u128(1), 0, Some(gnd)).expect("assign");
+        assert_eq!(design.footprints[0].pad_positions[0].net_id, Some(gnd));
+        design.assign_pad_net(uuid::Uuid::from_u128(1), 0, None).expect("unassign");
+        assert_eq!(design.footprints[0].pad_positions[0].net_id, None);
     }
 }

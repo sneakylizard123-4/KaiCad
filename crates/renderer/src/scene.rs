@@ -303,35 +303,29 @@ fn copper_colour(design: &PcbDesign, layer: u16) -> Color {
 
 fn pad_shapes(design: &PcbDesign) -> Vec<PadShape> {
     let mut pads = Vec::new();
-    for footprint in &design.footprints {
-        for pad in &footprint.pad_positions {
-            if !pad.width.is_finite()
-                || pad.width <= 0.0
-                || !pad.height.is_finite()
-                || pad.height <= 0.0
-                || !pad.rotation.is_finite()
-            {
-                continue;
-            }
-            let half_turn = if footprint.layer.starts_with('B') { 180.0 } else { 0.0 };
-            let (footprint_sin, footprint_cos) =
-                (footprint.rotation + half_turn).to_radians().sin_cos();
-            let center = (
-                footprint.position.x + pad.x * footprint_cos - pad.y * footprint_sin,
-                footprint.position.y + pad.x * footprint_sin + pad.y * footprint_cos,
-            );
-            let (sin, cos) = (pad.rotation + footprint.rotation + half_turn).to_radians().sin_cos();
-            let (half_width, half_height) = (pad.width / 2.0, pad.height / 2.0);
-            let local = [
-                (-half_width, -half_height),
-                (half_width, -half_height),
-                (half_width, half_height),
-                (-half_width, half_height),
-            ];
-            let corners =
-                local.map(|(x, y)| (center.0 + x * cos - y * sin, center.1 + x * sin + y * cos));
-            pads.push(PadShape { corners });
+    for placed in design.placed_pads() {
+        if !placed.width.is_finite()
+            || placed.width <= 0.0
+            || !placed.height.is_finite()
+            || placed.height <= 0.0
+            || !placed.rotation.is_finite()
+            || !placed.center.x.is_finite()
+            || !placed.center.y.is_finite()
+        {
+            continue;
         }
+        let (half_width, half_height) = (placed.width / 2.0, placed.height / 2.0);
+        let local = [
+            (-half_width, -half_height),
+            (half_width, -half_height),
+            (half_width, half_height),
+            (-half_width, half_height),
+        ];
+        let corners = local.map(|(x, y)| {
+            let (offset_x, offset_y) = pcb::rotate_board_xy(x, y, placed.rotation);
+            (placed.center.x + offset_x, placed.center.y + offset_y)
+        });
+        pads.push(PadShape { corners });
     }
     pads
 }

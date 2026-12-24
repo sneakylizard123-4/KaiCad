@@ -130,8 +130,12 @@ pub fn design_to_json(design: &PcbDesign) -> Result<String, DocumentError> {
 }
 
 /// Parse a board document from KaiCad JSON.
+///
+/// Footprints without a stored id receive deterministic UUIDv5 ids.
 pub fn design_from_json(json: &str) -> Result<PcbDesign, DocumentError> {
-    serde_json::from_str(json).map_err(DocumentError::Json)
+    let mut design: PcbDesign = serde_json::from_str(json).map_err(DocumentError::Json)?;
+    design.ensure_footprint_ids();
+    Ok(design)
 }
 
 /// Load a board from `path`.

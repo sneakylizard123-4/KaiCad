@@ -129,6 +129,7 @@ pub fn parse_pcb(input: &str) -> Result<PcbImport, ParseError> {
     }
 
     design.nets = nets.into_nets();
+    design.ensure_footprint_ids();
     design.source = Some(source);
     if design.outline.points.len() >= 3 && !design.outline.is_closed() {
         warnings.note("Edge.Cuts geometry did not form a closed outline");
@@ -226,16 +227,16 @@ pub fn write_footprint(footprint: &Footprint) -> Result<String, ParseError> {
             quote(silk)
         );
     }
-    if !has_head(&footprint.preserved, "uuid") {
-        let uuid = Uuid::new_v5(
+    let uuid = if footprint.id.is_nil() {
+        Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
             format!("kicad-export-footprint|{}|{}", footprint.name, footprint.reference_designator)
                 .as_bytes(),
-        );
-        let _ = writeln!(output, "  (uuid {})", quote(&uuid.to_string()));
-    } else if let Some(uuid) = footprint.preserved.iter().find(|node| node.head == "uuid") {
-        write_node(&mut output, &uuid.source, 2);
-    }
+        )
+    } else {
+        footprint.id
+    };
+    let _ = writeln!(output, "  (uuid {})", quote(&uuid.to_string()));
     for (pad_index, pad) in footprint.pad_positions.iter().enumerate() {
         let pad_number =
             if pad.number.is_empty() { (pad_index + 1).to_string() } else { pad.number.clone() };
@@ -957,11 +958,27 @@ fn parse_footprint_node(
         if node.child("at").is_some() { parse_at(node)? } else { (Point::default(), 0.0) };
     let layer = child_atom(node, "layer").unwrap_or_else(|| "F.Cu".to_string());
     let reference = footprint_reference(node).unwrap_or_else(|| format!("FP{index}"));
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!(
+                "kicad-footprint|{}|{}|{}|{}|{}|{}|{}",
+                name,
+                reference,
+                index,
+                position.x.to_bits(),
+                position.y.to_bits(),
+                angle.to_bits(),
+                layer
+            )
+            .as_bytes(),
+        )
+    });
 
     let mut preserved = Vec::new();
     for child in node.items().unwrap_or_default() {
         match child.head() {
-            Some("layer" | "at" | "pad") => {}
+            Some("layer" | "at" | "pad" | "uuid") => {}
             Some(head) => {
                 if let Some(node) = preserved_node(child) {
                     preserved.push(node);
@@ -981,6 +998,7 @@ fn parse_footprint_node(
 
     let outline = footprint_outline(&pads);
     Ok(Footprint {
+        id,
         name,
         reference_designator: reference,
         position,
@@ -1561,23 +1579,29 @@ impl Exporter {
             } else {
                 ("F.Mask", "F.Paste", "F.SilkS")
             };
-            let uuid = Uuid::new_v5(
-                &Uuid::NAMESPACE_OID,
-                format!(
-                    "kicad-export-footprint|{}|{}|{}|{}|{}",
-                    footprint.name,
-                    footprint.reference_designator,
-                    footprint.position.x,
-                    footprint.position.y,
-                    index
+            let uuid = if footprint.id.is_nil() {
+                Uuid::new_v5(
+                    &Uuid::NAMESPACE_OID,
+                    format!(
+                        "kicad-export-footprint|{}|{}|{}|{}|{}",
+                        footprint.name,
+                        footprint.reference_designator,
+                        footprint.position.x,
+                        footprint.position.y,
+                        index
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
+            } else {
+                footprint.id
+            };
+            let _ = write!(
+                output,
+                "  (footprint {} (layer {}) (uuid {})",
+                quote(&footprint.name),
+                quote(layer),
+                quote(&uuid.to_string())
             );
-            let _ =
-                write!(output, "  (footprint {} (layer {})", quote(&footprint.name), quote(layer));
-            if !has_head(&footprint.preserved, "uuid") {
-                let _ = write!(output, " (uuid {})", quote(&uuid.to_string()));
-            }
             output.push('\n');
             let _ = writeln!(
                 output,
@@ -1587,7 +1611,9 @@ impl Exporter {
                 number(footprint.rotation)
             );
             for node in &footprint.preserved {
-                write_node(output, &node.source, 4);
+                if node.head != "uuid" {
+                    write_node(output, &node.source, 4);
+                }
             }
             if !has_head(&footprint.preserved, "property")
                 && !has_head(&footprint.preserved, "fp_text")
@@ -2493,5 +2519,43 @@ mod tests {
         let restored = parse_footprint(&document).expect("written footprint parses");
         assert_eq!(restored.footprint.pad_positions.len(), 2);
         assert_eq!(restored.footprint.pad_positions[0].shape, "roundrect");
+    }
+
+    #[test]
+    fn footprint_uuid_is_semantic_preserved_and_written_once() {
+        const MOD: &str = r#"(footprint "R_0603" (version 20240108) (generator pcbnew)
+          (layer "F.Cu")
+          (uuid "10000000-0000-0000-0000-000000000008")
+          (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))
+        )"#;
+        let expected = Uuid::parse_str("10000000-0000-0000-0000-000000000008").expect("uuid");
+        let imported = parse_footprint(MOD).expect("footprint parses");
+        assert_eq!(imported.footprint.id, expected);
+        assert!(!imported.footprint.preserved.iter().any(|node| node.head == "uuid"));
+
+        let document = write_footprint(&imported.footprint).expect("footprint writes");
+        assert_eq!(document.matches("(uuid ").count(), 1, "unexpected uuid nodes: {document}");
+        assert!(document.contains("(uuid \"10000000-0000-0000-0000-000000000008\")"));
+        let restored = parse_footprint(&document).expect("written footprint parses");
+        assert_eq!(restored.footprint.id, expected);
+
+        let without_uuid = MOD.replace("  (uuid \"10000000-0000-0000-0000-000000000008\")\n", "");
+        let first = parse_footprint(&without_uuid).expect("id-less footprint parses");
+        let second = parse_footprint(&without_uuid).expect("id-less footprint parses again");
+        assert!(!first.footprint.id.is_nil());
+        assert_eq!(first.footprint.id, second.footprint.id);
+    }
+
+    #[test]
+    fn board_footprint_uuid_is_preserved_through_board_round_trip() {
+        let imported = parse_pcb(FIXTURE).expect("fixture imports");
+        let id = imported.design.footprints[0].id;
+        assert!(!id.is_nil());
+        assert!(!imported.design.footprints[0].preserved.iter().any(|node| node.head == "uuid"));
+
+        let document = write_pcb(&imported.design).expect("board writes");
+        assert!(document.contains(&format!("(uuid \"{id}\")")));
+        let restored = parse_pcb(&document).expect("board reparses");
+        assert_eq!(restored.design.footprints[0].id, id);
     }
 }

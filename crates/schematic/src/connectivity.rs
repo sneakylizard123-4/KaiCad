@@ -130,6 +130,7 @@ pub const CONNECTIVITY_ERC_RULES: &[(&str, ViolationSeverity)] = &[
     ("isolated_pin_label", ViolationSeverity::Warning),
     ("label_dangling", ViolationSeverity::Error),
     ("label_multiple_wires", ViolationSeverity::Warning),
+    ("net_not_bus_member", ViolationSeverity::Warning),
     ("unconnected_wire_endpoint", ViolationSeverity::Warning),
     ("unannotated", ViolationSeverity::Error),
     ("duplicate_reference", ViolationSeverity::Error),
@@ -214,6 +215,85 @@ fn point_key(sheet_id: Uuid, point: Point) -> PointKey {
 
 fn point_on_segment(point: Point, start: Point, end: Point) -> bool {
     point.distance_to_segment(&start, &end) <= 1e-4
+}
+
+fn point_on_polyline(point: Point, points: &[Point]) -> bool {
+    match points {
+        [] => false,
+        [single] => point.distance_to(single) <= 1e-4,
+        _ => points.windows(2).any(|segment| point_on_segment(point, segment[0], segment[1])),
+    }
+}
+
+/// Expand a KiCad bus label into its signal member names.
+///
+/// Vector buses such as `DATA[0..3]` expand to `DATA0` through `DATA3`.
+/// Group buses such as `CTRL{EN RST}` expand to `CTRL.EN` and `CTRL.RST`;
+/// unnamed groups such as `{EN RST}` expand to `EN` and `RST`. Returns
+/// `None` when the text is not a valid bus label or expands to too many names.
+pub fn parse_bus_members(name: &str) -> Option<Vec<String>> {
+    const MAX_BUS_MEMBERS: usize = 1024;
+    let name = name.trim();
+    if name.len() < 3 {
+        return None;
+    }
+    if name.ends_with(']') {
+        let open = name.rfind('[')?;
+        let prefix = name[..open].trim_end();
+        if prefix.is_empty() {
+            return None;
+        }
+        let inside = &name[open + 1..name.len() - 1];
+        let (start, end) = inside.split_once("..")?;
+        if end.contains("..") {
+            return None;
+        }
+        let start: i64 = start.trim().parse().ok()?;
+        let end: i64 = end.trim().parse().ok()?;
+        let count = end.abs_diff(start).saturating_add(1) as usize;
+        if count == 0 || count > MAX_BUS_MEMBERS {
+            return None;
+        }
+        let mut members = Vec::with_capacity(count);
+        let step = if end >= start { 1 } else { -1 };
+        let mut value = start;
+        loop {
+            members.push(format!("{prefix}{value}"));
+            if value == end {
+                break;
+            }
+            value += step;
+        }
+        return Some(members);
+    }
+    if name.ends_with('}') {
+        let open = name.rfind('{')?;
+        let prefix = name[..open].trim_end();
+        let inside = name[open + 1..name.len() - 1].trim();
+        if inside.is_empty() {
+            return None;
+        }
+        let mut members = Vec::new();
+        for token in inside.split_whitespace() {
+            let expanded = parse_bus_members(token).unwrap_or_else(|| vec![token.to_string()]);
+            for member in expanded {
+                let full = if prefix.is_empty() { member } else { format!("{prefix}.{member}") };
+                members.push(full);
+                if members.len() > MAX_BUS_MEMBERS {
+                    return None;
+                }
+            }
+        }
+        if members.is_empty() {
+            return None;
+        }
+        return Some(members);
+    }
+    None
+}
+
+fn is_bus_label_name(name: &str) -> bool {
+    parse_bus_members(name).is_some()
 }
 
 struct Builder<'a> {
@@ -341,6 +421,9 @@ impl<'a> Builder<'a> {
             }
         }
         for label in &sheet.labels {
+            if is_bus_label_name(&label.name) {
+                continue;
+            }
             self.node(sheet.id, Point::new(label.position.x, label.position.y));
         }
         for child in &self.data.sheets {
@@ -400,6 +483,9 @@ impl<'a> Builder<'a> {
     fn connect_wire_interiors(&mut self, sheet: &Sheet) {
         let mut terminals: BTreeSet<PointKey> = BTreeSet::new();
         for label in &sheet.labels {
+            if is_bus_label_name(&label.name) {
+                continue;
+            }
             terminals.insert(point_key(sheet.id, Point::new(label.position.x, label.position.y)));
         }
         for junction in &sheet.junctions {
@@ -456,6 +542,9 @@ impl<'a> Builder<'a> {
         let mut locals: BTreeMap<&str, usize> = BTreeMap::new();
         let mut hierarchical: BTreeMap<&str, usize> = BTreeMap::new();
         for label in &sheet.labels {
+            if is_bus_label_name(&label.name) {
+                continue;
+            }
             let point = Point::new(label.position.x, label.position.y);
             let Some(&node) = self.point_nodes.get(&point_key(sheet.id, point)) else {
                 continue;
@@ -484,7 +573,9 @@ impl<'a> Builder<'a> {
         let mut globals: BTreeMap<&str, usize> = BTreeMap::new();
         for sheet in sheets {
             for label in &sheet.labels {
-                if !matches!(label.label_type, LabelType::Global | LabelType::Power) {
+                if !matches!(label.label_type, LabelType::Global | LabelType::Power)
+                    || is_bus_label_name(&label.name)
+                {
                     continue;
                 }
                 let point = Point::new(label.position.x, label.position.y);
@@ -504,7 +595,7 @@ impl<'a> Builder<'a> {
         let mut labels: BTreeMap<(Uuid, String), Vec<usize>> = BTreeMap::new();
         for sheet in sheets {
             for label in &sheet.labels {
-                if label.label_type != LabelType::Hierarchical {
+                if label.label_type != LabelType::Hierarchical || is_bus_label_name(&label.name) {
                     continue;
                 }
                 let point = Point::new(label.position.x, label.position.y);
@@ -532,7 +623,9 @@ impl<'a> Builder<'a> {
         let mut globals: BTreeMap<String, usize> = BTreeMap::new();
         for sheet in sheets {
             for label in &sheet.labels {
-                if matches!(label.label_type, LabelType::Global | LabelType::Power) {
+                if matches!(label.label_type, LabelType::Global | LabelType::Power)
+                    && !is_bus_label_name(&label.name)
+                {
                     let point = Point::new(label.position.x, label.position.y);
                     if let Some(&node) = self.point_nodes.get(&point_key(sheet.id, point)) {
                         globals.entry(label.name.clone()).or_insert(node);
@@ -652,6 +745,9 @@ impl<'a> Builder<'a> {
         for sheet in &self.data.sheets {
             let sheet_path = self.sheet_paths.get(&sheet.id).map(String::as_str).unwrap_or("");
             for label in &sheet.labels {
+                if is_bus_label_name(&label.name) {
+                    continue;
+                }
                 let point = Point::new(label.position.x, label.position.y);
                 let root = self
                     .point_nodes
@@ -1313,12 +1409,20 @@ fn build_physical_connectivity(
             }
         }
         for label in &sheet.labels {
+            if is_bus_label_name(&label.name) {
+                continue;
+            }
             let point = Point::new(label.position.x, label.position.y);
             let key = point_key(sheet.id, point);
             physical_node(&mut uf, &mut point_nodes, key);
             other_terminal_points.push(key);
             terminals.push((key, point));
             *connection_counts.entry(key).or_default() += 1;
+        }
+        for entry in &sheet.bus_entries {
+            let end = entry.end();
+            *connection_counts.entry(point_key(sheet.id, entry.position)).or_default() += 1;
+            *connection_counts.entry(point_key(sheet.id, end)).or_default() += 1;
         }
         for child in &data.sheets {
             if child.parent != Some(sheet.id) {
@@ -1815,6 +1919,143 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
             }
         }
     }
+    // Bus labels define buses, not signal nets. Conflicting bus labels on
+    // connected bus geometry share the multiple_net_names rule.
+    for sheet in &data.sheets {
+        if sheet.buses.is_empty() {
+            continue;
+        }
+        let mut bus_uf = UnionFind::new();
+        for _ in &sheet.buses {
+            bus_uf.add();
+        }
+        for first in 0..sheet.buses.len() {
+            for second in (first + 1)..sheet.buses.len() {
+                let touches = sheet.buses[first]
+                    .points
+                    .iter()
+                    .any(|point| point_on_polyline(*point, &sheet.buses[second].points))
+                    || sheet.buses[second]
+                        .points
+                        .iter()
+                        .any(|point| point_on_polyline(*point, &sheet.buses[first].points));
+                if touches {
+                    bus_uf.union(first, second);
+                }
+            }
+        }
+        let mut labels_by_bus_root: BTreeMap<usize, Vec<&Label>> = BTreeMap::new();
+        for label in &sheet.labels {
+            if !is_bus_label_name(&label.name) {
+                continue;
+            }
+            let position = Point::new(label.position.x, label.position.y);
+            let mut added_roots: BTreeSet<usize> = BTreeSet::new();
+            for (index, bus) in sheet.buses.iter().enumerate() {
+                if !point_on_polyline(position, &bus.points) {
+                    continue;
+                }
+                let root = bus_uf.find(index);
+                if added_roots.insert(root) {
+                    labels_by_bus_root.entry(root).or_default().push(label);
+                }
+            }
+        }
+        for labels in labels_by_bus_root.values() {
+            let mut ordered: Vec<&str> = Vec::new();
+            for label in labels {
+                if !ordered.contains(&label.name.as_str()) {
+                    ordered.push(label.name.as_str());
+                }
+            }
+            if ordered.len() > 1 {
+                let first = ordered[0];
+                let others = ordered[1..].join(", ");
+                let marker =
+                    labels.iter().find(|label| label.name == first).copied().unwrap_or(labels[0]);
+                violations.push(ConnectivityViolation {
+                    rule_id: "multiple_net_names".to_string(),
+                    description: format!(
+                        "Both {first} and {others} are attached to the same bus; {first} will be used in the netlist"
+                    ),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(sheet.id),
+                    position: Some(Point::new(marker.position.x, marker.position.y)),
+                });
+            }
+        }
+    }
+    // Bus entries are graphical, but a wire label at an entry should name a
+    // member of the attached bus.
+    for sheet in &data.sheets {
+        if sheet.bus_entries.is_empty() || sheet.buses.is_empty() {
+            continue;
+        }
+        let bus_labels: Vec<Vec<(&Label, Vec<String>)>> = sheet
+            .buses
+            .iter()
+            .map(|bus| {
+                sheet
+                    .labels
+                    .iter()
+                    .filter(|label| is_bus_label_name(&label.name))
+                    .filter_map(|label| {
+                        let position = Point::new(label.position.x, label.position.y);
+                        if !point_on_polyline(position, &bus.points) {
+                            return None;
+                        }
+                        parse_bus_members(&label.name).map(|members| (label, members))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut reported: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        for entry in &sheet.bus_entries {
+            let entry_end = entry.end();
+            for (bus_index, bus) in sheet.buses.iter().enumerate() {
+                let start_on_bus = point_on_polyline(entry.position, &bus.points);
+                let end_on_bus = point_on_polyline(entry_end, &bus.points);
+                if start_on_bus == end_on_bus {
+                    continue;
+                }
+                let members: BTreeSet<&str> = bus_labels[bus_index]
+                    .iter()
+                    .flat_map(|(_, members)| members.iter().map(String::as_str))
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let wire_endpoint = if start_on_bus { entry_end } else { entry.position };
+                for wire in &sheet.wires {
+                    if !point_on_polyline(wire_endpoint, &wire.points) {
+                        continue;
+                    }
+                    for label in &sheet.labels {
+                        if is_bus_label_name(&label.name) {
+                            continue;
+                        }
+                        let position = Point::new(label.position.x, label.position.y);
+                        if !point_on_polyline(position, &wire.points)
+                            || members.contains(label.name.as_str())
+                            || !reported.insert((entry.id, label.id))
+                        {
+                            continue;
+                        }
+                        violations.push(ConnectivityViolation {
+                            rule_id: "net_not_bus_member".to_string(),
+                            description: format!(
+                                "Label '{}' is not a member of the connected bus",
+                                label.name
+                            ),
+                            severity: ViolationSeverity::Warning,
+                            sheet_id: Some(sheet.id),
+                            position: Some(position),
+                        });
+                    }
+                }
+            }
+        }
+    }
     for (sheet_id, position) in &physical.dangling_wire_endpoints {
         violations.push(ConnectivityViolation {
             rule_id: "unconnected_wire_endpoint".to_string(),
@@ -1863,7 +2104,8 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
                     position: Some(position),
                 });
             }
-            if !position.x.is_finite() || !position.y.is_finite() {
+            if !position.x.is_finite() || !position.y.is_finite() || is_bus_label_name(&label.name)
+            {
                 continue;
             }
             let mut crossing_wires: BTreeSet<Uuid> = BTreeSet::new();
@@ -2057,6 +2299,9 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
     };
     for sheet in &data.sheets {
         for label in &sheet.labels {
+            if is_bus_label_name(&label.name) {
+                continue;
+            }
             let position = Point::new(label.position.x, label.position.y);
             push_named(NamedEntry {
                 name: label.name.clone(),
@@ -2260,7 +2505,7 @@ fn effective_pin(pin: &Pin, component: &Component) -> (String, PinType) {
 mod tests {
     use super::*;
     use core::component::{Component, ComponentPin, ComponentPlacement, ComponentProperty};
-    use core::sheet::{Label, LabelPosition, LabelType, NoConnect, Sheet, Wire};
+    use core::sheet::{Bus, BusEntry, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire};
     use core::symbol::{PinAlternate, PinPosition, PinType};
     use uuid::Uuid;
 
@@ -2832,5 +3077,151 @@ mod tests {
         assert!(result.violations.iter().any(|v| {
             v.rule_id == "ground_pin_not_ground" && v.position == Some(Point::new(20.32, 22.86))
         }));
+    }
+
+    #[test]
+    fn bus_labels_expand_vector_and_group_members() {
+        assert_eq!(
+            parse_bus_members("DATA[0..3]"),
+            Some(vec!["DATA0", "DATA1", "DATA2", "DATA3"].into_iter().map(String::from).collect())
+        );
+        assert_eq!(
+            parse_bus_members("D[2..0]"),
+            Some(vec!["D2", "D1", "D0"].into_iter().map(String::from).collect())
+        );
+        assert_eq!(
+            parse_bus_members("CTRL{EN RST}"),
+            Some(vec!["CTRL.EN", "CTRL.RST"].into_iter().map(String::from).collect())
+        );
+        assert_eq!(
+            parse_bus_members("{EN RST}"),
+            Some(vec!["EN", "RST"].into_iter().map(String::from).collect())
+        );
+        assert_eq!(
+            parse_bus_members("BUS{A[0..1] B}"),
+            Some(vec!["BUS.A0", "BUS.A1", "BUS.B"].into_iter().map(String::from).collect())
+        );
+        assert_eq!(parse_bus_members("NET"), None);
+        assert_eq!(parse_bus_members("DATA[a..b]"), None);
+        assert_eq!(parse_bus_members("DATA[]"), None);
+        assert_eq!(parse_bus_members("DATA[0..2000]"), None);
+        assert!(CONNECTIVITY_ERC_RULES.iter().any(|(id, severity)| {
+            *id == "net_not_bus_member" && *severity == ViolationSeverity::Warning
+        }));
+    }
+
+    fn bus_fixture(wire_label: &str) -> SchematicData {
+        let root_id = Uuid::new_v4();
+        let bus = Bus {
+            id: Uuid::new_v4(),
+            points: vec![Point::new(0.0, 0.0), Point::new(20.32, 0.0)],
+            ..Bus::default()
+        };
+        let entry = BusEntry {
+            id: Uuid::new_v4(),
+            position: Point::new(5.08, 0.0),
+            size: Point::new(2.54, 2.54),
+            ..BusEntry::default()
+        };
+        let wire = Wire {
+            id: Uuid::new_v4(),
+            points: vec![Point::new(7.62, 2.54), Point::new(12.7, 2.54)],
+            ..Wire::default()
+        };
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            buses: vec![bus],
+            bus_entries: vec![entry],
+            wires: vec![wire],
+            labels: vec![
+                test_label("DATA[0..3]", LabelType::Local, 0.0, 0.0),
+                test_label(wire_label, LabelType::Local, 12.7, 2.54),
+            ],
+            ..Sheet::default()
+        };
+        SchematicData { sheets: vec![root], ..SchematicData::default() }
+    }
+
+    #[test]
+    fn bus_labels_do_not_create_signal_nets_or_dangling_errors() {
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            wires: vec![Wire {
+                id: Uuid::new_v4(),
+                points: vec![Point::new(0.0, 0.0), Point::new(10.16, 0.0)],
+                ..Wire::default()
+            }],
+            labels: vec![test_label("DATA[0..3]", LabelType::Local, 0.0, 0.0)],
+            ..Sheet::default()
+        };
+        let data = SchematicData { sheets: vec![root], ..SchematicData::default() };
+        let connectivity = derive_connectivity(&data);
+        assert!(
+            connectivity
+                .nets
+                .iter()
+                .all(|net| { net.label_ids.is_empty() && !net.name.contains("DATA[0..3]") })
+        );
+        let result = run_connectivity_erc(&data);
+        assert!(result.violations.iter().all(|violation| {
+            violation.rule_id != "label_dangling" && violation.rule_id != "isolated_pin_label"
+        }));
+    }
+
+    #[test]
+    fn wire_ending_at_bus_entry_with_matching_member_is_connected() {
+        let data = bus_fixture("DATA2");
+        let result = run_connectivity_erc(&data);
+        let rules: Vec<&str> = result.violations.iter().map(|v| v.rule_id.as_str()).collect();
+        assert!(!rules.contains(&"unconnected_wire_endpoint"), "{rules:?}");
+        assert!(!rules.contains(&"net_not_bus_member"), "{rules:?}");
+    }
+
+    #[test]
+    fn wire_label_must_be_member_of_attached_bus() {
+        let data = bus_fixture("OTHER");
+        let result = run_connectivity_erc(&data);
+        assert!(result.violations.iter().any(|violation| {
+            violation.rule_id == "net_not_bus_member"
+                && violation.description.contains("'OTHER'")
+                && violation.position == Some(Point::new(12.7, 2.54))
+        }));
+    }
+
+    #[test]
+    fn conflicting_bus_labels_report_multiple_net_names() {
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            buses: vec![
+                Bus {
+                    id: Uuid::new_v4(),
+                    points: vec![Point::new(0.0, 0.0), Point::new(10.16, 0.0)],
+                    ..Bus::default()
+                },
+                Bus {
+                    id: Uuid::new_v4(),
+                    points: vec![Point::new(10.16, 0.0), Point::new(20.32, 0.0)],
+                    ..Bus::default()
+                },
+            ],
+            labels: vec![
+                test_label("DATA[0..3]", LabelType::Local, 0.0, 0.0),
+                test_label("ADDR[0..3]", LabelType::Local, 20.32, 0.0),
+            ],
+            ..Sheet::default()
+        };
+        let data = SchematicData { sheets: vec![root], ..SchematicData::default() };
+        let result = run_connectivity_erc(&data);
+        assert!(result.violations.iter().any(|violation| {
+            violation.rule_id == "multiple_net_names"
+                && violation.description.contains("DATA[0..3]")
+                && violation.description.contains("ADDR[0..3]")
+        }));
+        assert!(result.violations.iter().all(|v| v.rule_id != "label_dangling"));
     }
 }
