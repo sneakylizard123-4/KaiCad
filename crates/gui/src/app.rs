@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use core::Point;
 use core::component::ComponentMirror;
@@ -27,11 +28,12 @@ use crate::schematic::{
     AnnotationMode, AnnotationNumbering, AnnotationOptions, AnnotationScope, AnnotationSortOrder,
     NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError,
     SchematicSearchKind, SchematicSelection, SchematicSelectionMode, SchematicTool,
-    SchematicTransform, WireClick, WireLineMode, arc_polyline, resolve_schematic_symbol,
-    schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
+    SchematicTransform, WireClick, WireLineMode, arc_polyline, component_library_key,
+    resolve_schematic_symbol, schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
 };
 use crate::schematic_library::{
-    CatalogEntry, SymbolCatalog, compare_symbol_with_library, resolve_library_uri,
+    CatalogEntry, DefaultSymbolIndex, SymbolCatalog, compare_symbol_with_library,
+    discover_default_symbol_table, resolve_library_uri,
 };
 use crate::schematic_menu::{MENUS, MenuEntry, SchematicMenuCommand, SchematicPanel};
 use crate::schematic_ui::{SchematicAction, SchematicAssets};
@@ -54,6 +56,11 @@ const ERROR_COLOR: Color32 = theme::ERROR;
 const WARNING_COLOR: Color32 = theme::WARNING;
 #[allow(dead_code)]
 const OK_COLOR: Color32 = theme::SUCCESS;
+
+fn default_symbol_libraries() -> Option<kicad_parser::LibraryTable> {
+    static DEFAULT_LIBRARIES: OnceLock<Option<kicad_parser::LibraryTable>> = OnceLock::new();
+    DEFAULT_LIBRARIES.get_or_init(discover_default_symbol_table).clone()
+}
 
 /// Whether a status message is informational or reports a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1258,6 +1265,8 @@ pub struct StudioApp {
     schematic_drag: Option<SchematicDrag>,
     schematic_box_select: Option<(Point, Point)>,
     schematic_catalog: SymbolCatalog,
+    default_symbol_libraries: Option<kicad_parser::LibraryTable>,
+    default_symbol_index: Option<DefaultSymbolIndex>,
     symbol_chooser: Option<SymbolChooserState>,
     pending_symbol: Option<PendingSymbol>,
     schematic_erc: Option<schematic::ConnectivityErcResult>,
@@ -1392,6 +1401,8 @@ impl StudioApp {
             schematic_drag: None,
             schematic_box_select: None,
             schematic_catalog: SymbolCatalog::default(),
+            default_symbol_libraries: default_symbol_libraries(),
+            default_symbol_index: None,
             symbol_chooser: None,
             pending_symbol: None,
             schematic_erc: None,
@@ -1698,7 +1709,12 @@ impl StudioApp {
         let base = self.project_base_dir();
         let table =
             self.loaded_project.as_ref().and_then(|bundle| bundle.symbol_library_table.as_ref());
-        self.schematic_catalog = SymbolCatalog::load(&base, table);
+        self.schematic_catalog = SymbolCatalog::load_with_defaults_indexed(
+            &base,
+            table,
+            self.default_symbol_libraries.as_ref(),
+            self.default_symbol_index.as_ref(),
+        );
     }
 
     fn launch_editor(&mut self) {
@@ -3653,8 +3669,12 @@ impl StudioApp {
             self.schematic_notice = Notice::error("No schematic is open.");
             return;
         }
+        if self.default_symbol_index.is_none() && self.default_symbol_libraries.is_some() {
+            self.default_symbol_index =
+                Some(DefaultSymbolIndex::build(self.default_symbol_libraries.as_ref()));
+        }
         self.refresh_schematic_catalog();
-        let matches = self.schematic_catalog.filtered(power_only, "");
+        let matches = self.schematic_catalog.matching_choices(power_only, "");
         self.symbol_chooser = Some(SymbolChooserState {
             power_only,
             selected: matches.first().copied(),
@@ -3665,7 +3685,7 @@ impl StudioApp {
         if matches.is_empty() {
             let warnings = self.schematic_catalog.warnings().len();
             self.schematic_notice = Notice::error(format!(
-                "No {} symbols found in project libraries (sym-lib-table). {warnings} library warning(s).",
+                "No {} symbols found in project or KiCad default libraries. {warnings} library warning(s).",
                 if power_only { "power" } else { "library" }
             ));
         } else {
@@ -3679,7 +3699,7 @@ impl StudioApp {
         let Some(chooser) = self.symbol_chooser.clone() else {
             return;
         };
-        let matches = self.schematic_catalog.filtered(chooser.power_only, &chooser.query);
+        let matches = self.schematic_catalog.matching_choices(chooser.power_only, &chooser.query);
         let selected = chooser
             .selected
             .filter(|index| matches.contains(index))
@@ -3688,8 +3708,15 @@ impl StudioApp {
             self.schematic_notice = Notice::error("Select a symbol to place.");
             return;
         };
-        let Some(entry) = self.schematic_catalog.entries().get(index).cloned() else {
-            return;
+        let entry = match self.schematic_catalog.load_choice(index) {
+            Some(entry) => entry,
+            None => {
+                let warnings = self.schematic_catalog.warnings().len();
+                self.schematic_notice = Notice::error(format!(
+                    "Could not load the selected symbol. {warnings} library warning(s)."
+                ));
+                return;
+            }
         };
         let units = SymbolCatalog::unit_count(&entry.symbol);
         let styles = SymbolCatalog::body_style_count(&entry.symbol);
@@ -3726,6 +3753,7 @@ impl StudioApp {
         unit: u32,
         body_style: u32,
     ) -> bool {
+        self.schematic_catalog.ensure_symbol_loaded(library_id);
         let Some(entry) = self.schematic_catalog.find(library_id).cloned() else {
             self.schematic_notice =
                 Notice::error(format!("Symbol {library_id} is not in the catalog."));
@@ -7206,7 +7234,7 @@ impl StudioApp {
         let Some(mut state) = self.symbol_chooser.clone() else {
             return;
         };
-        let filtered = self.schematic_catalog.filtered(state.power_only, &state.query);
+        let filtered = self.schematic_catalog.matching_choices(state.power_only, &state.query);
         let title = if state.power_only { "Choose Power Symbol" } else { "Choose Symbol" };
         let mut window_open = true;
         let mut cancel = false;
@@ -7240,15 +7268,15 @@ impl StudioApp {
                     ui,
                     |ui| {
                         for &index in &filtered {
-                            let Some(entry) = self.schematic_catalog.entries().get(index) else {
+                            let Some(choice) = self.schematic_catalog.choice(index) else {
                                 continue;
                             };
                             let selected = state.selected == Some(index);
                             let label = format!(
                                 "{}  [{} unit(s)]{}",
-                                entry.library_id,
-                                SymbolCatalog::unit_count(&entry.symbol),
-                                if entry.symbol.power { " (power)" } else { "" }
+                                choice.library_id,
+                                choice.units,
+                                if choice.power { " (power)" } else { "" }
                             );
                             if ui.selectable_label(selected, label).clicked() {
                                 state.selected = Some(index);
@@ -7256,15 +7284,17 @@ impl StudioApp {
                         }
                     },
                 );
-                if let Some(entry) =
-                    state.selected.and_then(|index| self.schematic_catalog.entries().get(index))
+                if let Some(choice) =
+                    state.selected.and_then(|index| self.schematic_catalog.choice(index))
                 {
-                    let units = SymbolCatalog::unit_count(&entry.symbol);
-                    let styles = SymbolCatalog::body_style_count(&entry.symbol);
+                    let units = choice.units.max(1);
+                    let styles = choice.body_styles.max(1);
                     ui.separator();
-                    ui.label(format!("Library: {}", entry.library));
-                    ui.label(format!("Symbol: {}", entry.name));
-                    ui.label(RichText::new(entry.source_path.display().to_string()).weak().small());
+                    ui.label(format!("Library: {}", choice.library));
+                    ui.label(format!("Symbol: {}", choice.name));
+                    ui.label(
+                        RichText::new(choice.source_path.display().to_string()).weak().small(),
+                    );
                     ui.horizontal(|ui| {
                         ui.label("Unit");
                         state.unit = state.unit.clamp(1, units);
@@ -8814,6 +8844,13 @@ impl StudioApp {
                     "Editing project symbol library table at {}",
                     base.join("sym-lib-table").display()
                 ));
+                if self.default_symbol_libraries.is_some() {
+                    ui.label(
+                        RichText::new("KiCad default symbol libraries are included automatically.")
+                            .weak()
+                            .small(),
+                    );
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Add Library").clicked() {
                         next.add_row();
@@ -8938,6 +8975,15 @@ impl StudioApp {
         let selected_only = self.update_symbols_selected_only;
         let update_value = self.update_symbols_value;
         let update_footprint = self.update_symbols_footprint;
+        if let Some(document) = self.schematic.as_ref() {
+            let keys: Vec<String> =
+                document.data().components.iter().map(component_library_key).collect();
+            for key in keys {
+                if !key.is_empty() {
+                    self.schematic_catalog.ensure_symbol_loaded(&key);
+                }
+            }
+        }
         let catalog = self.schematic_catalog.clone();
         let result = self.schematic.as_mut().map(|document| {
             document.update_symbols_from_catalog(
@@ -9059,6 +9105,16 @@ impl StudioApp {
             return;
         };
         self.refresh_schematic_catalog();
+        if let Some(component) = self
+            .schematic
+            .as_ref()
+            .and_then(|document| document.data().components.iter().find(|c| c.id == component_id))
+        {
+            let key = component_library_key(component);
+            if !key.is_empty() {
+                self.schematic_catalog.ensure_symbol_loaded(&key);
+            }
+        }
         let lines = self.symbol_compare_lines(component_id);
         self.symbol_compare = Some(SymbolCompareState { component: component_id, lines });
     }
@@ -9067,6 +9123,14 @@ impl StudioApp {
         let Some(state) = self.symbol_compare.clone() else {
             return;
         };
+        if let Some(component) = self.schematic.as_ref().and_then(|document| {
+            document.data().components.iter().find(|component| component.id == state.component)
+        }) {
+            let key = component_library_key(component);
+            if !key.is_empty() {
+                self.schematic_catalog.ensure_symbol_loaded(&key);
+            }
+        }
         let catalog = self.schematic_catalog.clone();
         let result = self.schematic.as_mut().map(|document| {
             document.update_component_from_catalog(&catalog, state.component, true, true)
@@ -9160,11 +9224,7 @@ impl StudioApp {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         if let Some(document) = self.schematic.as_ref() {
             for component in &document.data().components {
-                let key = if component.library_id.is_empty() {
-                    component.cache_lib_id().to_string()
-                } else {
-                    component.library_id.clone()
-                };
+                let key = component_library_key(component);
                 *counts.entry(key).or_insert(0) += 1;
             }
         }
@@ -9203,6 +9263,9 @@ impl StudioApp {
             self.bulk_links = None;
             self.schematic_notice = Notice::info("No symbol library links changed.");
             return;
+        }
+        for (_, new_link) in &pairs {
+            self.schematic_catalog.ensure_symbol_loaded(new_link);
         }
         let catalog = self.schematic_catalog.clone();
         let result = self
@@ -13454,6 +13517,7 @@ mod tests {
         SchematicDocument::empty().save_path(&schematic_path).expect("empty schematic");
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
+        app.default_symbol_libraries = None;
         app.open_schematic(schematic_path);
         assert!(
             app.schematic_catalog.find("Parts:R").is_some(),
@@ -13470,7 +13534,10 @@ mod tests {
         });
         let resistor_index =
             app.symbol_chooser.as_mut().expect("chooser").selected.expect("first match");
-        assert_eq!(app.schematic_catalog.entries()[resistor_index].library_id, "Parts:R");
+        assert_eq!(
+            app.schematic_catalog.choice(resistor_index).expect("selected choice").library_id,
+            "Parts:R"
+        );
         app.prepare_selected_symbol();
         assert!(app.symbol_chooser.is_none());
         assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::PlaceSymbol);
@@ -13502,6 +13569,90 @@ mod tests {
             .expect("power component");
         assert_eq!(power.library_id, "Parts:GND");
         assert_eq!(power.reference_designator, "#PWR01");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn default_kicad_symbol_libraries_load_from_choices_without_sym_lib_table() {
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let schematic_path = directory.join("root.kicad_sch");
+        SchematicDocument::empty().save_path(&schematic_path).expect("empty schematic");
+        let stock_path = write_test_symbol_library(&directory.join("stock"), "Device", "R", "R");
+        let power_path = directory.join("stock/power.kicad_sym");
+        std::fs::write(
+            &power_path,
+            r##"(kicad_symbol_lib (version 20231120)
+              (symbol "GND" (power global) (property "Reference" "#PWR") (property "Value" "GND")
+                (symbol "GND_1_1"
+                  (pin power_in line (at 0 0 90) (length 0) (name "GND") (number "1")))))"##,
+        )
+        .expect("write power library");
+        let mut defaults = kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol);
+        defaults
+            .libraries
+            .push(kicad_parser::LibraryEntry::new("Device", stock_path.display().to_string()));
+        defaults
+            .libraries
+            .push(kicad_parser::LibraryEntry::new("power", power_path.display().to_string()));
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.default_symbol_libraries = Some(defaults);
+        app.open_schematic(schematic_path);
+        assert_eq!(
+            app.schematic_catalog.library_availability("Device:R"),
+            crate::schematic_library::LibraryAvailability::Included
+        );
+        assert!(app.schematic_catalog.find("Device:R").is_none());
+        app.open_symbol_chooser(false);
+        assert!(app.default_symbol_index.is_some());
+        let selected = app.symbol_chooser.as_ref().expect("chooser").selected.expect("selected");
+        assert_eq!(app.schematic_catalog.choice(selected).expect("choice").library_id, "Device:R");
+        app.prepare_selected_symbol();
+        app.place_schematic_at(Point::new(50.8, 50.8));
+        let components = &app.schematic.as_ref().expect("schematic").data().components;
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].library_id, "Device:R");
+        assert_eq!(components[0].reference_designator, "R1");
+        app.open_symbol_chooser(true);
+        let selected = app.symbol_chooser.as_ref().expect("chooser").selected.expect("selected");
+        assert_eq!(app.schematic_catalog.choice(selected).expect("choice").library_id, "power:GND");
+        app.prepare_selected_symbol();
+        app.place_schematic_at(Point::new(76.2, 50.8));
+        let power = app.schematic.as_ref().expect("schematic").data().components[1].clone();
+        assert_eq!(power.library_id, "power:GND");
+        assert_eq!(power.reference_designator, "#PWR01");
+        assert!(!directory.join("sym-lib-table").exists());
+
+        let first_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        let mut data = app.schematic.as_ref().expect("schematic").data().clone();
+        for property in &mut data.components[0].properties {
+            if property.name == "Value" {
+                property.value = "OLD".to_string();
+            }
+        }
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.refresh_schematic_catalog();
+        assert!(app.schematic.as_mut().expect("schematic").select_component(first_id));
+        app.run_schematic_menu_command(SchematicMenuCommand::CompareSymbolWithLibrary, &context);
+        assert!(
+            app.symbol_compare
+                .as_ref()
+                .expect("compare")
+                .lines
+                .iter()
+                .any(|line| line.contains("Field \"Value\" differs")),
+            "{:?}",
+            app.symbol_compare.as_ref().expect("compare").lines
+        );
+        app.update_compared_symbol();
+        assert_eq!(app.schematic_notice.kind, NoticeKind::Info);
+        assert!(
+            app.schematic.as_ref().expect("schematic").data().components[0]
+                .properties
+                .iter()
+                .any(|property| property.name == "Value" && property.value == "R")
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 

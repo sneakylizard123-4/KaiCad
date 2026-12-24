@@ -3,14 +3,18 @@
 //! The catalog reads the project `sym-lib-table`, resolves `${KIPRJMOD}` and
 //! environment variables, parses each KiCad `.kicad_sym` file, and exposes
 //! entries keyed by `Library:Name`. Disabled or missing libraries are skipped
-//! with a deterministic warning instead of failing the whole project.
+//! with a deterministic warning instead of failing the whole project. KiCad's
+//! installed default symbol library table is added as read-only defaults:
+//! its symbol names are indexed lazily for the chooser and each definition is
+//! parsed only when a symbol is placed, compared or updated.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use core::Symbol;
 use core::component::Component;
-use kicad_parser::{LibraryTable, LibraryTableKind, parse_symbol_library};
+use kicad_parser::{LibraryEntry, LibraryTable, LibraryTableKind, parse_symbol_library};
 use uuid::Uuid;
 
 /// One selectable library symbol.
@@ -39,12 +43,119 @@ pub enum LibraryAvailability {
     NotIncluded,
 }
 
+/// One symbol row shown by the symbol chooser.
+///
+/// Project symbols and KiCad default-library summaries share this shape so the
+/// chooser can list and filter default symbols without parsing every stock
+/// library up front.
+#[derive(Debug, Clone)]
+pub struct CatalogChoice {
+    /// Library nickname.
+    pub library: String,
+    /// Symbol name inside the library.
+    pub name: String,
+    /// Cache key written to the schematic, for example `Device:R`.
+    pub library_id: String,
+    /// Whether the symbol is a power symbol.
+    pub power: bool,
+    /// Highest unit number the symbol declares.
+    pub units: u32,
+    /// Highest body-style number the symbol declares.
+    pub body_styles: u32,
+    /// Library file that provides the symbol.
+    pub source_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct DefaultLibrarySource {
+    nickname: String,
+    path: PathBuf,
+}
+
+/// Pre-indexed symbol rows for KiCad default libraries.
+///
+/// Building the index scans default library files for symbol names, power
+/// flags and unit counts. The app builds it once on first chooser use and
+/// reuses it across catalog refreshes.
+#[derive(Debug, Clone, Default)]
+pub struct DefaultSymbolIndex {
+    choices: Arc<Vec<CatalogChoice>>,
+    warnings: Arc<Vec<String>>,
+}
+
+impl DefaultSymbolIndex {
+    /// Scan all enabled, existing libraries in a resolved default table.
+    pub fn build(defaults: Option<&LibraryTable>) -> Self {
+        let Some(defaults) = defaults else {
+            return Self::default();
+        };
+        let mut choices = Vec::new();
+        let mut warnings = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entry in &defaults.libraries {
+            if entry.disabled || entry.name.trim().is_empty() || entry.uri.trim().is_empty() {
+                continue;
+            }
+            let mut path = resolve_library_uri(&entry.uri, Path::new("."));
+            if path.is_dir() {
+                path = path.join(format!("{}.kicad_sym", entry.name));
+            }
+            if !path.is_file() {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    for summary in scan_symbol_summaries(&text) {
+                        let local =
+                            summary.name.rsplit(':').next().unwrap_or(&summary.name).to_string();
+                        let library_id = if summary.name.contains(':') {
+                            summary.name.clone()
+                        } else {
+                            format!("{}:{local}", entry.name)
+                        };
+                        if !seen.insert(library_id.clone()) {
+                            continue;
+                        }
+                        choices.push(CatalogChoice {
+                            library: entry.name.clone(),
+                            name: local,
+                            library_id,
+                            power: summary.power,
+                            units: summary.units.max(1),
+                            body_styles: summary.body_styles.max(1),
+                            source_path: path.clone(),
+                        });
+                    }
+                }
+                Err(error) => warnings.push(format!("could not read {}: {error}", path.display())),
+            }
+        }
+        choices.sort_by(|left, right| {
+            left.library_id
+                .to_lowercase()
+                .cmp(&right.library_id.to_lowercase())
+                .then_with(|| left.library_id.cmp(&right.library_id))
+        });
+        Self { choices: Arc::new(choices), warnings: Arc::new(warnings) }
+    }
+
+    /// Cached default symbol rows in library/name order.
+    pub fn choices(&self) -> &[CatalogChoice] {
+        &self.choices
+    }
+}
+
 /// Resolved symbols and non-fatal loading warnings.
 #[derive(Debug, Clone, Default)]
 pub struct SymbolCatalog {
     entries: Vec<CatalogEntry>,
     warnings: Vec<String>,
     table: Option<LibraryTable>,
+    choices: Vec<CatalogChoice>,
+    choices_built: bool,
+    default_sources: Vec<DefaultLibrarySource>,
+    loaded_default_libraries: BTreeSet<String>,
+    default_index: Option<DefaultSymbolIndex>,
 }
 
 impl SymbolCatalog {
@@ -94,6 +205,215 @@ impl SymbolCatalog {
             catalog.scan_directory(base);
         }
         catalog
+    }
+
+    /// Load project libraries plus KiCad default libraries.
+    ///
+    /// Project and local libraries load as in [`SymbolCatalog::load`]. Default
+    /// libraries are skipped when the project already uses their nickname.
+    /// Their symbol names are indexed only when the chooser asks for matches,
+    /// and each symbol definition is parsed only when it is placed, compared
+    /// or updated.
+    pub fn load_with_defaults(
+        base: &Path,
+        table: Option<&LibraryTable>,
+        defaults: Option<&LibraryTable>,
+    ) -> Self {
+        Self::load_with_defaults_indexed(base, table, defaults, None)
+    }
+
+    /// Load project libraries plus default libraries with a cached index.
+    ///
+    /// The index avoids scanning stock library files again when the catalog is
+    /// rebuilt after a project edit. It is used only for chooser rows; symbol
+    /// definitions still load on demand.
+    pub fn load_with_defaults_indexed(
+        base: &Path,
+        table: Option<&LibraryTable>,
+        defaults: Option<&LibraryTable>,
+        index: Option<&DefaultSymbolIndex>,
+    ) -> Self {
+        let mut catalog = Self::load(base, table);
+        let Some(defaults) = defaults else {
+            return catalog;
+        };
+        catalog.default_index = index.cloned();
+        let mut shadowed: BTreeSet<String> = catalog
+            .table
+            .as_ref()
+            .into_iter()
+            .flat_map(|table| table.libraries.iter().map(|entry| entry.name.clone()))
+            .collect();
+        shadowed.extend(catalog.entries.iter().map(|entry| entry.library.clone()));
+        let mut default_entries = Vec::new();
+        for entry in &defaults.libraries {
+            if entry.disabled
+                || entry.name.trim().is_empty()
+                || entry.uri.trim().is_empty()
+                || shadowed.contains(&entry.name)
+            {
+                continue;
+            }
+            let mut path = resolve_library_uri(&entry.uri, base);
+            if path.is_dir() {
+                path = path.join(format!("{}.kicad_sym", entry.name));
+            }
+            if !path.is_file() {
+                continue;
+            }
+            default_entries.push(entry.clone());
+            catalog
+                .default_sources
+                .push(DefaultLibrarySource { nickname: entry.name.clone(), path });
+        }
+        if !default_entries.is_empty() {
+            match catalog.table.as_mut() {
+                Some(table) => table.libraries.extend(default_entries),
+                None => {
+                    let mut merged = LibraryTable::new(defaults.kind);
+                    merged.version = defaults.version.clone();
+                    merged.libraries = default_entries;
+                    catalog.table = Some(merged);
+                }
+            }
+        }
+        catalog
+    }
+
+    /// Ensure default-library summaries are built for chooser search.
+    fn ensure_choices(&mut self) {
+        if self.choices_built {
+            return;
+        }
+        self.choices_built = true;
+        let mut choices: Vec<CatalogChoice> = self
+            .entries
+            .iter()
+            .map(|entry| CatalogChoice {
+                library: entry.library.clone(),
+                name: entry.name.clone(),
+                library_id: entry.library_id.clone(),
+                power: entry.symbol.power,
+                units: SymbolCatalog::unit_count(&entry.symbol),
+                body_styles: SymbolCatalog::body_style_count(&entry.symbol),
+                source_path: entry.source_path.clone(),
+            })
+            .collect();
+        choices.sort_by(|left, right| {
+            left.library_id
+                .to_lowercase()
+                .cmp(&right.library_id.to_lowercase())
+                .then_with(|| left.library_id.cmp(&right.library_id))
+        });
+        let mut seen: BTreeSet<String> =
+            choices.iter().map(|choice| choice.library_id.clone()).collect();
+        let mut default_choices = Vec::new();
+        if let Some(index) = self.default_index.clone() {
+            self.warnings.extend(index.warnings.iter().cloned());
+            for choice in index.choices.iter() {
+                if !self.default_sources.iter().any(|source| source.nickname == choice.library) {
+                    continue;
+                }
+                if !seen.insert(choice.library_id.clone()) {
+                    continue;
+                }
+                default_choices.push(choice.clone());
+            }
+        } else {
+            let sources = self.default_sources.clone();
+            for source in sources {
+                match std::fs::read_to_string(&source.path) {
+                    Ok(text) => {
+                        for summary in scan_symbol_summaries(&text) {
+                            let local = summary
+                                .name
+                                .rsplit(':')
+                                .next()
+                                .unwrap_or(&summary.name)
+                                .to_string();
+                            let library_id = if summary.name.contains(':') {
+                                summary.name.clone()
+                            } else {
+                                format!("{}:{local}", source.nickname)
+                            };
+                            if !seen.insert(library_id.clone()) {
+                                continue;
+                            }
+                            default_choices.push(CatalogChoice {
+                                library: source.nickname.clone(),
+                                name: local,
+                                library_id,
+                                power: summary.power,
+                                units: summary.units.max(1),
+                                body_styles: summary.body_styles.max(1),
+                                source_path: source.path.clone(),
+                            });
+                        }
+                    }
+                    Err(error) => self
+                        .warnings
+                        .push(format!("could not read {}: {error}", source.path.display())),
+                }
+            }
+            default_choices.sort_by(|left, right| {
+                left.library_id
+                    .to_lowercase()
+                    .cmp(&right.library_id.to_lowercase())
+                    .then_with(|| left.library_id.cmp(&right.library_id))
+            });
+        }
+        choices.extend(default_choices);
+        self.choices = choices;
+    }
+
+    /// Chooser indices matching a power filter and case-insensitive query.
+    ///
+    /// Project and local symbols come first, followed by KiCad default symbols.
+    pub fn matching_choices(&mut self, power_only: bool, query: &str) -> Vec<usize> {
+        self.ensure_choices();
+        let needle = query.trim().to_lowercase();
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                choice.power == power_only
+                    && (needle.is_empty()
+                        || choice.library_id.to_lowercase().contains(&needle)
+                        || choice.name.to_lowercase().contains(&needle))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Look up a chooser row by its index from [`SymbolCatalog::matching_choices`].
+    pub fn choice(&self, index: usize) -> Option<&CatalogChoice> {
+        self.choices.get(index)
+    }
+
+    /// Parse and return the full symbol for a chooser row on demand.
+    pub fn load_choice(&mut self, index: usize) -> Option<CatalogEntry> {
+        let library_id = self.choices.get(index)?.library_id.clone();
+        self.resolve_symbol(&library_id)
+    }
+
+    /// Parse a symbol definition from a default library when it is not loaded yet.
+    pub fn ensure_symbol_loaded(&mut self, library_id: &str) -> bool {
+        self.resolve_symbol(library_id).is_some()
+    }
+
+    fn resolve_symbol(&mut self, library_id: &str) -> Option<CatalogEntry> {
+        if let Some(entry) = self.find(library_id) {
+            return Some(entry.clone());
+        }
+        let nickname = library_id.split(':').next().unwrap_or(library_id);
+        if self.loaded_default_libraries.contains(nickname) {
+            return None;
+        }
+        let source =
+            self.default_sources.iter().find(|source| source.nickname == nickname)?.clone();
+        self.loaded_default_libraries.insert(nickname.to_string());
+        self.load_file(&source.nickname, &source.path);
+        self.find(library_id).cloned()
     }
 
     fn load_file(&mut self, library_name: &str, path: &Path) {
@@ -471,6 +791,341 @@ fn describe_pin(pin: &core::Pin) -> String {
     )
 }
 
+/// Discover KiCad's installed default symbol library table.
+///
+/// This searches the standard Linux install prefixes plus KiCad path
+/// environment variables (`KICAD10_TEMPLATE_DIR`, `KICAD_TEMPLATE_DIR`,
+/// `KICAD_LIBRARY_DATA`, `APPDIR`) and returns a symbol table whose entries
+/// point at existing `.kicad_sym` files. Missing stock files are skipped.
+/// When the stock table file is absent, a sibling `symbols` directory is
+/// scanned as a fallback.
+pub fn discover_default_symbol_table() -> Option<LibraryTable> {
+    let template_dirs = default_template_dirs();
+    for template_dir in &template_dirs {
+        if let Some(table) = load_stock_symbol_table_from_template(template_dir) {
+            return Some(table);
+        }
+    }
+    for symbols_dir in default_symbol_dirs() {
+        if let Some(table) = scan_stock_symbols_directory(&symbols_dir) {
+            return Some(table);
+        }
+    }
+    None
+}
+
+fn default_template_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for variable in ["KICAD10_TEMPLATE_DIR", "KICAD_TEMPLATE_DIR"] {
+        if let Some(value) = non_empty_env(variable) {
+            push_unique(&mut dirs, PathBuf::from(value));
+        }
+    }
+    for variable in ["KICAD10_SYMBOL_DIR", "KICAD_SYMBOL_DIR"] {
+        if let Some(value) = non_empty_env(variable)
+            && let Some(parent) = PathBuf::from(value).parent()
+        {
+            push_unique(&mut dirs, parent.join("template"));
+        }
+    }
+    if let Some(value) = non_empty_env("KICAD_LIBRARY_DATA") {
+        push_unique(&mut dirs, PathBuf::from(value).join("template"));
+    }
+    if let Some(value) = non_empty_env("APPDIR") {
+        push_unique(&mut dirs, PathBuf::from(value).join("share/kicad/template"));
+    }
+    for root in ["/usr/share/kicad", "/usr/local/share/kicad"] {
+        push_unique(&mut dirs, PathBuf::from(root).join("template"));
+    }
+    dirs
+}
+
+fn default_symbol_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for variable in ["KICAD10_SYMBOL_DIR", "KICAD_SYMBOL_DIR"] {
+        if let Some(value) = non_empty_env(variable) {
+            push_unique(&mut dirs, PathBuf::from(value));
+        }
+    }
+    if let Some(value) = non_empty_env("KICAD_LIBRARY_DATA") {
+        push_unique(&mut dirs, PathBuf::from(value).join("symbols"));
+    }
+    if let Some(value) = non_empty_env("APPDIR") {
+        push_unique(&mut dirs, PathBuf::from(value).join("share/kicad/symbols"));
+    }
+    for root in ["/usr/share/kicad", "/usr/local/share/kicad"] {
+        push_unique(&mut dirs, PathBuf::from(root).join("symbols"));
+    }
+    dirs
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn load_stock_symbol_table_from_template(template_dir: &Path) -> Option<LibraryTable> {
+    let table_path = template_dir.join(LibraryTableKind::Symbol.file_name());
+    if !table_path.is_file() {
+        return None;
+    }
+    let table = LibraryTable::load(&table_path).ok()?;
+    let root = template_dir.parent().unwrap_or(template_dir);
+    let mut resolved = LibraryTable::new(LibraryTableKind::Symbol);
+    resolved.version = table.version.clone();
+    resolved.preserved = table.preserved.clone();
+    for entry in &table.libraries {
+        if entry.disabled || entry.name.trim().is_empty() || entry.uri.trim().is_empty() {
+            continue;
+        }
+        let mut path = expand_stock_symbol_uri(&entry.uri, template_dir, root);
+        if path.is_dir() {
+            path = path.join(format!("{}.kicad_sym", entry.name));
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let mut entry = entry.clone();
+        entry.uri = path.display().to_string();
+        resolved.libraries.push(entry);
+    }
+    (!resolved.libraries.is_empty()).then_some(resolved)
+}
+
+fn scan_stock_symbols_directory(directory: &Path) -> Option<LibraryTable> {
+    let read_dir = std::fs::read_dir(directory).ok()?;
+    let mut files: Vec<PathBuf> = read_dir
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("kicad_sym"))
+        .collect();
+    files.sort();
+    let mut table = LibraryTable::new(LibraryTableKind::Symbol);
+    for path in files {
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        table.libraries.push(LibraryEntry::new(stem, path.display().to_string()));
+    }
+    (!table.libraries.is_empty()).then_some(table)
+}
+
+fn expand_stock_symbol_uri(uri: &str, template_dir: &Path, root: &Path) -> PathBuf {
+    let mut expanded = String::new();
+    let mut rest = uri;
+    while let Some(start) = rest.find("${") {
+        expanded.push_str(&rest[..start]);
+        let Some(end) = rest[start + 2..].find('}') else {
+            expanded.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let name = &rest[start + 2..start + 2 + end];
+        let value = non_empty_env(name).or_else(|| {
+            if name == "KICAD_SYMBOL_DIR" || name.ends_with("_SYMBOL_DIR") {
+                Some(root.join("symbols").display().to_string())
+            } else if name == "KICAD_TEMPLATE_DIR" || name.ends_with("_TEMPLATE_DIR") {
+                Some(template_dir.display().to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(value) = value {
+            expanded.push_str(&value);
+        }
+        rest = &rest[start + 3 + end..];
+    }
+    expanded.push_str(rest);
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() { path } else { template_dir.join(path) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SymbolSummary {
+    name: String,
+    power: bool,
+    units: u32,
+    body_styles: u32,
+}
+
+#[derive(Debug, Default)]
+struct ScanFrame {
+    head: Option<String>,
+    awaiting_name: bool,
+    is_top_symbol: bool,
+}
+
+/// Collect top-level symbol names, power flags and unit counts from a
+/// `.kicad_sym` document without building the full symbol structure.
+fn scan_symbol_summaries(text: &str) -> Vec<SymbolSummary> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut stack: Vec<ScanFrame> = Vec::new();
+    let mut current: Option<SymbolSummary> = None;
+    let mut summaries = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => {
+                stack.push(ScanFrame::default());
+                index += 1;
+            }
+            b')' => {
+                if let Some(frame) = stack.pop()
+                    && frame.is_top_symbol
+                    && let Some(summary) = current.take()
+                {
+                    summaries.push(summary);
+                }
+                index += 1;
+            }
+            b'"' => {
+                if needs_symbol_token(&stack) {
+                    let (value, next) = read_quoted_value(text, index);
+                    ensure_symbol_frame_value(&mut stack, value, &mut current);
+                    index = next;
+                } else {
+                    index = skip_quoted(bytes, index);
+                }
+            }
+            byte if byte.is_ascii_whitespace() => index += 1,
+            _ => {
+                let start = index;
+                while index < bytes.len()
+                    && !bytes[index].is_ascii_whitespace()
+                    && !matches!(bytes[index], b'(' | b')' | b'"')
+                {
+                    index += 1;
+                }
+                if needs_symbol_token(&stack) {
+                    let value =
+                        std::str::from_utf8(&bytes[start..index]).unwrap_or_default().to_string();
+                    ensure_symbol_frame_value(&mut stack, value, &mut current);
+                }
+            }
+        }
+    }
+    summaries
+}
+
+fn needs_symbol_token(stack: &[ScanFrame]) -> bool {
+    let Some(frame) = stack.last() else {
+        return false;
+    };
+    let depth = stack.len();
+    (frame.head.is_none() && depth <= 3) || (frame.awaiting_name && depth <= 3)
+}
+
+fn ensure_symbol_frame_value(
+    stack: &mut [ScanFrame],
+    value: String,
+    current: &mut Option<SymbolSummary>,
+) {
+    let depth = stack.len();
+    if depth == 0 {
+        return;
+    }
+    if depth == 1 {
+        stack[0].head = Some(value);
+        return;
+    }
+    let root_ok = stack.first().and_then(|frame| frame.head.as_deref()) == Some("kicad_symbol_lib");
+    if depth == 2 {
+        let frame = &mut stack[1];
+        if frame.head.is_none() {
+            if root_ok && value == "symbol" {
+                frame.head = Some("symbol".to_string());
+                frame.is_top_symbol = true;
+                frame.awaiting_name = true;
+            } else {
+                frame.head = Some(value);
+            }
+        } else if frame.is_top_symbol && frame.awaiting_name {
+            frame.awaiting_name = false;
+            *current = Some(SymbolSummary { name: value, power: false, units: 1, body_styles: 1 });
+        }
+        return;
+    }
+    if depth == 3 {
+        let frame = &mut stack[2];
+        if frame.head.is_none() {
+            if value == "power" {
+                if let Some(summary) = current.as_mut() {
+                    summary.power = true;
+                }
+            } else if value == "symbol" {
+                frame.awaiting_name = true;
+            }
+            frame.head = Some(value);
+        } else if frame.awaiting_name {
+            frame.awaiting_name = false;
+            if let Some((unit, body_style)) = symbol_unit_body_style(&value)
+                && let Some(summary) = current.as_mut()
+            {
+                summary.units = summary.units.max(unit.max(1));
+                summary.body_styles = summary.body_styles.max(body_style.max(1));
+            }
+        }
+    }
+}
+
+fn symbol_unit_body_style(name: &str) -> Option<(u32, u32)> {
+    let mut parts = name.rsplit('_');
+    let body_style = parts.next()?.parse::<u32>().ok()?;
+    let unit = parts.next()?.parse::<u32>().ok()?;
+    Some((unit, body_style))
+}
+
+fn read_quoted_value(text: &str, start: usize) -> (String, usize) {
+    let bytes = text.as_bytes();
+    let mut value = String::new();
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return (value, index + 1),
+            b'\\' => {
+                index += 1;
+                if index >= bytes.len() {
+                    break;
+                }
+                let Some(character) = text[index..].chars().next() else {
+                    break;
+                };
+                match character {
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    other => value.push(other),
+                }
+                index += character.len_utf8();
+            }
+            _ => {
+                let Some(character) = text[index..].chars().next() else {
+                    break;
+                };
+                value.push(character);
+                index += character.len_utf8();
+            }
+        }
+    }
+    (value, bytes.len())
+}
+
+fn skip_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
 /// Resolve KiCad library URI variables against the project directory.
 pub fn resolve_library_uri(uri: &str, base: &Path) -> PathBuf {
     let mut expanded = String::new();
@@ -613,5 +1268,145 @@ mod tests {
             resolve_library_uri("relative.kicad_sym", base),
             base.join("relative.kicad_sym")
         );
+    }
+
+    #[test]
+    fn scanner_collects_symbol_names_power_and_unit_counts() {
+        let summaries = scan_symbol_summaries(
+            r##"(kicad_symbol_lib (version 20231120)
+              (symbol "R" (property "Reference" "R")
+                (symbol "R_1_1"
+                  (pin passive line (at -3 0 0) (length 2) (name "~") (number "1"))))
+              (symbol "GND" (power global) (property "Reference" "#PWR")
+                (symbol "GND_1_1" (pin power_in line (name "GND") (number "1"))))
+              (symbol "OPA" (property "Reference" "U")
+                (symbol "OPA_1_1" (pin input line (name "+") (number "1")))
+                (symbol "OPA_2_1" (pin output line (name "~") (number "2")))))"##,
+        );
+        assert_eq!(
+            summaries,
+            vec![
+                SymbolSummary { name: "R".to_string(), power: false, units: 1, body_styles: 1 },
+                SymbolSummary { name: "GND".to_string(), power: true, units: 1, body_styles: 1 },
+                SymbolSummary { name: "OPA".to_string(), power: false, units: 2, body_styles: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn stock_table_resolves_installed_symbol_directory() {
+        let directory = std::env::temp_dir().join(format!("kaicad-stock-{}", uuid::Uuid::new_v4()));
+        let template_dir = directory.join("template");
+        let symbols_dir = directory.join("symbols");
+        std::fs::create_dir_all(&template_dir).expect("template dir");
+        std::fs::create_dir_all(&symbols_dir).expect("symbols dir");
+        let library_path = symbols_dir.join("Device.kicad_sym");
+        std::fs::write(
+            &library_path,
+            r##"(kicad_symbol_lib (version 20231120)
+              (symbol "R" (property "Reference" "R") (property "Value" "R")))"##,
+        )
+        .expect("write symbol library");
+        std::fs::write(
+            template_dir.join("sym-lib-table"),
+            "(sym_lib_table (version 7)\n  (lib (name \"Device\")(type \"KiCad\")(uri \"${KICAD99_SYMBOL_DIR}/Device.kicad_sym\")(options \"\")(descr \"Standard symbols\"))\n  (lib (name \"Gone\")(type \"KiCad\")(uri \"${KICAD99_SYMBOL_DIR}/Gone.kicad_sym\")(options \"\")(descr \"\"))\n  (lib (name \"Off\")(type \"KiCad\")(uri \"${KICAD99_SYMBOL_DIR}/Device.kicad_sym\") (disabled)))",
+        )
+        .expect("write stock table");
+        let table = load_stock_symbol_table_from_template(&template_dir).expect("stock table");
+        assert_eq!(table.libraries.len(), 1);
+        assert_eq!(table.libraries[0].name, "Device");
+        assert_eq!(table.libraries[0].uri, library_path.display().to_string());
+        assert_eq!(table.libraries[0].description, "Standard symbols");
+        let scanned = scan_stock_symbols_directory(&symbols_dir).expect("scanned symbols");
+        assert_eq!(scanned.libraries.len(), 1);
+        assert_eq!(scanned.libraries[0].name, "Device");
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn default_libraries_are_available_lazily_and_project_libraries_win() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-defaults-{}", uuid::Uuid::new_v4()));
+        let project = directory.join("project");
+        let template_dir = directory.join("install/template");
+        let symbols_dir = directory.join("install/symbols");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::create_dir_all(&template_dir).expect("template dir");
+        std::fs::create_dir_all(&symbols_dir).expect("symbols dir");
+        write_library(&project);
+        let device_path = symbols_dir.join("Device.kicad_sym");
+        std::fs::write(
+            &device_path,
+            r##"(kicad_symbol_lib (version 20231120)
+              (symbol "R" (property "Reference" "R") (property "Value" "R")
+                (symbol "R_1_1"
+                  (pin passive line (at -3 0 0) (length 2) (name "~") (number "1"))
+                  (pin passive line (at 3 0 180) (length 2) (name "~") (number "2"))))
+              (symbol "GND" (power global) (property "Reference" "#PWR") (property "Value" "GND")
+                (symbol "GND_1_1"
+                  (pin power_in line (at 0 0 90) (length 0) (name "GND") (number "1")))))"##,
+        )
+        .expect("write default symbol library");
+        std::fs::write(
+            template_dir.join("sym-lib-table"),
+            "(sym_lib_table (version 7)\n  (lib (name \"Device\")(type \"KiCad\")(uri \"${KICAD99_SYMBOL_DIR}/Device.kicad_sym\")(options \"\")(descr \"Standard symbols\")))",
+        )
+        .expect("write stock table");
+        let defaults = load_stock_symbol_table_from_template(&template_dir).expect("stock table");
+        let mut catalog = SymbolCatalog::load_with_defaults(&project, None, Some(&defaults));
+        assert!(catalog.warnings().is_empty(), "{:?}", catalog.warnings());
+        assert_eq!(catalog.library_availability("Parts:R"), LibraryAvailability::Included);
+        assert_eq!(catalog.library_availability("Device:R"), LibraryAvailability::Included);
+        assert!(catalog.find("Device:R").is_none());
+        let matches = catalog.matching_choices(false, "");
+        let ids: Vec<&str> = matches
+            .iter()
+            .map(|index| catalog.choice(*index).expect("choice").library_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["Parts:R", "Device:R"]);
+        let power = catalog.matching_choices(true, "");
+        let power_ids: Vec<&str> = power
+            .iter()
+            .map(|index| catalog.choice(*index).expect("choice").library_id.as_str())
+            .collect();
+        assert_eq!(power_ids, vec!["Parts:GND", "Device:GND"]);
+        let device_choice = matches
+            .iter()
+            .copied()
+            .find(|index| catalog.choice(*index).expect("choice").library_id == "Device:R")
+            .expect("Device:R choice");
+        assert_eq!(catalog.choice(device_choice).expect("choice").units, 1);
+        let entry = catalog.load_choice(device_choice).expect("loaded default symbol");
+        assert_eq!(entry.library_id, "Device:R");
+        assert_eq!(entry.symbol.pins.len(), 2);
+        assert!(catalog.find("Device:R").is_some());
+        assert!(catalog.ensure_symbol_loaded("Device:GND"));
+        let index = DefaultSymbolIndex::build(Some(&defaults));
+        assert_eq!(index.choices().len(), 2);
+        let mut cached = SymbolCatalog::load_with_defaults_indexed(
+            &project,
+            None,
+            Some(&defaults),
+            Some(&index),
+        );
+        let cached_ids: Vec<&str> = cached
+            .matching_choices(false, "")
+            .iter()
+            .map(|index| cached.choice(*index).expect("choice").library_id.as_str())
+            .collect();
+        assert_eq!(cached_ids, vec!["Parts:R", "Device:R"]);
+        let mut shadowed = LibraryTable::new(LibraryTableKind::Symbol);
+        shadowed.libraries.push(LibraryEntry::new("Parts", device_path.display().to_string()));
+        let mut shadowed_catalog =
+            SymbolCatalog::load_with_defaults(&project, None, Some(&shadowed));
+        assert!(shadowed_catalog.default_sources.is_empty());
+        let matches = shadowed_catalog.matching_choices(false, "");
+        let ids: Vec<&str> = matches
+            .iter()
+            .map(|index| shadowed_catalog.choice(*index).expect("choice").library_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["Parts:R"]);
+        assert_eq!(shadowed_catalog.library_availability("Parts:R"), LibraryAvailability::Included);
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
     }
 }

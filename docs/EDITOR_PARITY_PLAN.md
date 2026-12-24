@@ -14,9 +14,10 @@ the UI-15 KiCad schematic view/keybind alignment slice, the UI-16 schematic
 grid-preset and dock-control slice, the UI-17 Properties-grid/Hierarchy-tree
 slice, the UI-18 schematic top-bar action slice, the UI-19 schematic library
 management slice and the UI-20 schematic annotation dialog slice are implemented
-and verified (558 workspace tests). Global/system library discovery, full
-library/symbol editing, buses/graphics, lasso/pin selection, pin-conflict rules,
-output workflows and a bounded standalone PCB slice remain open.
+and verified (562 workspace tests). Editing global/system library tables and
+user/third-party global libraries, full library/symbol editing, buses/graphics,
+lasso/pin selection, pin-conflict rules, output workflows and a bounded
+standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -85,7 +86,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 558.
+the current verified workspace total is 562.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -682,10 +683,24 @@ Setup/hidden pins, plus component attribute and annotation undo tests.
   in one undoable edit without partial changes.
 - Symbol Editor, Rescue Symbols and Remap Legacy Library Symbols stay visible
   and disabled.
+- Default library follow-up: KiCad's installed default `sym-lib-table` is
+  discovered automatically from standard Linux prefixes and KiCad path
+  environment variables (`KICAD10_TEMPLATE_DIR`, `KICAD_TEMPLATE_DIR`,
+  `KICAD_LIBRARY_DATA`, `APPDIR`), with `${KICAD10_SYMBOL_DIR}` resolved to the
+  sibling `symbols` directory and missing files skipped. A sibling `symbols`
+  scan is the fallback when the template table is absent. Default libraries are
+  merged as read-only defaults; project libraries shadow same-named defaults.
+  A lightweight scanner collects symbol names, power flags and unit counts for
+  the chooser, the app caches that index across catalog refreshes, and full
+  symbol definitions parse only when placed, compared or updated. Editing
+  global/system tables and user/third-party global libraries stay out of scope.
 
-**Verified evidence:** covered in the 558-test total by a catalog availability
-and compare test plus a headless GUI test for the manager window, validation,
-row movement, save/round trip, catalog refresh and Project Files tree refresh.
+**Verified evidence:** covered in the 562-test total by catalog availability,
+compare, stock table resolution, metadata scanner and lazy default-library
+index tests plus headless GUI tests for the manager window, validation, row
+movement, save/round trip, catalog refresh, Project Files tree refresh and
+placing/comparing/updating a symbol from a default library without a project
+`sym-lib-table`.
 
 ### UI-20 — Schematic annotation dialog
 
@@ -758,11 +773,11 @@ library definition and pin geometry that will be used by later connectivity.
 automatic T junctions and free/90/45 line modes; UI-13 landed prefix-based
 annotation that preserves unique references and resolves duplicates; UI-14
 landed project-library symbol/power chooser placement with units/body styles.
-Library management/editor, global library discovery and naming edge cases remain.
+Symbol editor, user global library editing and naming edge cases remain.
 
 - Add a symbol chooser backed by an explicit `.kicad_sym` file or a project
-  library table. Scope the first browser honestly; global/system library
-  discovery is separate work.
+  library table. Stock KiCad default libraries are included read-only; editing
+  global/system tables is separate work.
 - Add undoable placement, deletion, move and rotation of components. Label a
   simple move as a move until wire-preserving drag semantics are implemented.
 - Add orthogonal/multi-segment wires, wire endpoints, junctions, supported

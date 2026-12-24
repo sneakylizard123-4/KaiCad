@@ -145,7 +145,7 @@ selection, general property dialogs and wire-preserving drag semantics.
 
 **Goal:** Place and manage symbols like a schematic editor.
 
-**Status note:** UI-14 landed a project `sym-lib-table`/local `.kicad_sym` catalog and chooser with search, power filtering, unit/body-style selection, deterministic free references, embedded missing `lib_symbols`, power-symbol placement and undoable repeat placement. A full library manager/browser, global/system library discovery, symbol editor and library synchronization remain open.
+**Status note:** UI-14 landed a project `sym-lib-table`/local `.kicad_sym` catalog and chooser with search, power filtering, unit/body-style selection, deterministic free references, embedded missing `lib_symbols`, power-symbol placement and undoable repeat placement. UI-19 added the project library table editor, update/compare/bulk-link editing and read-only automatic inclusion of KiCad's installed default symbol library table with lazy indexing. A full library editor/browser, global/system library table editing, user/third-party global libraries, symbol editor and library synchronization remain open.
 
 **Scope**
 - Symbol chooser/browser (project/global libs) and place-symbol tool.

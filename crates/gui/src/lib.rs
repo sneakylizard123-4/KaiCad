@@ -56,6 +56,6 @@ pub use schematic::{
     SchematicTransform, SelectionFilter, SymbolUpdateReport, WIRE_GRID, WireClick, WireLineMode,
 };
 pub use schematic_library::{
-    CatalogEntry, LibraryAvailability, SymbolCatalog, compare_symbol_with_library,
-    resolve_library_uri,
+    CatalogChoice, CatalogEntry, DefaultSymbolIndex, LibraryAvailability, SymbolCatalog,
+    compare_symbol_with_library, discover_default_symbol_table, resolve_library_uri,
 };

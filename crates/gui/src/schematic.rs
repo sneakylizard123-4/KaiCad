@@ -4013,7 +4013,7 @@ fn sheet_page_numbers(data: &SchematicData) -> BTreeMap<Uuid, u32> {
     pages
 }
 
-fn component_library_key(component: &Component) -> String {
+pub(crate) fn component_library_key(component: &Component) -> String {
     if component.library_id.is_empty() {
         component.cache_lib_id().to_string()
     } else {

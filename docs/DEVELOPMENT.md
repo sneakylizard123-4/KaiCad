@@ -312,7 +312,10 @@ Zoom to Selected Objects fits the selection.
 
 Project `sym-lib-table` libraries load into a searchable symbol/power chooser with
 unit/body-style selection, deterministic references, embedded `lib_symbols` and
-repeatable placement. Recursive child-sheet files load and save; the Hierarchy
+repeatable placement. KiCad's installed default symbol library table is included
+automatically as read-only defaults; project libraries shadow same-named
+defaults, chooser rows use a lazily built cached index, and definitions load on
+demand. Recursive child-sheet files load and save; the Hierarchy
 pane and canvas double-click switch the active edit sheet, Back/Up/Forward and
 breadcrumb paths work, new child sheets get unique files, hierarchical labels can
 be placed and sheet pins synchronize atomically. Field visibility, font size,
@@ -553,7 +556,8 @@ It preserves many constructs it does not model, but it is not a full-fidelity
 converter. `ProjectBundle` recursively follows child sheet files, library tables
 and `${KIPRJMOD}` libraries. `sym-lib-table` and `fp-lib-table` entries are
 parsed, rewritten and preserved with unknown nodes; global/user tables outside
-the project directory are not merged. Convert files through:
+the project directory are not edited. The schematic editor catalog separately
+adds KiCad's installed stock symbol table as read-only defaults. Convert files through:
 
 ```bash
 cargo run -p kai-cad -- pcb import board.kicad_pcb board.json
