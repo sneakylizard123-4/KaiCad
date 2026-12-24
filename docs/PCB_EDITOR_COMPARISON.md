@@ -10,7 +10,7 @@ For wider compatibility claims, see the
 [KiCad parity program](TODO.md#kicad-parity-program). For the full source-tree
 inventory of unported KiCad applications, engines, formats and infrastructure,
 see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md). The bounded implementation sequence,
-including the planned standalone PCB-1 slice, is in the
+including the completed standalone PCB-1 foundation, is in the
 [editor parity plan](EDITOR_PARITY_PLAN.md). The schematic-specific comparison
 is in [Schematic Editor vs KiCad 10](SCHEMATIC_EDITOR_COMPARISON.md).
 
@@ -44,11 +44,11 @@ or pixel.
 
 | Area | Current KaiCad PCB editor |
 |------|--------------------------|
-| Documents | Create a blank two-layer board, open/save KiCad `.kicad_pcb` and KaiCad JSON, and load the demo. |
+| Documents | Create a blank two-layer board, open/save KiCad `.kicad_pcb` and KaiCad JSON, load the demo, and open boards from the launcher or project tree. |
 | Navigation and display | Pan, zoom and fit a KiCad-palette canvas; configure visible grid pitch, toggle copper-layer visibility, choose the copper layer for a new route, and switch between 2D and a simple 3D software preview. The 2D renderer does not display every retained zone, arc, graphic/text or component model. |
 | Selection | Select footprints, tracks and vias and inspect a compact summary in the side panel; primary drag pans rather than moving objects. |
 | Footprint transforms | Arrow-key nudge selected objects by 0.5 mm, rotate footprints in 90° increments and flip them between board sides. |
-| Tracks | Create validated named board-local nets, select a net, width and copper layer, then create a complete A* route with two endpoint clicks; default routing can insert through vias. No collision/corner/router algorithm mode is exposed. |
+| Tracks | Create validated named board-local nets, assign nets to footprint pads in the inspector, select a net, width and copper layer, then create a complete A* route with two endpoint clicks; default routing can insert through vias. No collision/corner/router algorithm mode is exposed. |
 | Deletion and history | Delete selected footprints, tracks and vias and undo/redo supported board-edit operations. |
 | DRC | Show an event-driven DRC report after open/committed edits or manual invocation, with clickable locations that centre the 2D canvas and selected global rule values; this is not continuous interactive feedback. |
 | Engines and interchange | Use a richer board model, shape-aware DRC and A* routing below the GUI; retain supported and opaque KiCad source constructs on save. |
@@ -65,7 +65,7 @@ has no corresponding user-facing workflow.
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Unified schematic/PCB project | **Partial** | The launcher loads a `ProjectBundle` Project Files tree, opens connected schematics and prompts on dirty documents; board rows report the schematic-only build and Studio still opens `.kicad_pcb` directly as an independent document. There is no unified in-memory project linking schematic, board, libraries and settings. |
+| Unified schematic/PCB project | **Partial** | The launcher loads a `ProjectBundle` Project Files tree, opens connected schematics and board rows in their editors, and prompts on dirty documents; Studio still opens `.kicad_pcb` as an independent document. There is no unified in-memory project linking schematic, board, libraries and settings. |
 | Update PCB from schematic | **Missing** | No forward annotation, automatic footprint/net creation, reference matching, removal/update preview or error report. |
 | Back annotation | **Missing** | No update of schematic references/fields from board changes or geographical re-annotation workflow. |
 | Netlist/ratsnest workflow | **Missing** | No schematic-derived connectivity, dynamic ratsnest, connection-line controls or live update as nets are routed. |
@@ -83,7 +83,7 @@ and [forward/back annotation](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Mouse-centric placement | **Partial** | Selection and keyboard nudging exist, but direct drag/move/drag-connected workflow and interactive placement from a library are missing. |
+| Mouse-centric placement | **Partial** | Selection, keyboard nudging and explicit `.kicad_mod` file placement with preview/rotate/flip/click-commit/Escape-cancel exist, but direct drag/move/drag-connected workflow and a library chooser are missing. |
 | Numeric properties | **Missing** | No full footprint/pad/track/via/graphics properties dialog or live properties manager for coordinates, sizes, angles, nets and layers. |
 | Multi-object selection | **Missing** | No rectangle/lasso selection, connected-copper expansion, selection filters or filtering locked items. |
 | Clipboard and transforms | **Missing** | No general copy/cut/paste/duplicate, align/distribute, array creation or exact transform tools. |
@@ -136,7 +136,7 @@ DRC are foundations to build on, not claims that these tools already exist.
 | Measurement | **Missing** | No interactive measurement tool, relative origin workflow or marker clearance/distance measurements. |
 | Display controls | **Partial** | Basic 2D/3D viewing, grid display and copper-layer visibility exist; full layer/object opacity, dim/hide inactive layers, outline-only copper, net colors, presets and saved viewports are missing. |
 | Bottom-board view | **Missing** | No mirrored board-view workflow or equivalent display/selection behavior. |
-| Configurable grids/snapping | **Partial** | A visible grid with configurable pitch is shared with routing, and status coordinates support mm/mil display. Endpoints still use basic pad-center snapping within 2 mm; rotated/back-side snapping is inconsistent. General magnetic snapping, grid overrides, polar/cursor options and persistent grid profiles are missing. |
+| Configurable grids/snapping | **Partial** | A visible grid with configurable pitch is shared with routing, and status coordinates support mm/mil display. Endpoints use pad-center snapping within 2 mm through the shared placed-pad transform for rotated/back-side footprints. General magnetic snapping, grid overrides, polar/cursor options and persistent grid profiles are missing. |
 | Preferences and shortcuts | **Missing** | No theme/toolbar/hotkey editor, configurable router/mouse behavior or persistent per-project display settings. |
 
 See KiCad's [board inspection](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#inspecting_a_board),
@@ -147,7 +147,7 @@ and [appearance panel](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#appeara
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Footprint library browser | **Missing** | `.kicad_mod` and KaiCad JSON library import/export engines exist below the GUI, but Studio has no integrated library browser, chooser, placement or project/global table manager. |
+| Footprint library browser | **Partial** | Explicit `.kicad_mod` path placement works, but Studio has no integrated library browser, chooser or project/global table manager. |
 | Footprint editor | **Missing** | No graphical editing of footprints, pads, graphics, fields, clearance overrides, 3D model associations or footprint wizards. |
 | Fabrication output | **Missing** | No Gerber plotting, Excellon drill, drill map/report, IPC-2585, ODB++, GenCAD, IPC-D-356 or fabrication-job workflow. |
 | Assembly output | **Missing** | No pick-and-place/position files, BOM, component association files or assembly plots. |
@@ -157,7 +157,7 @@ and [appearance panel](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#appeara
 | Design variants | **Missing** | No inherited schematic variants, DNP/exclusion display or variant-aware fabrication/model output. |
 | Reusable layouts | **Missing** | No PCB design blocks or multichannel placement/routing-copy workflow. |
 | Scripting and automation | **Missing** | No footprint wizards, Python-compatible scripting, plugin execution UI or custom rule scripting. |
-| Project/file ergonomics | **Partial** | Native OS file dialogs, session-only board/schematic history, persistent launcher recent projects, a `ProjectBundle` Project Files tree and dirty-schematic prompts exist; global library discovery, project-wide/PCB backup/autosave (schematic `.bak`/autosave exists) and cross-editor unsaved-change project flow remain missing. |
+| Project/file ergonomics | **Partial** | Native OS file dialogs, session-only board/schematic history, persistent launcher recent projects, a `ProjectBundle` Project Files tree and dirty-document prompts exist; global library discovery, project-wide/PCB backup/autosave (schematic `.bak`/autosave exists) and cross-editor unsaved-change project flow remain missing. |
 
 KiCad documents these areas under
 [generating outputs](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#generating_outputs),

@@ -516,6 +516,7 @@ fn merge_children(
             let sheet = &mut data.sheets[index];
             sheet.wires = std::mem::take(&mut child_root.wires);
             sheet.buses = std::mem::take(&mut child_root.buses);
+            sheet.bus_aliases = std::mem::take(&mut child_root.bus_aliases);
             sheet.bus_entries = std::mem::take(&mut child_root.bus_entries);
             sheet.graphics = std::mem::take(&mut child_root.graphics);
             sheet.labels = std::mem::take(&mut child_root.labels);
@@ -634,6 +635,7 @@ mod tests {
             r#"(kicad_sch (version 20231120) (generator eeschema)
   (uuid "10000000-0000-0000-0000-000000000010")
   (lib_symbols)
+  (bus_alias "ROOTBUS" (members "A" "B"))
   (sheet (at 50 50) (size 25 25)
     (property "Sheetname" "First" (at 50 50 0) (effects (font (size 1.27 1.27))))
     (property "Sheetfile" "channel.kicad_sch" (at 50 75 0) (effects (font (size 1.27 1.27))))
@@ -651,6 +653,7 @@ mod tests {
             r#"(kicad_sch (version 20231120) (generator eeschema)
   (uuid "30000000-0000-0000-0000-000000000013")
   (lib_symbols)
+  (bus_alias "CTRL" (members "EN" "RST"))
   (bus (pts (xy 0 0) (xy 10 0)) (stroke (width 0)) (uuid "30000000-0000-0000-0000-000000000014"))
   (symbol (lib_id "Device:R") (at 5 5 0) (unit 1)
     (property "Reference" "R1" (at 5 5 0) (effects (font (size 1.27 1.27))))
@@ -679,6 +682,18 @@ mod tests {
         assert_eq!(instances[0].buses.len(), 1);
         assert_eq!(instances[1].buses.len(), 1);
         assert_ne!(instances[0].buses[0].id, instances[1].buses[0].id);
+        assert_eq!(instances[0].bus_aliases.len(), 1);
+        assert_eq!(instances[0].bus_aliases[0].name, "CTRL");
+        assert_eq!(instances[0].bus_aliases[0].members, vec!["EN", "RST"]);
+        assert_eq!(instances[1].bus_aliases.len(), 1);
+        let root_sheet = bundle
+            .schematic
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_none())
+            .expect("root sheet");
+        assert_eq!(root_sheet.bus_aliases.len(), 1);
+        assert_eq!(root_sheet.bus_aliases[0].name, "ROOTBUS");
         assert_eq!(bundle.sheet_file_count(), 2);
 
         let output = tempfile::tempdir().expect("output dir");
@@ -690,8 +705,21 @@ mod tests {
             .collect();
         assert_eq!(child_files.len(), 2, "root plus one shared child file");
         let reopened = ProjectBundle::load(output.path().join("root.kicad_sch")).expect("reopen");
-        let reopened_instances =
-            reopened.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()).count();
-        assert_eq!(reopened_instances, 2);
+        let reopened_instances: Vec<&Sheet> =
+            reopened.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()).collect();
+        assert_eq!(reopened_instances.len(), 2);
+        assert!(
+            reopened_instances
+                .iter()
+                .all(|sheet| sheet.bus_aliases.len() == 1 && sheet.bus_aliases[0].name == "CTRL")
+        );
+        let reopened_root = reopened
+            .schematic
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_none())
+            .expect("root sheet");
+        assert_eq!(reopened_root.bus_aliases.len(), 1);
+        assert_eq!(reopened_root.bus_aliases[0].name, "ROOTBUS");
     }
 }

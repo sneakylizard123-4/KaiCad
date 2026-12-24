@@ -74,7 +74,7 @@ impl LauncherTool {
     }
 
     pub(crate) fn available(self) -> bool {
-        matches!(self, Self::Schematic)
+        matches!(self, Self::Schematic | Self::Pcb)
     }
 
     pub(crate) fn tooltip(self) -> String {
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(rows[2].1, "Edit the project PCB design");
         assert_eq!(LauncherTool::Pcb.shortcut(), Some("Ctrl+P"));
         assert!(LauncherTool::Schematic.available());
-        assert!(!LauncherTool::Pcb.available());
+        assert!(LauncherTool::Pcb.available());
         assert!(!LauncherTool::Symbol.available());
     }
 

@@ -30,7 +30,7 @@
 > sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
 > persisted severities and exclusions, label orientation editing, find/replace,
 > Symbol Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 603 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 618 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -146,12 +146,12 @@ Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter
 panes, plus typed bus/bus-entry/sheet-graphic rendering, continuous bus/line
 tools, text/rectangle/circle/arc and bus-entry tools, selection/move/copy/paste/
 delete and style/text editing for buses, entries and graphics, bus-label member
-expansion with bus-aware ERC, and reused child-sheet instances with deterministic
-cloned object ids. Footprint/pad editing, full bus unfolding and bus-net
-connectivity, directive labels, remaining graphic tool dialogs and text
-boxes/tables/rule areas, lasso/pin selection, a full symbol library
-manager/editor, reused-sheet annotation tables and cross-probing remain
-unimplemented.
+expansion with aliases, bus unfolding into entry/wire/label placements,
+bus-net synthesis with bus-aware ERC, and reused child-sheet instances with
+deterministic cloned object ids. Footprint/pad editing, directive labels,
+remaining graphic tool dialogs and text boxes/tables/rule areas, lasso/pin
+selection, a full symbol library manager/editor, reused-sheet annotation tables
+and cross-probing remain unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -460,7 +460,7 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
   placements with position, rotation, font size and justification), symbol
   `arc`/`text` graphics and pin decoration styles with nested unit/body-style
   context, wires, labels, junctions, no-connects, sheet symbols and typed
-  child-sheet pins, bus lines, wire-to-bus entries and sheet polyline/
+  child-sheet pins, bus lines, bus aliases, wire-to-bus entries and sheet polyline/
   rectangle/circle/arc/text graphics into `core::project::SchematicData`.
 - Schematic export rewrites preserved per-symbol `instances` and legacy
   `symbol_instances` references from component edits, and emits component
@@ -484,7 +484,9 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
   DRC uses standard pad outlines and the modeled zone/arc geometry; routing
   still uses pad rectangles.
 - Schematic conversion retains `lib_symbols`, property effects, pin blocks,
-  instance paths, text boxes, tables, images and unknown nodes. Child sheet
+  instance paths, bus aliases with unknown alias children, text boxes, tables,
+  images and unknown nodes; child-sheet alias definitions load with reused sheet
+  instances. Child sheet
   symbols record their file name, placement and `SheetPin` entries (name,
   electrical type, position, rotation, font size and justification); source pin
   nodes stay preserved on the sheet for export. Repeated references to one child
@@ -540,9 +542,9 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   document path is supplied and opens a supplied `.kicad_pcb`, `.json`,
   `.kicad_sch` or `.kicad_pro` path directly. The launcher ports the upstream
   menu hierarchy, left toolbar, eight original-icon rows and a Project Files pane
-  populated from `project_tree`. Schematic and PCB entries dispatch to the existing
-  schematic editor; unavailable utilities remain disabled and board rows report
-  the schematic-only build. New/Open Project and schematic/board open/save use
+  populated from `project_tree`. Schematic and PCB rows open the schematic and
+  board editors respectively; unavailable utilities remain disabled.
+  New/Open Project and schematic/board open/save use
   native OS file dialogs through `file_picker`, with upstream folder/extension
   rules, `ProjectBundle` loading and persistent project recents.
   New Project writes a root `.kicad_sch` stub alongside the `.kicad_pro`.
@@ -556,7 +558,9 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   Zoom is clamped, panning is stored in board space, and opening or resetting a
   board restores the fitted view. It opens and saves `.kicad_pcb` natively
   through `kicad-parser` (JSON remains available), runs DRC, creates named nets
-  as undoable edits and can focus the view on a DRC location. `StudioApp` draws
+  and assigns pad nets as undoable edits, exposes explicit `.kicad_mod` file
+  placement preview/commit/cancel/rotate/flip on `StudioState`, and can focus
+  the view on a DRC location. `StudioApp` draws
   KiCad 10-style menus, vector icon toolbars, a narrow left tool palette, a
   tabbed right Appearance/Properties dock, a bottom Search pane, Schematic
   Hierarchy and automatic Selection Filter panels, a
@@ -582,14 +586,17 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   project settings, root and recursively nested child schematics (resolved
   relative to the root sheet), board, symbol/footprint library tables and import
   warnings. Exposes entry kinds and relative depths so the launcher can open
-  connected schematics and report schematic-only board activation.
+  connected schematics and board rows in their editors.
 - `launcher_ui` — owns the ported launcher metadata and embedded original KiCad
   24/48 px PNGs, decoded by `image` into egui textures. Asset provenance and the
   CC-BY-SA-4.0 license live in `crates/gui/assets/launcher/`; tests validate the
   exact eight-row order and DIP button sizing without a native window.
 - `editor` — `TrackEditor` owns route layer, net, width and router grid settings,
   a pending start point, and bounded undo/redo snapshots of the board. Named
-  board-local nets are validated and created as one undoable edit. A click near
+  board-local nets are validated and created as one undoable edit, including
+  pad-net assignment through the shared placed-pad transform. Footprint
+  placement keeps a preview separate from the design with rotate/flip,
+  click commit, Escape cancel and unique references. A click near
   a pad snaps to its centre and adopts its net. `route_to` runs the grid router
   on a candidate clone, rejects any candidate with more DRC findings than the
   current board, and only then commits it. `renderer::BoardTransform` converts
@@ -679,9 +686,10 @@ board open/save. Schematic editing includes project-library symbol/power
 placement, recursive child-sheet editing, field style controls, label text and
 orientation editing, Symbol Fields Table, find/replace, right-click context
 menus, geometry-derived connectivity and ERC markers with persisted rule
-severities and exclusions, continuous bus and text tools, and typed
-bus/bus-entry/sheet-graphic rendering. Footprint/pad/via placement, full bus
-unfolding/member connectivity, directive labels, full graphic tool dialogs, a
+severities and exclusions, continuous bus and text tools, typed
+bus/bus-entry/sheet-graphic rendering, Bus Alias Definitions editing, bus
+unfolding from `C`/the context menu, and bus-net member synthesis. Footprint/pad/via
+placement, directive labels, rule areas, full graphic tool dialogs, a
 full library manager/editor, reused-sheet annotation tables, general
 preferences and cross-probing remain unimplemented. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
@@ -932,9 +940,10 @@ parsed symbol arcs/text and pin decorations with body/pin hit testing,
 wire/junction/no-connect/local/global-label placement and shared undo/redo,
 plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
 semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
-reused-sheet instance loading and opaque preservation, a five-file corpus and a
+bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading and
+opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
-coverage job), and documentation. The workspace has **603 passing tests**.
+coverage job), and documentation. The workspace has **618 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

@@ -4,8 +4,8 @@
 //! entries, labels, junctions, no-connects, sheet symbols and basic sheet
 //! graphics. Constructs with no model field — text boxes, tables, images,
 //! rule areas and instance paths — are retained as opaque source data and
-//! re-emitted on export. Buses and graphics are display and round-trip data;
-//! KaiCad does not unfold bus members or run electrical rules on them yet.
+//! re-emitted on export. Bus aliases, buses and bus entries are parsed into
+//! typed data for expansion, unfolding and electrical rule checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,7 +16,7 @@ use core::component::{
     ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::sheet::{
-    Bus, BusEntry, BusPoint, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet,
+    Bus, BusAlias, BusEntry, BusPoint, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet,
     SheetGraphic, SheetPin, Wire, WirePoint,
 };
 use core::{Point, PreservedNode, SourceDocument, Symbol};
@@ -74,6 +74,7 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
             }
             Some("wire") => root_sheet.wires.push(parse_wire(item, &mut warnings)?),
             Some("bus") => root_sheet.buses.push(parse_bus(item, &mut warnings)?),
+            Some("bus_alias") => root_sheet.bus_aliases.push(parse_bus_alias(item)?),
             Some("bus_entry") => root_sheet.bus_entries.push(parse_bus_entry(item)?),
             Some(head @ ("polyline" | "rectangle" | "circle" | "arc" | "text")) => {
                 root_sheet.graphics.push(parse_sheet_graphic(item, head)?);
@@ -152,6 +153,9 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
         write_preserved(&mut output, preserved, head, 2);
     }
     write_lib_symbols(&mut output, preserved, &data.symbols)?;
+    for alias in &root.bus_aliases {
+        write_bus_alias(&mut output, alias);
+    }
 
     for wire in &root.wires {
         write_wire(&mut output, wire);
@@ -929,6 +933,34 @@ fn parse_bus(node: &SExpr, warnings: &mut Warnings) -> Result<Bus, ParseError> {
     Ok(Bus { id, points: bus_points, preserved: preserved_children(node, &["pts", "uuid"]) })
 }
 
+fn parse_bus_alias(node: &SExpr) -> Result<BusAlias, ParseError> {
+    let items = node
+        .items()
+        .ok_or_else(|| ParseError::Syntax("bus alias is missing its name".to_string()))?;
+    let name = items
+        .get(1)
+        .and_then(SExpr::atom)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ParseError::Syntax("bus alias is missing its name".to_string()))?;
+    let members_node = node
+        .child("members")
+        .ok_or_else(|| ParseError::Syntax("bus alias is missing its members".to_string()))?;
+    let mut members = Vec::new();
+    for item in members_node.iter().skip(1) {
+        let member =
+            item.atom().map(str::trim).filter(|member| !member.is_empty()).ok_or_else(|| {
+                ParseError::Syntax("bus alias member must be a nonempty string".to_string())
+            })?;
+        members.push(member.to_string());
+    }
+    Ok(BusAlias {
+        name: name.to_string(),
+        members,
+        preserved: preserved_children(node, &["members"]),
+    })
+}
+
 fn parse_bus_entry(node: &SExpr) -> Result<BusEntry, ParseError> {
     let (position, _) = parse_at(node)?;
     let size_items = node
@@ -1635,6 +1667,16 @@ fn write_bus(output: &mut String, bus: &Bus) {
     output.push_str(")\n");
 }
 
+fn write_bus_alias(output: &mut String, alias: &BusAlias) {
+    let _ = write!(output, "  (bus_alias {} (members", quote(&alias.name));
+    for member in &alias.members {
+        let _ = write!(output, " {}", quote(member));
+    }
+    output.push(')');
+    write_preserved_children(output, &alias.preserved, &["members"]);
+    output.push_str(")\n");
+}
+
 fn write_bus_entry(output: &mut String, entry: &BusEntry) {
     let _ = write!(
         output,
@@ -2244,6 +2286,41 @@ mod tests {
         assert_eq!(reopened_sheet.bus_entries[0].size, sheet.bus_entries[0].size);
         assert_eq!(reopened_sheet.graphics.len(), 5);
         assert_eq!(reopened_sheet.graphics[4].id(), sheet.graphics[4].id());
+    }
+
+    #[test]
+    fn bus_alias_round_trip_preserves_members_and_unknown_children() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000201")
+  (lib_symbols)
+  (bus_alias "USB" (members "DP" "DM" "VBUS") (color 1 2 3) (uuid "00000000-0000-0000-0000-000000000202"))
+)"#;
+        let imported = parse_schematic(fixture).expect("fixture parses");
+        let aliases = &imported.data.sheets[0].bus_aliases;
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].name, "USB");
+        assert_eq!(aliases[0].members, vec!["DP", "DM", "VBUS"]);
+        assert_eq!(aliases[0].preserved.len(), 2);
+
+        let exported = write_schematic(&imported.data).expect("export");
+        assert!(
+            exported.contains("(bus_alias \"USB\" (members \"DP\" \"DM\" \"VBUS\") (color 1 2 3)")
+        );
+        let reopened = parse_schematic(&exported).expect("reopen");
+        let reopened_alias = &reopened.data.sheets[0].bus_aliases[0];
+        assert_eq!(reopened_alias.name, "USB");
+        assert_eq!(reopened_alias.members, aliases[0].members);
+        assert_eq!(reopened_alias.preserved.len(), 2);
+    }
+
+    #[test]
+    fn bus_alias_requires_members() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000203")
+  (lib_symbols)
+  (bus_alias "USB")
+)"#;
+        assert!(parse_schematic(fixture).is_err());
     }
 
     #[test]

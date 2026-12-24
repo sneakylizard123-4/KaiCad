@@ -746,6 +746,27 @@ impl TrackEditor {
         self.placement.as_ref()
     }
 
+    /// Rotate the pending placement preview by 90-degree steps.
+    pub fn rotate_placement(&mut self, quarter_turns: i32) -> bool {
+        let Some(footprint) = self.placement.as_mut() else {
+            return false;
+        };
+        if quarter_turns == 0 {
+            return false;
+        }
+        footprint.rotate_by(f64::from(quarter_turns) * 90.0);
+        true
+    }
+
+    /// Flip the pending placement preview to the other board side.
+    pub fn flip_placement(&mut self) -> bool {
+        let Some(footprint) = self.placement.as_mut() else {
+            return false;
+        };
+        footprint.flip();
+        true
+    }
+
     /// Cancel the pending footprint placement without changing the board.
     pub fn cancel_placement(&mut self) {
         self.placement = None;

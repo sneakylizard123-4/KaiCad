@@ -21,8 +21,8 @@ use core::component::{
 };
 use core::project::SchematicData;
 use core::sheet::{
-    Bus, BusEntry, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetGraphic,
-    SheetPin, Wire,
+    Bus, BusAlias, BusEntry, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet,
+    SheetGraphic, SheetPin, Wire,
 };
 use core::symbol::PinType;
 use core::{Point, PreservedNode};
@@ -887,6 +887,72 @@ impl SchematicDocument {
     /// Stable ID of the sheet currently shown and edited.
     pub fn active_sheet_id(&self) -> Option<Uuid> {
         self.active_sheet_index().map(|index| self.data.sheets[index].id)
+    }
+
+    /// Bus alias definitions stored on the active sheet.
+    pub fn active_bus_aliases(&self) -> &[BusAlias] {
+        self.active_sheet().map(|sheet| sheet.bus_aliases.as_slice()).unwrap_or(&[])
+    }
+
+    /// Replace the active sheet's bus alias definitions as one undoable edit.
+    ///
+    /// Alias names must be unique, nonempty, at most `LABEL_NAME_MAX_LEN`
+    /// characters, and must not contain whitespace, braces or brackets.
+    /// Members must be nonempty and at most `LABEL_NAME_MAX_LEN` characters.
+    /// Returns `Ok(false)` without an undo entry when nothing changed.
+    pub fn set_active_bus_aliases(
+        &mut self,
+        aliases: &[BusAlias],
+    ) -> Result<bool, SchematicEditError> {
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut normalized = Vec::with_capacity(aliases.len());
+        let mut names = BTreeSet::new();
+        for alias in aliases {
+            let name = alias.name.trim();
+            if name.is_empty()
+                || name.chars().count() > LABEL_NAME_MAX_LEN
+                || name.chars().any(|ch| {
+                    ch.is_whitespace() || matches!(ch, '{' | '}' | '[' | ']') || ch.is_control()
+                })
+                || !names.insert(name.to_string())
+            {
+                return Err(SchematicEditError::InvalidLabelName);
+            }
+            let mut members = Vec::with_capacity(alias.members.len());
+            for member in &alias.members {
+                let member = member.trim();
+                if member.is_empty()
+                    || member.chars().count() > LABEL_NAME_MAX_LEN
+                    || member.chars().any(char::is_control)
+                {
+                    return Err(SchematicEditError::InvalidLabelName);
+                }
+                members.push(member.to_string());
+            }
+            normalized.push(BusAlias {
+                name: name.to_string(),
+                members,
+                preserved: alias.preserved.clone(),
+            });
+        }
+        if self.data.sheets[index].bus_aliases == normalized {
+            return Ok(false);
+        }
+        let mut candidate = self.data.clone();
+        candidate.sheets[index].bus_aliases = normalized;
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Expand the bus members connected to a bus line on the active sheet.
+    ///
+    /// The search follows connected bus segments and uses bus alias
+    /// definitions from every loaded sheet. If two sheets define the same
+    /// alias differently, the first definition in sheet order is used and
+    /// ERC reports `bus_definition_conflict`.
+    pub fn bus_members_for_bus(&self, bus_id: Uuid) -> Option<Vec<String>> {
+        let sheet_id = self.active_sheet_id()?;
+        schematic::bus_members_for_bus(&self.data, sheet_id, bus_id)
     }
 
     /// Switch the active edit sheet and record it in navigation history.
@@ -3503,6 +3569,120 @@ impl SchematicDocument {
         Ok(segments)
     }
 
+    /// Place one bus member with an auto-generated entry, wire and local label.
+    ///
+    /// `target` is the desired label location on the active sheet. The bus
+    /// entry starts on the bus network connected to `bus_id` nearest to the
+    /// target. Its diagonal stroke points toward the target, and a straight or
+    /// L-shaped wire joins the entry end to the target. All three objects are
+    /// one undo step. The wire tool then continues from the label location.
+    pub fn unfold_bus_member(
+        &mut self,
+        bus_id: Uuid,
+        target: Point,
+        member: &str,
+    ) -> Result<Uuid, SchematicEditError> {
+        let member = member.trim();
+        if member.is_empty() || member.chars().count() > LABEL_NAME_MAX_LEN {
+            return Err(SchematicEditError::InvalidLabelName);
+        }
+        let target = self.snap_wire_point(target)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet_id = self.data.sheets[index].id;
+        let members = schematic::bus_members_for_bus(&self.data, sheet_id, bus_id)
+            .ok_or(SchematicEditError::MissingWire)?;
+        if !members.iter().any(|candidate| candidate == member) {
+            return Err(SchematicEditError::MissingWire);
+        }
+        let sheet = &self.data.sheets[index];
+        let buses = connected_bus_lines(sheet, bus_id);
+        if buses.is_empty() {
+            return Err(SchematicEditError::MissingWire);
+        }
+        let mut nearest: Option<(f64, Point)> = None;
+        for bus in &buses {
+            if let Some((distance, point)) = nearest_point_on_polyline(&bus.points, target) {
+                if nearest.is_none_or(|(best, _)| distance < best) {
+                    nearest = Some((distance, point));
+                }
+            }
+        }
+        let (_, bus_point) = nearest.ok_or(SchematicEditError::MissingWire)?;
+        let sign_x = if target.x < bus_point.x { -1.0 } else { 1.0 };
+        let sign_y = if target.y < bus_point.y { -1.0 } else { 1.0 };
+        let mut size = Point::new(sign_x * BUS_ENTRY_SIZE, sign_y * BUS_ENTRY_SIZE);
+        let mut entry_end = Point::new(bus_point.x + size.x, bus_point.y + size.y);
+        if entry_end == target {
+            size.x = -size.x;
+            entry_end = Point::new(bus_point.x + size.x, bus_point.y + size.y);
+        }
+        let mut wire_points = vec![entry_end];
+        if entry_end.x != target.x && entry_end.y != target.y {
+            wire_points.push(Point::new(target.x, entry_end.y));
+        }
+        if wire_points.last().copied() != Some(target) {
+            wire_points.push(target);
+        }
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        let entry_id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-bus-entry|{}|{}|{}|{}|{}|unfold",
+                bus_point.x,
+                bus_point.y,
+                size.x,
+                size.y,
+                sheet.bus_entries.len()
+            )
+            .as_bytes(),
+        );
+        sheet.bus_entries.push(BusEntry {
+            id: entry_id,
+            position: bus_point,
+            size,
+            preserved: Vec::new(),
+        });
+        let wire_id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-wire|unfold|{}|{}|{}|{}|{}",
+                target.x,
+                target.y,
+                member,
+                sheet.id,
+                sheet.wires.len()
+            )
+            .as_bytes(),
+        );
+        sheet.wires.push(Wire { id: wire_id, points: wire_points, preserved: Vec::new() });
+        let label_id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-label|local|{}|{}|{}|{}",
+                target.x,
+                target.y,
+                member,
+                sheet.labels.len()
+            )
+            .as_bytes(),
+        );
+        sheet.labels.push(Label {
+            id: label_id,
+            name: member.to_string(),
+            label_type: LabelType::Local,
+            position: LabelPosition { x: target.x, y: target.y, rotation: 0.0 },
+            preserved: Vec::new(),
+        });
+        self.commit_candidate(candidate);
+        self.selections.clear();
+        self.selections.push(SchematicSelection::Label(label_id));
+        self.pending_points.clear();
+        self.pending_points.push(target);
+        self.tool = SchematicTool::Wire;
+        Ok(label_id)
+    }
+
     /// Place a grid-snapped wire-to-bus entry as one undoable edit.
     pub fn place_bus_entry(
         &mut self,
@@ -5394,6 +5574,62 @@ fn points_bounds(points: &[Point]) -> Option<[f64; 4]> {
         bounds[3] = bounds[3].max(point.y);
     }
     Some(bounds)
+}
+
+fn connected_bus_lines(sheet: &Sheet, bus_id: Uuid) -> Vec<&Bus> {
+    let Some(start) = sheet.buses.iter().position(|bus| bus.id == bus_id) else {
+        return Vec::new();
+    };
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) {
+            continue;
+        }
+        for (other_index, other) in sheet.buses.iter().enumerate() {
+            if !visited.contains(&other_index) && buses_touch(&sheet.buses[index], other) {
+                pending.push(other_index);
+            }
+        }
+    }
+    visited.into_iter().map(|index| &sheet.buses[index]).collect()
+}
+
+fn buses_touch(first: &Bus, second: &Bus) -> bool {
+    first.points.iter().any(|point| sheet_polyline_distance(&second.points, *point) <= 1e-4)
+        || second.points.iter().any(|point| sheet_polyline_distance(&first.points, *point) <= 1e-4)
+}
+
+fn nearest_point_on_polyline(points: &[Point], target: Point) -> Option<(f64, Point)> {
+    match points {
+        [] => None,
+        [single] => Some((target.distance_to(single), *single)),
+        _ => {
+            let mut best: Option<(f64, Point)> = None;
+            for segment in points.windows(2) {
+                let [start, end] = segment else { continue };
+                if ![start.x, start.y, end.x, end.y].iter().all(|value| value.is_finite()) {
+                    continue;
+                }
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let length_squared = dx * dx + dy * dy;
+                let closest = if length_squared == 0.0 {
+                    *start
+                } else {
+                    let projection =
+                        ((target.x - start.x) * dx + (target.y - start.y) * dy) / length_squared;
+                    let t = projection.clamp(0.0, 1.0);
+                    Point::new(start.x + t * dx, start.y + t * dy)
+                };
+                let distance = target.distance_to(&closest);
+                if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+                    best = Some((distance, closest));
+                }
+            }
+            best
+        }
+    }
 }
 
 fn sheet_polyline_distance(points: &[Point], point: Point) -> f64 {
@@ -8601,6 +8837,145 @@ mod tests {
         assert_eq!(document.select_at(Point::new(3.81, 1.27), 0.2), None);
         document.set_selection_filter(SelectionFilter::all());
         assert!(document.select_all() >= 2);
+    }
+
+    #[test]
+    fn bus_alias_editor_api_validates_normalizes_preserves_and_undoes() {
+        let mut document = SchematicDocument::empty();
+        let preserved =
+            PreservedNode { head: "color".to_string(), source: "(color 1 2 3)".to_string() };
+        let alias = BusAlias {
+            name: " USB ".to_string(),
+            members: vec![" DP ".to_string(), "DM".to_string()],
+            preserved: vec![preserved.clone()],
+        };
+        assert_eq!(document.set_active_bus_aliases(&[alias]), Ok(true));
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.dirty());
+        let current = document.active_bus_aliases().to_vec();
+        assert_eq!(current[0].name, "USB");
+        assert_eq!(current[0].members, vec!["DP", "DM"]);
+        assert_eq!(current[0].preserved, vec![preserved.clone()]);
+        assert_eq!(document.set_active_bus_aliases(&current), Ok(false));
+        assert_eq!(document.undo_len(), 1);
+
+        for invalid in [
+            vec![BusAlias::new("", ["DP"])],
+            vec![BusAlias::new("BAD NAME", ["DP"])],
+            vec![BusAlias::new("BAD{NAME", ["DP"])],
+            vec![BusAlias::new("USB", ["DP"]), BusAlias::new("USB", ["DM"])],
+            vec![BusAlias::new("A", [" "])],
+        ] {
+            assert_eq!(
+                document.set_active_bus_aliases(&invalid),
+                Err(SchematicEditError::InvalidLabelName)
+            );
+        }
+        assert_eq!(document.undo_len(), 1);
+        assert_eq!(document.active_bus_aliases()[0].name, "USB");
+        assert_eq!(document.active_bus_aliases()[0].preserved, vec![preserved]);
+        assert!(document.undo());
+        assert!(document.active_bus_aliases().is_empty());
+    }
+
+    #[test]
+    fn unfold_bus_member_creates_entry_wire_label_and_continues_wire() {
+        let mut document = SchematicDocument::empty();
+        document.begin_bus(Point::new(0.0, 0.0)).expect("begin bus");
+        document.bus_click(Point::new(20.32, 0.0), true).expect("bus point");
+        document.finish_bus().expect("finish bus");
+        document
+            .place_label(Point::new(0.0, 0.0), LabelType::Local, "DATA[0..1]")
+            .expect("bus label");
+        let bus_id = document.root_sheet().expect("root").buses[0].id;
+        assert_eq!(
+            document.bus_members_for_bus(bus_id),
+            Some(vec!["DATA0".to_string(), "DATA1".to_string()])
+        );
+        let history_before = document.undo_len();
+        let target = Point::new(10.16, 5.08);
+        let label_id = document.unfold_bus_member(bus_id, target, "DATA1").expect("unfold");
+        assert_eq!(document.undo_len(), history_before + 1);
+        assert_eq!(document.tool(), SchematicTool::Wire);
+        assert_eq!(document.pending_start(), Some(target));
+        assert_eq!(document.selection(), Some(SchematicSelection::Label(label_id)));
+        {
+            let sheet = document.root_sheet().expect("root");
+            assert_eq!(sheet.bus_entries.len(), 1);
+            let entry = &sheet.bus_entries[0];
+            assert_eq!(entry.position, Point::new(10.16, 0.0));
+            assert_eq!(entry.end(), Point::new(12.7, 2.54));
+            assert_eq!(sheet.wires.len(), 1);
+            assert_eq!(
+                sheet.wires[0].points,
+                vec![Point::new(12.7, 2.54), Point::new(10.16, 2.54), target]
+            );
+            let label = &sheet.labels[1];
+            assert_eq!(label.id, label_id);
+            assert_eq!(label.name, "DATA1");
+            assert_eq!(label.label_type, LabelType::Local);
+            assert_eq!(Point::new(label.position.x, label.position.y), target);
+        }
+        document.wire_click(Point::new(10.16, 10.16), true).expect("continue wire");
+        document.finish_wire().expect("finish continued wire");
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 2);
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 1);
+        assert!(document.undo());
+        {
+            let sheet = document.root_sheet().expect("root");
+            assert_eq!(sheet.bus_entries.len(), 0);
+            assert_eq!(sheet.wires.len(), 0);
+            assert_eq!(sheet.labels.len(), 1);
+        }
+        assert_eq!(
+            document.unfold_bus_member(bus_id, Point::new(f64::NAN, 0.0), "DATA1"),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(
+            document.unfold_bus_member(Uuid::new_v4(), target, "DATA1"),
+            Err(SchematicEditError::MissingWire)
+        );
+        assert_eq!(
+            document.unfold_bus_member(bus_id, target, "DATA2"),
+            Err(SchematicEditError::MissingWire)
+        );
+        assert_eq!(
+            document.unfold_bus_member(bus_id, target, ""),
+            Err(SchematicEditError::InvalidLabelName)
+        );
+    }
+
+    #[test]
+    fn unfold_bus_member_uses_alias_members_and_keeps_erc_clean() {
+        let mut document = SchematicDocument::empty();
+        assert_eq!(
+            document.set_active_bus_aliases(&[BusAlias::new("USB", ["DP", "DM"])]),
+            Ok(true)
+        );
+        document.begin_bus(Point::new(0.0, 0.0)).expect("begin bus");
+        document.bus_click(Point::new(20.32, 0.0), true).expect("bus point");
+        document.finish_bus().expect("finish bus");
+        document.place_label(Point::new(0.0, 0.0), LabelType::Local, "{USB}").expect("bus label");
+        let bus_id = document.root_sheet().expect("root").buses[0].id;
+        assert_eq!(
+            document.bus_members_for_bus(bus_id),
+            Some(vec!["DP".to_string(), "DM".to_string()])
+        );
+        document.unfold_bus_member(bus_id, Point::new(12.7, 5.08), "DM").expect("unfold");
+        let erc = schematic::run_connectivity_erc(document.data());
+        let rules: Vec<&str> =
+            erc.violations.iter().map(|violation| violation.rule_id.as_str()).collect();
+        assert!(!rules.contains(&"net_not_bus_member"), "{rules:?}");
+        assert!(!rules.contains(&"bus_definition_conflict"), "{rules:?}");
+        assert!(
+            document
+                .root_sheet()
+                .expect("root")
+                .labels
+                .iter()
+                .any(|label| { label.name == "DM" && label.label_type == LabelType::Local })
+        );
     }
 
     #[test]

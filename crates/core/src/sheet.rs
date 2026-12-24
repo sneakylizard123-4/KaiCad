@@ -15,6 +15,9 @@ pub struct Sheet {
     /// Bus lines drawn on this sheet.
     #[serde(default)]
     pub buses: Vec<Bus>,
+    /// Bus alias definitions saved in this sheet's source file.
+    #[serde(default)]
+    pub bus_aliases: Vec<BusAlias>,
     /// Wire-to-bus entry strokes drawn on this sheet.
     #[serde(default)]
     pub bus_entries: Vec<BusEntry>,
@@ -140,6 +143,37 @@ pub struct Bus {
 
 /// A point on a bus.
 pub type BusPoint = crate::geometry::Point;
+
+/// A reusable bus alias definition saved in a schematic file.
+///
+/// The alias name is used inside a group bus label such as `{USB}` or
+/// `USB1{USB}`. Members are stored as source text so vector and group
+/// members round-trip before expansion.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BusAlias {
+    /// Alias name referenced inside group braces.
+    pub name: String,
+    /// Member names or vector/group bus expressions.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Source unmodelled children retained for export.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+impl BusAlias {
+    /// Build an alias from a name and member strings.
+    pub fn new(
+        name: impl Into<String>,
+        members: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            members: members.into_iter().map(Into::into).collect(),
+            preserved: Vec::new(),
+        }
+    }
+}
 
 /// A wire-to-bus entry stroke.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

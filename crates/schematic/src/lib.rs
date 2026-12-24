@@ -8,8 +8,9 @@ pub mod netlist;
 
 pub use connectivity::{
     CONNECTIVITY_ERC_RULES, Connectivity, ConnectivityErcResult, ConnectivityViolation, DerivedNet,
-    NetPin, NetPoint, apply_erc_severity_overrides, derive_connectivity, derive_netlist,
-    export_kicad_netlist, parse_bus_members, run_connectivity_erc,
+    NetPin, NetPoint, apply_erc_severity_overrides, bus_members_for_bus, derive_connectivity,
+    derive_netlist, export_kicad_netlist, parse_bus_members, parse_bus_members_with_aliases,
+    run_connectivity_erc,
 };
 pub use erc::{ERCResult, Violation, ViolationSeverity, run_erc};
 pub use graph::{Edge, EdgeProperty, Graph, Node, NodeProperty, NodeType};

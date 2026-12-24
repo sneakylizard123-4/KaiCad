@@ -216,7 +216,12 @@ pub fn write_footprint(footprint: &Footprint) -> Result<String, ParseError> {
     for node in &footprint.preserved {
         if !matches!(node.head.as_str(), "layer" | "at" | "pad" | "version" | "generator" | "uuid")
         {
-            write_node(&mut output, &node.source, 2);
+            if let Some(rewritten) = reference_rewritten_node(node, &footprint.reference_designator)
+            {
+                write_node(&mut output, &rewritten, 2);
+            } else {
+                write_node(&mut output, &node.source, 2);
+            }
         }
     }
     if !has_head(&footprint.preserved, "property") && !has_head(&footprint.preserved, "fp_text") {
@@ -360,6 +365,25 @@ fn child_atom(node: &SExpr, child: &str) -> Option<String> {
 
 fn preserved_node(node: &SExpr) -> Option<PreservedNode> {
     Some(PreservedNode { head: node.head()?.to_string(), source: node.to_source() })
+}
+
+/// Replace the semantic reference inside a preserved `property` or `fp_text`
+/// node while keeping its other source fields and formatting.
+fn reference_rewritten_node(node: &PreservedNode, reference: &str) -> Option<String> {
+    let target = match node.head.as_str() {
+        "property" => "Reference",
+        "fp_text" => "reference",
+        _ => return None,
+    };
+    let mut expression = parse_document(&node.source).ok()?;
+    let SExpr::List(items) = &mut expression else {
+        return None;
+    };
+    if items.first()?.atom()? != node.head || items.get(1)?.atom()? != target {
+        return None;
+    }
+    *items.get_mut(2)? = SExpr::Quoted(reference.to_string());
+    Some(expression.to_source())
 }
 
 fn parse_layers(
@@ -1612,7 +1636,13 @@ impl Exporter {
             );
             for node in &footprint.preserved {
                 if node.head != "uuid" {
-                    write_node(output, &node.source, 4);
+                    if let Some(rewritten) =
+                        reference_rewritten_node(node, &footprint.reference_designator)
+                    {
+                        write_node(output, &rewritten, 4);
+                    } else {
+                        write_node(output, &node.source, 4);
+                    }
                 }
             }
             if !has_head(&footprint.preserved, "property")
@@ -2557,5 +2587,41 @@ mod tests {
         assert!(document.contains(&format!("(uuid \"{id}\")")));
         let restored = parse_pcb(&document).expect("board reparses");
         assert_eq!(restored.design.footprints[0].id, id);
+    }
+
+    #[test]
+    fn rewritten_reference_survives_footprint_and_board_round_trips() {
+        const MOD: &str = r#"(footprint "R_0603" (version 20240108) (generator pcbnew)
+          (layer "F.Cu")
+          (property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS"))
+          (fp_line (start -1 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+          (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))
+        )"#;
+        let mut footprint = parse_footprint(MOD).expect("footprint parses").footprint;
+        footprint.reference_designator = "R7".to_string();
+        let document = write_footprint(&footprint).expect("footprint writes");
+        assert!(
+            document.contains("(property \"Reference\" \"R7\" (at 0 -2 0) (layer \"F.SilkS\"))"),
+            "{document}"
+        );
+        assert!(!document.contains("REF**"));
+        let restored = parse_footprint(&document).expect("footprint reparses").footprint;
+        assert_eq!(restored.reference_designator, "R7");
+        assert!(restored.preserved.iter().any(|node| node.head == "fp_line"));
+
+        let board_source = format!(
+            "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers\n    (0 \"F.Cu\" signal)\n    (31 \"B.Cu\" signal)\n    (37 \"F.SilkS\" user)\n  )\n  {MOD}\n)"
+        );
+        let mut board = parse_pcb(&board_source).expect("board parses").design;
+        board.footprints[0].reference_designator = "R8".to_string();
+        let document = write_pcb(&board).expect("board writes");
+        assert!(
+            document.contains("(property \"Reference\" \"R8\" (at 0 -2 0) (layer \"F.SilkS\"))"),
+            "{document}"
+        );
+        assert!(!document.contains("REF**"));
+        let restored = parse_pcb(&document).expect("board reparses").design;
+        assert_eq!(restored.footprints[0].reference_designator, "R8");
+        assert!(restored.footprints[0].preserved.iter().any(|node| node.head == "fp_line"));
     }
 }

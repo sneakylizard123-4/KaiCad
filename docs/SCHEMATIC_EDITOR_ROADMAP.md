@@ -84,6 +84,8 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 
 **UI-25 note:** interactive line (`I`), rectangle, circle, start/end/midpoint arc and wire-to-bus entry (`Z`) tools, previews, bus/bus-entry/sheet-graphic selection, move/copy/paste/delete, style and text editing, and bounded bus-label member expansion/ERC are implemented. Text boxes/tables/images, rule areas and full graphic style dialogs remain open.
 
+**UI-26 note:** bus aliases (`Sheet.bus_aliases`, top-level `(bus_alias ...)` round-trip), alias-aware vector/group expansion, connected-bus conflict checks, bus-net member synthesis across sheet scopes and GUI bus unfolding (`C`/context menu member chooser, next-click entry/wire/label, then continue wiring) and the Bus Alias Definitions editor are implemented. Directive labels, rule areas and remaining KiCad net-name priority edge cases remain open.
+
 **Goal:** Daily schematic edits beyond placement.
 
 **Landed slices (UI-8, UI-10, UI-11):** arrow-key/API nudge and pointer
@@ -115,7 +117,7 @@ lasso selection, general property dialogs and wire-preserving drag semantics.
 
 **Goal:** Wire tool behaves like KiCad for practical capture.
 
-**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset; UI-21 added KiCad rule IDs, the 12×12 pin-conflict matrix, driver rules, persisted rule severities/exclusions and editable label orientation. UI-24 added typed buses, bus entries, a continuous `B` bus tool, and rendered/round-tripped bus objects; UI-25 added interactive line/rectangle/circle/arc/bus-entry tools, bus and graphic selection/editing, and bus-label member expansion with `net_not_bus_member`, conflicting bus label names and bus-entry-aware dangling checks. Wire segment editing, 45-degree doglegs, bus unfolding/bus-net connectivity and directive labels remain open.
+**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset; UI-21 added KiCad rule IDs, the 12×12 pin-conflict matrix, driver rules, persisted rule severities/exclusions and editable label orientation. UI-24 added typed buses, bus entries, a continuous `B` bus tool, and rendered/round-tripped bus objects; UI-25 added interactive line/rectangle/circle/arc/bus-entry tools, bus and graphic selection/editing, and bus-label member expansion with `net_not_bus_member`, conflicting bus label names and bus-entry-aware dangling checks. UI-26 added bus aliases, unfolding and bus-net member synthesis; wire segment editing, 45-degree doglegs, directive labels and rule-area checks remain open.
 
 **Scope**
 - Endpoint snapping to pin endpoints/junctions/wire endpoints (not grid-only).

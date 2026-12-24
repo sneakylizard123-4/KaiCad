@@ -93,7 +93,7 @@ impl ProjectTree {
                 path: board_path.clone(),
                 kind: ProjectTreeEntryKind::Board,
                 depth: 0,
-                detail: "PCB board (schematic-only build)".to_string(),
+                detail: "PCB board".to_string(),
             });
         }
         if let (Some(table), Some(path)) =
