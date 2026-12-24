@@ -200,8 +200,8 @@ creation and sheet-pin sync), Net Navigator, Symbol Fields Table, Electrical
 Rules Checker window/markers and automatic Selection Filter cover editing,
 bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
 context menus expose common actions. Footprint placement, full library
-management/editing, lasso/pin selection, buses and graphic shapes, pin-conflict
-ERC rules, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
+management/editing, lasso/pin selection, full bus unfolding/connectivity,
+complete graphic tools, remaining pin-conflict ERC configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
 Simulator, Message), cross-probing, manufacturing outputs and full KiCad
 project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper

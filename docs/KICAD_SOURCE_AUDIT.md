@@ -17,7 +17,7 @@ KaiCad?** It is a source-inventory companion to the
 - **KaiCad reference:** current workspace on 2026-12-20: `crates/core`,
   `gui`, `schematic`, `pcb`, `renderer`, `kicad-parser`, `kai-cad`, `plugin`,
   `store`, `ai`, `collab`, current tests and documentation. Verified baseline:
-  **535 passing workspace tests**.
+  **585 passing workspace tests**.
 - **Method:** walked the KiCad top-level application and `common/` source trees,
   counted source/dialog/CLI command units, inspected key source files where
   behavior mattered, and checked each area against KaiCad code, tests and docs.
@@ -35,7 +35,7 @@ KaiCad?** It is a source-inventory companion to the
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic opening, dirty prompts, native file dialogs, schematic autosave/backup, per-project display settings | Templates/import, jobsets, local history, update manager, PCM, general project settings, diff/merge |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing, fields table, find/replace, geometry-derived nets and ERC markers, menus/panels | Full library manager/editor, buses/graphics, lasso/pin selection, pin-conflict rules, simulation, output/import workflows, variants/design blocks |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering and editing APIs, fields table, find/replace, geometry-derived nets, 25 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, menus/panels | Full library manager/editor, bus unfolding/member connectivity, directive labels, complete graphic tools, lasso/pin selection, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
@@ -61,10 +61,11 @@ implemented foundations:
   Unmodelled schematic buses, text, images, unknown nodes and many PCB
   constructs are **retained opaquely**, not editable.
 - **`schematic`:** deterministic netlist generation, KiCad netlist export,
-  graph connectivity queries, a five-rule ERC engine and deterministic
-  geometry-derived connectivity for pins, wires, junctions, labels, power
-  symbols and sheet pins. The Studio ERC window and Net Navigator consume the
-  derived connectivity and netlist adapter.
+  graph connectivity queries, the legacy five-rule netlist ERC and the 25-rule
+  KiCad-keyed connectivity ERC with pin-conflict matrix, driver checks and
+  severity overrides over deterministic geometry-derived connectivity for pins,
+  wires, junctions, labels, power symbols and sheet pins. The Studio ERC window
+  and Net Navigator consume the derived connectivity and netlist adapter.
 - **`pcb`:** board model covering tracks, vias, footprints, rotated/basic pad
   shapes, copper arcs, zones/fills/keepouts, graphics and layer-order
   validation; shape-aware DRC; A* single/multilayer routing; blind/buried via
@@ -101,7 +102,7 @@ The rest of this document lists what is still absent.
 
 ### 1.1 Capture, editing and item types
 
-KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, geometry-derived connectivity, Net Navigator and an interactive ERC window, but still lacks many KiCad item types and commands (buses, graphic shapes, lasso/pin selection, pin-conflict rules, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
+KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, geometry-derived connectivity, Net Navigator and an interactive ERC window with KiCad-keyed rule IDs, pin-conflict matrix, severity overrides and persistent exclusions, but still lacks many KiCad item types and commands (buses, graphic shapes, lasso/pin selection, remaining ERC providers/conflict-matrix editing, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
 `sch_screen.cpp`, `sch_symbol.cpp`, `sch_sheet.cpp`, `sch_sheet_pin.cpp`,
 `sch_label.cpp`, `sch_field.cpp`, `sch_shape.cpp`, `sch_text.cpp`,
 `sch_textbox.cpp`, `sch_table.cpp`, `sch_tablecell.cpp`, `sch_bitmap.cpp`,
@@ -174,10 +175,12 @@ Unported workflows include:
 ### 1.2 ERC (`eeschema/erc`)
 
 KiCad's ERC is a full rule engine plus interactive marker/exclusion/settings UI
-and job output. KaiCad implements five connectivity rules in a GUI ERC window
-with severity text, active-sheet markers and go-to-sheet links; the rules cover
-single-pin nets, no-connect conflicts, multiple output pins, unannotated and
-duplicate references. KiCad
+and job output. KaiCad implements 25 KiCad-keyed connectivity rules in a GUI ERC
+window with severity text, active-sheet markers and go-to-sheet links, including
+the 12×12 pin-conflict matrix, driver rules, naming/grid/ground issues and
+annotation/duplicate checks, plus persisted per-rule severities and marker
+exclusions. Remaining providers include embedded-symbol/library mismatch and
+simulation-model checks. KiCad
 tests visible in `erc.cpp` cover, among others: duplicate sheet names and
 suffixes, reference suffixes/mismatches, annotation state, multi-unit and
 missing-unit footprints, stale/duplicate/bad/unmapped pin maps, empty power
@@ -316,11 +319,11 @@ courtyard clearance, marker exclusions, DRC job configs and JSON schemas
   or version/lifecycle update manager.
 - **PCB import/export (`pcbnew/pcb_io`):** KiCad legacy, Allegro, Altium,
   Autotrax, CADSTAR, Diptrace, EAGLE, EasyEDA/EasyEDA Pro, EasyPC, FabMaster,
-  gEDA, IPC-2581, ODB++, PADS, PCAD, Sprint Layout, Target 3001; `pcbnew/downgrade`
+  gEDA, IPC-2585, ODB++, PADS, PCAD, Sprint Layout, Target 3001; `pcbnew/downgrade`
   upgrade/downgrade workflows.
 - **Fabrication/assembly/mechanical exporters (`pcbnew/exporters`):** Gerber
   and Gerber job/place files, Excellon drill and drill reports/maps, IPC-D-356,
-  IPC-2581, ODB++, GenCAD, HyperLynx, IDF, pick-and-place/position files,
+  IPC-2585, ODB++, GenCAD, HyperLynx, IDF, pick-and-place/position files,
   assembly/BOM variants, Specctra and DXF/PDF/SVG/PostScript/HPGL/PNG plots,
   STEP/GLB/U3D/VRML/XAO/BREP/STL/STPZ/3D PDF mechanical exports, stackup and
   fabrication job model (`exporters/fab_model`).
@@ -368,7 +371,7 @@ courtyard clearance, marker exclusions, DRC job configs and JSON schemas
 - Schematic: ERC; netlist export; plot export; Python BOM export; diff;
   downgrade/upgrade; import.
 - Symbol: SVG export; diff; downgrade/upgrade.
-- PCB: DRC; Gerber/gerbers/drill/pos/IPC-2581/IPC-D-356/ODB++/GenCAD/
+- PCB: DRC; Gerber/gerbers/drill/pos/IPC-2585/IPC-D-356/ODB++/GenCAD/
   HyperLynx/IDF/DXF/PDF/SVG/PS/PNG/render/3D/stackup/stats/export formats;
   Specctra export/import; diff; downgrade/upgrade; import.
 - Footprint: SVG export; diff; downgrade/upgrade.

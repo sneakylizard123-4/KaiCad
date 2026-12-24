@@ -51,7 +51,7 @@ impl Default for Netlist {
 ///
 /// Backslashes and quotes are escaped, and line breaks or tabs are replaced by
 /// their escaped forms so a quoted value never contains a raw newline.
-fn escape_token(value: &str) -> String {
+pub(crate) fn escape_token(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {

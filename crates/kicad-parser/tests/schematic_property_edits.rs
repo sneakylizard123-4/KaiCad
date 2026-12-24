@@ -106,7 +106,9 @@ fn semantic_value_and_footprint_edits_merge_with_preserved_properties() {
         source_from_at(&preserved_property(&imported.data.components[0], "Footprint").source)
             .to_string();
     let library_source = root_source(&imported.data, "lib_symbols");
-    let text_source = root_source(&imported.data, "text");
+    assert!(imported.data.sheets[0].graphics.iter().any(|graphic| {
+        matches!(graphic, core::sheet::SheetGraphic::Text { text, .. } if text == "unrelated retained text")
+    }));
     let instances_source = imported.data.components[0]
         .preserved
         .iter()
@@ -126,7 +128,9 @@ fn semantic_value_and_footprint_edits_merge_with_preserved_properties() {
     assert!(document.contains(&datasheet_source));
     assert!(document.contains(&custom_source));
     assert!(document.contains(&library_source));
-    assert!(document.contains(&text_source));
+    assert!(document.contains(
+        "(text \"unrelated retained text\" (at 20 20 0) (effects (font (size 1.27 1.27))) (uuid \"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\"))"
+    ));
     assert!(document.contains(&instances_source));
     assert!(document.contains("(future_value \"keep \\\"this\\\"\" (nested 1 2))"));
 

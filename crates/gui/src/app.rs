@@ -57,6 +57,16 @@ const WARNING_COLOR: Color32 = theme::WARNING;
 #[allow(dead_code)]
 const OK_COLOR: Color32 = theme::SUCCESS;
 
+fn erc_severity_text(severity: Option<schematic::ViolationSeverity>) -> &'static str {
+    match severity {
+        None => "Ignore",
+        Some(schematic::ViolationSeverity::Warning) => "Warning",
+        Some(schematic::ViolationSeverity::Error | schematic::ViolationSeverity::Critical) => {
+            "Error"
+        }
+    }
+}
+
 fn default_symbol_libraries() -> Option<kicad_parser::LibraryTable> {
     static DEFAULT_LIBRARIES: OnceLock<Option<kicad_parser::LibraryTable>> = OnceLock::new();
     DEFAULT_LIBRARIES.get_or_init(discover_default_symbol_table).clone()
@@ -1066,6 +1076,18 @@ struct SchematicHierarchyRow {
     highlighted: bool,
 }
 
+/// Modal state for editing a child sheet symbol.
+#[derive(Debug, Clone)]
+struct SheetPropertiesDialog {
+    target: Uuid,
+    name: String,
+    file_name: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
 enum PropertyFieldAction {
     Style(String),
     Remove(String),
@@ -1254,6 +1276,10 @@ pub struct StudioApp {
     schematic_field_style_target: Option<String>,
     schematic_hierarchy_collapsed: BTreeSet<Uuid>,
     schematic_hierarchy_active: Option<Uuid>,
+    sheet_rename_target: Option<Uuid>,
+    sheet_rename_input: String,
+    sheet_delete_target: Option<Uuid>,
+    sheet_properties_dialog: Option<SheetPropertiesDialog>,
     schematic_move_from: Option<Point>,
     find_index: usize,
     last_window_title: String,
@@ -1281,6 +1307,7 @@ pub struct StudioApp {
     show_erc_warnings: bool,
     show_erc_exclusions: bool,
     erc_exclusions: BTreeSet<String>,
+    erc_severity_overrides: BTreeMap<String, Option<schematic::ViolationSeverity>>,
     selected_erc_marker: Option<String>,
     schematic_interactive_delete: bool,
     show_preferences: bool,
@@ -1390,6 +1417,10 @@ impl StudioApp {
             schematic_field_style_target: None,
             schematic_hierarchy_collapsed: BTreeSet::new(),
             schematic_hierarchy_active: None,
+            sheet_rename_target: None,
+            sheet_rename_input: String::new(),
+            sheet_delete_target: None,
+            sheet_properties_dialog: None,
             schematic_move_from: None,
             find_index: 0,
             last_window_title: String::new(),
@@ -1417,6 +1448,7 @@ impl StudioApp {
             show_erc_warnings: true,
             show_erc_exclusions: false,
             erc_exclusions: BTreeSet::new(),
+            erc_severity_overrides: BTreeMap::new(),
             selected_erc_marker: None,
             schematic_interactive_delete: false,
             show_preferences: false,
@@ -1528,6 +1560,35 @@ impl StudioApp {
         {
             self.show_erc_exclusions = show;
         }
+        if let Some(exclusions) =
+            settings.get("erc_exclusions").and_then(serde_json::Value::as_array)
+        {
+            self.erc_exclusions = exclusions
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(overrides) =
+            settings.get("erc_severities").and_then(serde_json::Value::as_object)
+        {
+            self.erc_severity_overrides.clear();
+            for (rule, value) in overrides {
+                let Some(value) = value.as_str() else {
+                    continue;
+                };
+                let severity = match value {
+                    "ignore" => None,
+                    "warning" => Some(schematic::ViolationSeverity::Warning),
+                    "error" => Some(schematic::ViolationSeverity::Error),
+                    "critical" => Some(schematic::ViolationSeverity::Critical),
+                    _ => continue,
+                };
+                if schematic::CONNECTIVITY_ERC_RULES.iter().any(|(id, _)| *id == rule) {
+                    self.erc_severity_overrides.insert(rule.clone(), severity);
+                }
+            }
+        }
         if let Some(show) = settings.get("highlight_nets").and_then(serde_json::Value::as_bool) {
             self.highlight_nets = show;
         }
@@ -1604,6 +1665,24 @@ impl StudioApp {
         let Ok(mut project) = kicad_parser::ProjectFile::load(&path) else {
             return;
         };
+        let erc_severities: serde_json::Map<String, serde_json::Value> = self
+            .erc_severity_overrides
+            .iter()
+            .map(|(rule, severity)| {
+                (
+                    rule.clone(),
+                    serde_json::Value::String(
+                        match severity {
+                            None => "ignore",
+                            Some(schematic::ViolationSeverity::Warning) => "warning",
+                            Some(schematic::ViolationSeverity::Error) => "error",
+                            Some(schematic::ViolationSeverity::Critical) => "critical",
+                        }
+                        .to_string(),
+                    ),
+                )
+            })
+            .collect();
         let settings = serde_json::json!({
             "show_grid": self.grid.visible,
             "units": match self.units {
@@ -1615,6 +1694,8 @@ impl StudioApp {
             "show_erc_errors": self.show_erc_errors,
             "show_erc_warnings": self.show_erc_warnings,
             "show_erc_exclusions": self.show_erc_exclusions,
+            "erc_exclusions": self.erc_exclusions.iter().cloned().collect::<Vec<_>>(),
+            "erc_severities": serde_json::Value::Object(erc_severities),
             "highlight_nets": self.highlight_nets,
             "show_hierarchy": self.show_hierarchy,
             "show_net_navigator": self.show_net_navigator,
@@ -2160,6 +2241,9 @@ impl StudioApp {
                 self.schematic_erc = None;
                 self.selected_erc_marker = None;
                 self.selected_net = None;
+                self.sheet_rename_target = None;
+                self.sheet_delete_target = None;
+                self.sheet_properties_dialog = None;
                 self.schematic_drag = None;
                 self.schematic_box_select = None;
                 self.schematic_move_from = None;
@@ -2322,7 +2406,7 @@ impl StudioApp {
             return;
         };
         let netlist = schematic::derive_netlist(document.data());
-        let text = schematic::to_kicad_netlist(&netlist);
+        let text = schematic::export_kicad_netlist(document.data());
         match std::fs::write(path, text) {
             Ok(()) => {
                 self.schematic_notice = Notice::info(format!(
@@ -3031,6 +3115,12 @@ impl StudioApp {
             if wire {
                 self.run_schematic_action(SchematicAction::DrawWires);
             }
+            if bus {
+                self.run_schematic_action(SchematicAction::DrawBuses);
+            }
+            if text {
+                self.run_schematic_action(SchematicAction::DrawText);
+            }
             if junction {
                 self.run_schematic_action(SchematicAction::PlaceJunctions);
             }
@@ -3068,11 +3158,9 @@ impl StudioApp {
                 self.run_schematic_action(SchematicAction::Drag);
             }
             for (pressed, label) in [
-                (bus, "Draw Buses"),
                 (unfold_bus, "Unfold from Bus"),
                 (lines, "Draw Lines"),
                 (wire_to_bus, "Place Wire to Bus Entries"),
-                (text, "Draw Text"),
             ] {
                 if pressed {
                     self.schematic_notice =
@@ -3107,10 +3195,9 @@ impl StudioApp {
             {
                 self.cancel_schematic_wire();
             } else if self.mode == StudioMode::Schematic
-                && self
-                    .schematic
-                    .as_ref()
-                    .is_some_and(|document| document.tool() == SchematicTool::Wire)
+                && self.schematic.as_ref().is_some_and(|document| {
+                    matches!(document.tool(), SchematicTool::Wire | SchematicTool::Bus)
+                })
             {
                 self.set_schematic_tool(SchematicTool::Select);
             } else if self.mode == StudioMode::Schematic
@@ -3403,7 +3490,7 @@ impl StudioApp {
         if let Some(document) = self.schematic.as_mut() {
             document.cancel_wire();
         }
-        self.schematic_notice = Notice::info("Schematic wire cancelled.");
+        self.schematic_notice = Notice::info("Schematic wire or bus cancelled.");
     }
 
     fn clear_schematic_property_editor(&mut self) {
@@ -3585,6 +3672,12 @@ impl StudioApp {
             SchematicTool::Wire => Notice::info(
                 "Wire tool: click connected points; double-click or press Enter to finish.",
             ),
+            SchematicTool::Bus => Notice::info(
+                "Bus tool: click points; double-click or press Enter to finish the bus.",
+            ),
+            SchematicTool::Text => {
+                Notice::info("Text tool: edit the text in Properties, then click to place it.")
+            }
             SchematicTool::Junction => Notice::info("Junction tool: click to place a junction."),
             SchematicTool::NoConnect => Notice::info(
                 "No-connect tool: click to place a flag; click an existing flag to remove it.",
@@ -3604,14 +3697,20 @@ impl StudioApp {
         let Some(document) = self.schematic.as_mut() else {
             return;
         };
-        match document.finish_wire() {
+        let is_bus = document.tool() == SchematicTool::Bus;
+        let kind = if is_bus { "bus" } else { "wire" };
+        let result = if is_bus { document.finish_bus() } else { document.finish_wire() };
+        match result {
             Ok(0) => {
-                self.schematic_notice = Notice::info("Wire start discarded; no wire was added.")
+                self.schematic_notice = Notice::info(format!(
+                    "{} start discarded; no object was added.",
+                    if is_bus { "Bus" } else { "Wire" }
+                ))
             }
             Ok(segments) => {
                 self.clear_schematic_property_editor();
                 self.schematic_notice = Notice::info(format!(
-                    "Added {segments} wire segment(s) in one edit. Click to start another wire."
+                    "Added {segments} {kind} segment(s) in one edit. Click to start another {kind}."
                 ));
             }
             Err(error) => self.schematic_notice = Notice::error(error.to_string()),
@@ -3621,7 +3720,7 @@ impl StudioApp {
     fn undo_schematic_wire_point(&mut self) {
         let removed = self.schematic.as_mut().is_some_and(SchematicDocument::undo_last_wire_point);
         if removed {
-            self.schematic_notice = Notice::info("Removed the last pending wire point.");
+            self.schematic_notice = Notice::info("Removed the last pending point.");
         }
     }
 
@@ -3659,6 +3758,10 @@ impl StudioApp {
                     Err(error) => Notice::error(error.to_string()),
                 }
             }
+            SchematicTool::Text => match document.place_sheet_text(&label_name, point) {
+                Ok(_) => Notice::info("Text note placed."),
+                Err(error) => Notice::error(error.to_string()),
+            },
             SchematicTool::PlaceSymbol | SchematicTool::PlacePower => {
                 let Some(pending) = self.pending_symbol.clone() else {
                     return;
@@ -3677,7 +3780,7 @@ impl StudioApp {
                     Err(error) => Notice::error(error.to_string()),
                 }
             }
-            SchematicTool::Select | SchematicTool::Wire => return,
+            SchematicTool::Select | SchematicTool::Wire | SchematicTool::Bus => return,
         };
         self.schematic_erc = None;
         self.sync_schematic_property_editor();
@@ -3800,7 +3903,8 @@ impl StudioApp {
             self.schematic_notice = Notice::error("No schematic is open.");
             return;
         };
-        let result = schematic::run_connectivity_erc(document.data());
+        let base = schematic::run_connectivity_erc(document.data());
+        let result = schematic::apply_erc_severity_overrides(base, &self.erc_severity_overrides);
         let errors = result
             .violations
             .iter()
@@ -3819,16 +3923,30 @@ impl StudioApp {
     }
 
     fn add_child_sheet(&mut self) {
+        if let Some(parent_id) =
+            self.schematic.as_ref().and_then(SchematicDocument::active_sheet_id)
+        {
+            self.add_child_sheet_under(parent_id);
+        }
+    }
+
+    fn add_child_sheet_under(&mut self, parent_id: Uuid) {
         let Some(document) = self.schematic.as_mut() else {
             return;
         };
         let count = document.data().sheets.len();
         let name = format!("Sheet{}", count.max(1));
-        let origin =
-            document.active_sheet().map(|sheet| sheet.position).unwrap_or(Point::new(0.0, 0.0));
+        let origin = document
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == parent_id)
+            .map(|sheet| sheet.position)
+            .unwrap_or(Point::new(0.0, 0.0));
         let offset = ((count % 4) as f64) * 30.0;
         let position = Point::new(origin.x + 25.4 + offset, origin.y + 25.4 + offset);
-        match document.create_sheet(&name, None, position, Point::new(40.0, 25.0)) {
+        match document.create_sheet_under(parent_id, &name, None, position, Point::new(40.0, 25.0))
+        {
             Ok(_) => {
                 self.schematic_erc = None;
                 self.schematic_notice = Notice::info(format!(
@@ -4657,6 +4775,7 @@ impl StudioApp {
         } else {
             "Restored the ERC marker."
         });
+        self.persist_project_display_settings();
     }
 
     fn schematic_panel_visible(&self, panel: SchematicPanel) -> bool {
@@ -4780,6 +4899,8 @@ impl StudioApp {
             | SchematicAction::Mils
             | SchematicAction::Millimeters
             | SchematicAction::DrawWires
+            | SchematicAction::DrawBuses
+            | SchematicAction::DrawText
             | SchematicAction::PlaceJunctions
             | SchematicAction::PlaceNoConnectFlags
             | SchematicAction::PlaceNetLabels
@@ -4839,6 +4960,8 @@ impl StudioApp {
                 tool == SchematicTool::Select && selection_mode == SchematicSelectionMode::Rectangle
             }
             SchematicAction::DrawWires => tool == SchematicTool::Wire,
+            SchematicAction::DrawBuses => tool == SchematicTool::Bus,
+            SchematicAction::DrawText => tool == SchematicTool::Text,
             SchematicAction::PlaceJunctions => tool == SchematicTool::Junction,
             SchematicAction::PlaceNoConnectFlags => tool == SchematicTool::NoConnect,
             SchematicAction::PlaceNetLabels => tool == SchematicTool::LocalLabel,
@@ -5033,6 +5156,8 @@ impl StudioApp {
             }
             SchematicAction::Paste => self.paste_schematic_clipboard(),
             SchematicAction::DrawWires => self.set_schematic_tool(SchematicTool::Wire),
+            SchematicAction::DrawBuses => self.set_schematic_tool(SchematicTool::Bus),
+            SchematicAction::DrawText => self.set_schematic_tool(SchematicTool::Text),
             SchematicAction::PlaceJunctions => self.set_schematic_tool(SchematicTool::Junction),
             SchematicAction::PlaceNoConnectFlags => {
                 self.set_schematic_tool(SchematicTool::NoConnect)
@@ -6027,6 +6152,7 @@ impl StudioApp {
             None,
         );
         let mut commit_label = false;
+        let mut pending_rotation = None;
         if !self.schematic_property_collapsed.contains("Basic Properties") {
             let response = property_text_row(
                 ui,
@@ -6048,11 +6174,24 @@ impl StudioApp {
                     "Position Y",
                     &format_property_length(self.units, label.position.y),
                 );
-                property_static_row(
-                    ui,
-                    "Orientation",
-                    &format!("{}°", format_property_number(label.position.rotation)),
-                );
+                let mut rotation = label.position.rotation;
+                ui.horizontal(|ui| {
+                    ui.label("Orientation");
+                    egui::ComboBox::from_id_salt("label-orientation")
+                        .selected_text(format!("{}°", format_property_number(rotation)))
+                        .show_ui(ui, |ui| {
+                            for value in [0.0, 90.0, 180.0, 270.0] {
+                                ui.selectable_value(
+                                    &mut rotation,
+                                    value,
+                                    format!("{}°", format_property_number(value)),
+                                );
+                            }
+                        });
+                });
+                if (rotation - label.position.rotation).abs() > f64::EPSILON {
+                    pending_rotation = Some(rotation);
+                }
             }
         }
         let _ = property_category_header(
@@ -6068,6 +6207,9 @@ impl StudioApp {
             .is_some_and(|label| self.schematic_label_input.trim() != label.name);
         if commit_label && label_changed {
             self.apply_schematic_label_name();
+        }
+        if let Some(rotation) = pending_rotation {
+            self.apply_schematic_label_rotation(rotation);
         }
     }
 
@@ -6132,6 +6274,7 @@ impl StudioApp {
             SchematicTool::LocalLabel => "Net Label",
             SchematicTool::GlobalLabel => "Global Label",
             SchematicTool::HierarchicalLabel => "Hierarchical Label",
+            SchematicTool::Text => "Text",
             _ => "Label",
         };
         property_caption(ui, caption);
@@ -6165,6 +6308,17 @@ impl StudioApp {
                 self.schematic_label_input = name.trim().to_string();
                 Notice::info("Label name unchanged.")
             }
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn apply_schematic_label_rotation(&mut self, rotation: f64) {
+        let result =
+            self.schematic.as_mut().map(|document| document.set_selected_label_rotation(rotation));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info("Changed label orientation."),
+            Some(Ok(false)) => Notice::info("Label orientation unchanged."),
             Some(Err(error)) => Notice::error(error.to_string()),
             None => Notice::error("No schematic is open."),
         };
@@ -6344,6 +6498,7 @@ impl StudioApp {
             SchematicTool::LocalLabel
                 | SchematicTool::GlobalLabel
                 | SchematicTool::HierarchicalLabel
+                | SchematicTool::Text
         ) && self.schematic.as_ref().is_some_and(|document| document.selection_count() == 0)
         {
             self.schematic_label_tool_properties(ui, active_tool);
@@ -6909,8 +7064,12 @@ impl StudioApp {
         let mut toggle_sheet = None;
         let mut expand_all = false;
         let mut collapse_all = false;
-        let mut add_child = false;
+        let mut add_child = None;
         let mut sync_pins = false;
+        let mut rename_sheet = None;
+        let mut delete_sheet = None;
+        let mut move_sheet = None;
+        let mut sheet_properties = None;
         for row in &rows {
             let full_width = ui.available_width().max(60.0);
             let row_height = 22.0;
@@ -6983,12 +7142,36 @@ impl StudioApp {
             response.context_menu(|ui| {
                 ui.set_min_width(190.0);
                 if ui.button("Add Child Sheet").clicked() {
-                    add_child = true;
+                    add_child = Some(row.id);
                     ui.close();
                 }
                 if ui.button("Sync Sheet Pins").clicked() {
                     sync_pins = true;
                     ui.close();
+                }
+                if row.depth > 0 {
+                    ui.separator();
+                    if ui.button("Sheet Properties...").clicked() {
+                        sheet_properties = Some(row.id);
+                        ui.close();
+                    }
+                    if ui.button("Rename Sheet...").clicked() {
+                        rename_sheet = Some(row.id);
+                        ui.close();
+                    }
+                    if ui.button("Move Up").clicked() {
+                        move_sheet = Some((row.id, -1));
+                        ui.close();
+                    }
+                    if ui.button("Move Down").clicked() {
+                        move_sheet = Some((row.id, 1));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Delete Sheet").clicked() {
+                        delete_sheet = Some(row.id);
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 if ui.button("Expand All").clicked() {
@@ -7027,11 +7210,264 @@ impl StudioApp {
                 self.after_sheet_navigation();
             }
         }
-        if add_child {
-            self.add_child_sheet();
+        if let Some(id) = add_child {
+            self.add_child_sheet_under(id);
         }
         if sync_pins {
             self.run_schematic_action(SchematicAction::SyncAllSheetPins);
+        }
+        if let Some(id) = sheet_properties {
+            if let Some(sheet) = self
+                .schematic
+                .as_ref()
+                .and_then(|document| document.data().sheets.iter().find(|sheet| sheet.id == id))
+            {
+                self.sheet_properties_dialog = Some(SheetPropertiesDialog {
+                    target: id,
+                    name: sheet.name.clone(),
+                    file_name: sheet.file_name.clone(),
+                    x: sheet.position.x,
+                    y: sheet.position.y,
+                    width: sheet.size.x,
+                    height: sheet.size.y,
+                });
+                self.sheet_rename_target = None;
+                self.sheet_delete_target = None;
+            }
+        }
+        if let Some(id) = rename_sheet {
+            self.sheet_rename_input = self
+                .schematic
+                .as_ref()
+                .and_then(|document| document.data().sheets.iter().find(|sheet| sheet.id == id))
+                .map(|sheet| sheet.name.clone())
+                .unwrap_or_default();
+            self.sheet_rename_target = Some(id);
+            self.sheet_delete_target = None;
+        }
+        if let Some(id) = delete_sheet {
+            self.sheet_delete_target = Some(id);
+            self.sheet_rename_target = None;
+        }
+        if let Some((id, offset)) = move_sheet {
+            self.move_hierarchy_sheet(id, offset);
+        }
+    }
+
+    fn move_hierarchy_sheet(&mut self, sheet_id: Uuid, offset: isize) {
+        let result = self.schematic.as_mut().map(|document| document.move_sheet(sheet_id, offset));
+        let changed = matches!(&result, Some(Ok(true)));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => {
+                Notice::info(if offset < 0 { "Moved sheet up." } else { "Moved sheet down." })
+            }
+            Some(Ok(false)) => Notice::info("Sheet is already at the end of its sibling list."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        if changed {
+            self.schematic_erc = None;
+            self.clear_schematic_property_editor();
+        }
+    }
+
+    fn confirm_sheet_rename(&mut self) {
+        let Some(sheet_id) = self.sheet_rename_target else {
+            return;
+        };
+        let name = self.sheet_rename_input.clone();
+        let result = self.schematic.as_mut().map(|document| document.rename_sheet(sheet_id, &name));
+        match result {
+            Some(Ok(_)) => {
+                self.sheet_rename_target = None;
+                self.sheet_rename_input.clear();
+                self.schematic_erc = None;
+                self.clear_schematic_property_editor();
+                self.schematic_notice = Notice::info(format!("Renamed sheet to {}.", name.trim()));
+            }
+            Some(Err(error)) => self.schematic_notice = Notice::error(error.to_string()),
+            None => self.schematic_notice = Notice::error("No schematic is open."),
+        }
+    }
+
+    fn confirm_sheet_delete(&mut self) {
+        let Some(sheet_id) = self.sheet_delete_target else {
+            return;
+        };
+        let result = self.schematic.as_mut().map(|document| document.delete_sheet(sheet_id));
+        match result {
+            Some(Ok(count)) => {
+                self.sheet_delete_target = None;
+                if let Some(document) = self.schematic.as_ref() {
+                    let live: BTreeSet<Uuid> =
+                        document.data().sheets.iter().map(|sheet| sheet.id).collect();
+                    self.schematic_hierarchy_collapsed.retain(|id| live.contains(id));
+                }
+                self.schematic_erc = None;
+                self.clear_schematic_property_editor();
+                self.schematic_notice = Notice::info(format!("Deleted {count} sheet(s)."));
+            }
+            Some(Err(error)) => self.schematic_notice = Notice::error(error.to_string()),
+            None => self.schematic_notice = Notice::error("No schematic is open."),
+        }
+    }
+
+    fn confirm_sheet_properties(&mut self) {
+        let Some(dialog) = self.sheet_properties_dialog.clone() else {
+            return;
+        };
+        let result = self.schematic.as_mut().map(|document| {
+            document.update_sheet_properties(
+                dialog.target,
+                &dialog.name,
+                &dialog.file_name,
+                Point::new(dialog.x, dialog.y),
+                Point::new(dialog.width, dialog.height),
+            )
+        });
+        match result {
+            Some(Ok(changed)) => {
+                self.sheet_properties_dialog = None;
+                self.schematic_erc = None;
+                self.clear_schematic_property_editor();
+                self.schematic_notice = Notice::info(if changed {
+                    "Updated sheet properties."
+                } else {
+                    "No sheet property changes to apply."
+                });
+            }
+            Some(Err(error)) => {
+                self.sheet_properties_dialog = Some(dialog);
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => self.schematic_notice = Notice::error("No schematic is open."),
+        }
+    }
+
+    fn sheet_properties_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.sheet_properties_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Sheet Properties")
+            .id(egui::Id::new("kaicad-sheet-properties-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Sheet name:");
+                ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(320.0));
+                ui.label("Sheet file:");
+                ui.add(egui::TextEdit::singleline(&mut dialog.file_name).desired_width(320.0));
+                ui.horizontal(|ui| {
+                    ui.label("Position X");
+                    ui.add(egui::DragValue::new(&mut dialog.x).speed(0.1).suffix(" mm"));
+                    ui.label("Y");
+                    ui.add(egui::DragValue::new(&mut dialog.y).speed(0.1).suffix(" mm"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Size W");
+                    ui.add(egui::DragValue::new(&mut dialog.width).speed(0.1).suffix(" mm"));
+                    ui.label("H");
+                    ui.add(egui::DragValue::new(&mut dialog.height).speed(0.1).suffix(" mm"));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            self.sheet_properties_dialog = Some(dialog);
+            self.confirm_sheet_properties();
+        } else if !open || cancel {
+            self.sheet_properties_dialog = None;
+        } else {
+            self.sheet_properties_dialog = Some(dialog);
+        }
+    }
+
+    fn sheet_rename_window(&mut self, ctx: &egui::Context) {
+        let Some(sheet_id) = self.sheet_rename_target else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Rename Sheet")
+            .id(egui::Id::new("kaicad-sheet-rename-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Sheet name:");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.sheet_rename_input).desired_width(280.0),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm && self.sheet_rename_target == Some(sheet_id) {
+            self.confirm_sheet_rename();
+        }
+        if !open || cancel {
+            self.sheet_rename_target = None;
+            self.sheet_rename_input.clear();
+        }
+    }
+
+    fn sheet_delete_window(&mut self, ctx: &egui::Context) {
+        let Some(sheet_id) = self.sheet_delete_target else {
+            return;
+        };
+        let name = self
+            .schematic
+            .as_ref()
+            .and_then(|document| document.data().sheets.iter().find(|sheet| sheet.id == sheet_id))
+            .map(|sheet| sheet.name.clone())
+            .unwrap_or_else(|| "sheet".to_string());
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Delete Sheet")
+            .id(egui::Id::new("kaicad-sheet-delete-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("Delete sheet '{name}' and its child sheets?"));
+                ui.label(RichText::new("Child sheet files on disk are kept.").weak().small());
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm && self.sheet_delete_target == Some(sheet_id) {
+            self.confirm_sheet_delete();
+        }
+        if !open || cancel {
+            self.sheet_delete_target = None;
         }
     }
 
@@ -8445,7 +8881,7 @@ impl StudioApp {
                     )
                 })
             {
-                if double_click_tool == Some(SchematicTool::Wire) {
+                if matches!(double_click_tool, Some(SchematicTool::Wire | SchematicTool::Bus)) {
                     self.finish_schematic_wire();
                 } else {
                     self.set_schematic_tool(SchematicTool::Select);
@@ -8570,28 +9006,40 @@ impl StudioApp {
                                 refresh_editor = true;
                                 ctx.request_repaint();
                             }
-                            SchematicTool::Wire => {
+                            SchematicTool::Wire | SchematicTool::Bus => {
                                 let snap_to_grid = !ui.input(|input| input.modifiers.shift);
-                                let result =
-                                    document.wire_click(Point::new(x, y), snap_to_grid);
+                                let is_bus = document.tool() == SchematicTool::Bus;
+                                let kind = if is_bus { "Bus" } else { "Wire" };
+                                let result = if is_bus {
+                                    document.bus_click(Point::new(x, y), snap_to_grid)
+                                } else {
+                                    document.wire_click(Point::new(x, y), snap_to_grid)
+                                };
                                 self.schematic_notice = match result {
                                     Ok(WireClick::Started) => document
                                         .pending_start()
                                         .map(|start| {
                                             Notice::info(format!(
-                                                "Wire start set at {:.2}, {:.2} mm. Click the next point.",
+                                                "{kind} start set at {:.2}, {:.2} mm. Click the next point.",
                                                 start.x, start.y
                                             ))
                                         })
-                                        .unwrap_or_else(|| Notice::error("Wire start was not set.")),
-                                    Ok(WireClick::Continued) => Notice::info(
-                                        "Wire point added. Continue, or double-click/Enter to finish.",
-                                    ),
+                                        .unwrap_or_else(|| {
+                                            Notice::error(format!("{kind} start was not set."))
+                                        }),
+                                    Ok(WireClick::Continued) => Notice::info(format!(
+                                        "{kind} point added. Continue, or double-click/Enter to finish."
+                                    )),
                                     Ok(WireClick::Added) => {
-                                        Notice::info("Wire added. Click another start point.")
+                                        Notice::info(format!(
+                                            "{kind} added. Click another start point."
+                                        ))
                                     }
                                     Err(error) => Notice::error(error.to_string()),
                                 };
+                            }
+                            SchematicTool::Text => {
+                                placement = Some(Point::new(x, y));
                             }
                             SchematicTool::Junction
                             | SchematicTool::NoConnect
@@ -9600,13 +10048,54 @@ impl StudioApp {
         changed |= ui.checkbox(&mut self.show_erc_errors, "Show ERC errors").changed();
         changed |= ui.checkbox(&mut self.show_erc_warnings, "Show ERC warnings").changed();
         changed |= ui.checkbox(&mut self.show_erc_exclusions, "Show ERC exclusions").changed();
+        ui.separator();
+        ui.label(RichText::new("ERC rule severities").strong());
+        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+            for (rule, default) in schematic::CONNECTIVITY_ERC_RULES.iter().copied() {
+                let current =
+                    self.erc_severity_overrides.get(rule).copied().unwrap_or(Some(default));
+                let mut selection = current;
+                ui.horizontal(|ui| {
+                    ui.monospace(rule);
+                    egui::ComboBox::from_id_salt(format!("erc-severity-{rule}"))
+                        .selected_text(erc_severity_text(selection))
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut selection,
+                                Some(default),
+                                format!("Default ({})", erc_severity_text(Some(default))),
+                            );
+                            ui.selectable_value(
+                                &mut selection,
+                                Some(schematic::ViolationSeverity::Warning),
+                                "Warning",
+                            );
+                            ui.selectable_value(
+                                &mut selection,
+                                Some(schematic::ViolationSeverity::Error),
+                                "Error",
+                            );
+                            ui.selectable_value(&mut selection, None, "Ignore");
+                        });
+                });
+                if selection != current {
+                    if selection == Some(default) {
+                        self.erc_severity_overrides.remove(rule);
+                    } else {
+                        self.erc_severity_overrides.insert(rule.to_string(), selection);
+                    }
+                    changed = true;
+                }
+            }
+        });
         if changed {
             self.persist_project_display_settings();
         }
         ui.separator();
         ui.label(
             RichText::new(
-                "Annotation options live in the Annotate Schematic dialog; ERC rule severities and symbol editor settings are not editable here yet.",
+                "Annotation options live in the Annotate Schematic dialog; symbol editor settings are not editable here yet.",
             )
             .weak()
             .small(),
@@ -9835,6 +10324,9 @@ impl eframe::App for StudioApp {
         self.symbol_compare_window(ctx);
         self.bulk_edit_links_window(ctx);
         self.annotate_window(ctx);
+        self.sheet_properties_window(ctx);
+        self.sheet_rename_window(ctx);
+        self.sheet_delete_window(ctx);
         self.file_dialog_window(ctx);
         self.dirty_prompt_window(ctx);
         self.about_window(ctx);
@@ -10036,6 +10528,142 @@ fn draw_anchored_text(
 const SCHEMATIC_TEXT_SIZE_MM: f64 = 1.27;
 /// Gap in millimetres between a sheet pin marker and its label.
 const SHEET_PIN_LABEL_GAP_MM: f64 = 0.1905;
+
+fn arc_display_points(start: Point, mid: Point, end: Point) -> Vec<Point> {
+    let center_result = {
+        let d = 2.0
+            * (start.x * (mid.y - end.y) + mid.x * (end.y - start.y) + end.x * (start.y - mid.y));
+        if d.abs() < 1e-9 {
+            None
+        } else {
+            let start_sq = start.x * start.x + start.y * start.y;
+            let mid_sq = mid.x * mid.x + mid.y * mid.y;
+            let end_sq = end.x * end.x + end.y * end.y;
+            Some(Point::new(
+                (start_sq * (mid.y - end.y)
+                    + mid_sq * (end.y - start.y)
+                    + end_sq * (start.y - mid.y))
+                    / d,
+                (start_sq * (end.x - mid.x)
+                    + mid_sq * (start.x - end.x)
+                    + end_sq * (mid.x - start.x))
+                    / d,
+            ))
+        }
+    };
+    let Some(center) = center_result else {
+        return vec![start, mid, end];
+    };
+    let angle = |point: Point| (point.y - center.y).atan2(point.x - center.x);
+    let start_angle = angle(start);
+    let mid_angle = angle(mid);
+    let end_angle = angle(end);
+    let tau = std::f64::consts::TAU;
+    let mut sweep = (end_angle - start_angle).rem_euclid(tau);
+    if sweep <= 1e-9 {
+        sweep = tau;
+    }
+    let mid_sweep = (mid_angle - start_angle).rem_euclid(tau);
+    if mid_sweep > sweep {
+        sweep -= tau;
+    }
+    let radius = start.distance_to(&center);
+    let segments = 32usize;
+    (0..=segments)
+        .map(|index| {
+            let theta = start_angle + sweep * index as f64 / segments as f64;
+            Point::new(center.x + radius * theta.cos(), center.y + radius * theta.sin())
+        })
+        .collect()
+}
+
+fn draw_sheet_graphic(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    transform: &SchematicTransform,
+    graphic: &core::sheet::SheetGraphic,
+) {
+    use core::sheet::SheetGraphic;
+    let map = |point: Point| {
+        let [x, y] = transform.schematic_to_screen(point.x, point.y);
+        egui::pos2(origin.x + x as f32, origin.y + y as f32)
+    };
+    let color = theme::schematic::NOTE;
+    let width = |value: f64| crate::schematic_canvas::mm(transform, value).max(1.0_f32);
+    let fill_color = Color32::from_rgba_unmultiplied(0, 0, 194, 32);
+    match graphic {
+        SheetGraphic::Polyline { points, width: stroke_width, fill, .. } => {
+            let mapped: Vec<egui::Pos2> = points.iter().map(|point| map(*point)).collect();
+            if *fill && mapped.len() >= 3 {
+                painter.add(egui::Shape::convex_polygon(
+                    mapped.clone(),
+                    fill_color,
+                    egui::Stroke::NONE,
+                ));
+            }
+            let stroke = egui::Stroke::new(
+                if *stroke_width > 0.0 { width(*stroke_width) } else { 1.5 },
+                color,
+            );
+            for segment in mapped.windows(2) {
+                painter.line_segment([segment[0], segment[1]], stroke);
+            }
+        }
+        SheetGraphic::Rectangle { start, end, width: stroke_width, fill, .. } => {
+            let rectangle = egui::Rect::from_two_pos(map(*start), map(*end));
+            if *fill {
+                painter.rect_filled(rectangle, 0.0, fill_color);
+            }
+            painter.rect_stroke(
+                rectangle,
+                0.0,
+                egui::Stroke::new(
+                    if *stroke_width > 0.0 { width(*stroke_width) } else { 1.5 },
+                    color,
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+        SheetGraphic::Circle { center, radius, width: stroke_width, fill, .. } => {
+            let center_screen = map(*center);
+            let radius_screen = crate::schematic_canvas::mm(transform, *radius);
+            if *fill {
+                painter.circle_filled(center_screen, radius_screen, fill_color);
+            }
+            painter.circle_stroke(
+                center_screen,
+                radius_screen,
+                egui::Stroke::new(
+                    if *stroke_width > 0.0 { width(*stroke_width) } else { 1.5 },
+                    color,
+                ),
+            );
+        }
+        SheetGraphic::Arc { start, mid, end, width: stroke_width, .. } => {
+            let points = arc_display_points(*start, *mid, *end);
+            let stroke = egui::Stroke::new(
+                if *stroke_width > 0.0 { width(*stroke_width) } else { 1.5 },
+                color,
+            );
+            for segment in points.windows(2) {
+                painter.line_segment([map(segment[0]), map(segment[1])], stroke);
+            }
+        }
+        SheetGraphic::Text { text, position, rotation, font_size, .. } => {
+            let anchor = map(*position);
+            let font = crate::schematic_canvas::text_size(transform, *font_size);
+            draw_anchored_text(
+                painter,
+                anchor,
+                egui::Align2::LEFT_BOTTOM,
+                -(*rotation).to_radians() as f32,
+                text,
+                font,
+                color,
+            );
+        }
+    }
+}
 
 fn draw_sheet_pin(
     painter: &egui::Painter,
@@ -10711,6 +11339,25 @@ fn draw_schematic(
     }
 
     if let Some(root) = active_sheet {
+        for graphic in &root.graphics {
+            draw_sheet_graphic(&painter, rect.min, &transform, graphic);
+        }
+        let bus_stroke = egui::Stroke::new(3.0_f32, theme::schematic::BUS);
+        for bus in &root.buses {
+            for segment in bus.points.windows(2) {
+                painter.line_segment(
+                    [map(segment[0].x, segment[0].y), map(segment[1].x, segment[1].y)],
+                    bus_stroke,
+                );
+            }
+        }
+        for entry in &root.bus_entries {
+            let end = entry.end();
+            painter.line_segment(
+                [map(entry.position.x, entry.position.y), map(end.x, end.y)],
+                egui::Stroke::new(1.5_f32, theme::schematic::BUS),
+            );
+        }
         let wire_stroke = egui::Stroke::new(1.5_f32, theme::schematic::WIRE);
         for wire in &root.wires {
             let selected = selections.contains(&SchematicSelection::Wire(wire.id));
@@ -12186,6 +12833,39 @@ mod tests {
             app.central_panel(context);
         });
         assert!(!output.shapes.is_empty(), "schematic shell did not paint");
+    }
+
+    #[test]
+    fn schematic_bus_and_sheet_graphics_paint_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let document = app.schematic.as_mut().expect("schematic");
+        document.begin_bus(Point::new(10.0, 10.0)).expect("start bus");
+        document.bus_click(Point::new(30.0, 10.0), true).expect("bus point");
+        document.finish_bus().expect("finish bus");
+        document
+            .place_bus_entry(Point::new(20.32, 10.16), Point::new(2.54, -2.54))
+            .expect("bus entry");
+        document.place_sheet_text("Note", Point::new(12.0, 20.0)).expect("text");
+        document
+            .place_sheet_rectangle(Point::new(10.0, 25.0), Point::new(30.0, 40.0))
+            .expect("rectangle");
+        document.place_sheet_circle(Point::new(45.0, 30.0), 5.0).expect("circle");
+        document
+            .place_sheet_arc(Point::new(10.0, 50.0), Point::new(15.0, 55.0), Point::new(20.0, 50.0))
+            .expect("arc");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let output = context.run(input, |context| {
+            app.central_panel(context);
+        });
+        assert!(!output.shapes.is_empty(), "bus and graphics did not paint");
     }
 
     #[test]
@@ -13762,6 +14442,91 @@ mod tests {
     }
 
     #[test]
+    fn erc_severity_overrides_and_exclusions_round_trip_headlessly() {
+        let directory = temp_dir();
+        let (project_path, root_path, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project_path.clone());
+        app.open_schematic(root_path.clone());
+
+        let mut data = SchematicDocument::empty().data().clone();
+        let symbol = core::Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            pins: vec![core::Pin {
+                id: Uuid::new_v4(),
+                number: "1".to_string(),
+                name: "~".to_string(),
+                electrical_type: PinType::Passive,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let component = core::component::Component {
+            id: Uuid::new_v4(),
+            reference_designator: "R1".to_string(),
+            symbol_id: symbol.id,
+            footprint_id: Uuid::nil(),
+            properties: vec![
+                core::component::ComponentProperty {
+                    name: "Reference".to_string(),
+                    value: "R1".to_string(),
+                },
+                core::component::ComponentProperty {
+                    name: "Value".to_string(),
+                    value: "R".to_string(),
+                },
+            ],
+            library_id: "Device:R".to_string(),
+            ..Default::default()
+        };
+        data.symbols.push(symbol);
+        data.components.push(component.clone());
+        data.sheets[0].components.push(component.id);
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.run_schematic_erc();
+        assert!(
+            app.schematic_erc
+                .as_ref()
+                .expect("erc")
+                .violations
+                .iter()
+                .any(|v| { v.rule_id == "pin_not_connected" })
+        );
+
+        app.erc_severity_overrides.insert("pin_not_connected".to_string(), None);
+        app.erc_severity_overrides
+            .insert("similar_labels".to_string(), Some(schematic::ViolationSeverity::Error));
+        app.run_schematic_erc();
+        assert!(
+            app.schematic_erc
+                .as_ref()
+                .expect("erc")
+                .violations
+                .iter()
+                .all(|v| v.rule_id != "pin_not_connected")
+        );
+
+        app.erc_exclusions.insert("some-marker-key".to_string());
+        app.persist_project_display_settings();
+        let saved = kicad_parser::ProjectFile::load(&project_path).expect("project reload");
+        assert_eq!(saved.value["kaicad"]["erc_severities"]["pin_not_connected"], "ignore");
+        assert_eq!(saved.value["kaicad"]["erc_severities"]["similar_labels"], "error");
+        assert_eq!(saved.value["kaicad"]["erc_exclusions"][0], "some-marker-key");
+
+        let mut second = StudioApp::from_context(&context, None);
+        second.open_project(project_path.clone());
+        assert_eq!(second.erc_severity_overrides.get("pin_not_connected"), Some(&None));
+        assert_eq!(
+            second.erc_severity_overrides.get("similar_labels"),
+            Some(&Some(schematic::ViolationSeverity::Error))
+        );
+        assert!(second.erc_exclusions.contains("some-marker-key"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn net_panel_erc_and_active_sheet_editing_render_headlessly() {
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
@@ -13808,8 +14573,8 @@ mod tests {
         let result = app.schematic_erc.clone().expect("erc result");
         assert!(app.show_erc);
         assert!(
-            result.violations.iter().any(|violation| violation.rule_id == "net-single-pin"
-                || violation.rule_id == "duplicate-reference"),
+            result.violations.iter().any(|violation| violation.rule_id == "pin_not_connected"
+                || violation.rule_id == "duplicate_reference"),
             "expected a connectivity finding: {:?}",
             result.violations
         );
@@ -14189,7 +14954,9 @@ mod tests {
             before_sheets + 1
         );
         press_key(&context, &mut app, egui::Key::T, egui::Modifiers::NONE);
-        assert!(app.schematic_notice.text.contains("Draw Text"));
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Text);
+        press_key(&context, &mut app, egui::Key::B, egui::Modifiers::NONE);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Bus);
 
         let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
         app.select_schematic_component(component_id);
@@ -14651,6 +15418,166 @@ mod tests {
     }
 
     #[test]
+    fn hierarchy_sheet_management_dialogs_and_actions_work_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let known = app.schematic.as_ref().expect("schematic");
+        let root_id = known.root_sheet().expect("root").id;
+        let child_id = known
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent == Some(root_id))
+            .expect("child sheet")
+            .id;
+        let second = app
+            .schematic
+            .as_mut()
+            .expect("schematic")
+            .create_sheet(
+                "Aux",
+                Some("aux.kicad_sch"),
+                Point::new(120.0, 20.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("second child");
+
+        app.sheet_rename_target = Some(child_id);
+        app.sheet_rename_input = "Power Stage".to_string();
+        let make_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(make_input(), |ctx| app.sheet_rename_window(ctx));
+        let output = context.run(make_input(), |ctx| app.sheet_rename_window(ctx));
+        let texts = rendered_text(&output);
+        for label in ["Rename Sheet", "Sheet name:", "OK", "Cancel"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing rename dialog label {label:?} in {texts:?}"
+            );
+        }
+        app.confirm_sheet_rename();
+        assert!(app.sheet_rename_target.is_none());
+        assert!(app.schematic_notice.text.contains("Renamed sheet"));
+        assert_eq!(
+            app.schematic
+                .as_ref()
+                .expect("schematic")
+                .data()
+                .sheets
+                .iter()
+                .find(|sheet| sheet.id == child_id)
+                .expect("renamed sheet")
+                .name,
+            "Power Stage"
+        );
+
+        app.sheet_properties_dialog = Some(SheetPropertiesDialog {
+            target: child_id,
+            name: "Power Supply".to_string(),
+            file_name: "power_supply.kicad_sch".to_string(),
+            x: 63.5,
+            y: 38.1,
+            width: 45.0,
+            height: 30.0,
+        });
+        let _ = context.run(make_input(), |ctx| app.sheet_properties_window(ctx));
+        let output = context.run(make_input(), |ctx| app.sheet_properties_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Sheet Properties",
+            "Sheet name:",
+            "Sheet file:",
+            "Position X",
+            "Size W",
+            "OK",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing sheet properties label {label:?} in {texts:?}"
+            );
+        }
+        app.confirm_sheet_properties();
+        assert!(app.sheet_properties_dialog.is_none());
+        assert_eq!(app.schematic_notice.text, "Updated sheet properties.");
+        let updated = app
+            .schematic
+            .as_ref()
+            .expect("schematic")
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == child_id)
+            .expect("updated child")
+            .clone();
+        assert_eq!(updated.name, "Power Supply");
+        assert_eq!(updated.file_name, "power_supply.kicad_sch");
+        assert_eq!(updated.position, Point::new(63.5, 38.1));
+        assert_eq!(updated.size, Point::new(45.0, 30.0));
+
+        app.sheet_properties_dialog = Some(SheetPropertiesDialog {
+            target: second,
+            name: " ".to_string(),
+            file_name: "aux.kicad_sch".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 30.0,
+            height: 20.0,
+        });
+        app.confirm_sheet_properties();
+        assert!(app.schematic_notice.kind == NoticeKind::Error);
+        assert!(app.sheet_properties_dialog.is_some());
+        app.sheet_properties_dialog = None;
+
+        app.move_hierarchy_sheet(second, -1);
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").root_sheet().expect("root").children,
+            vec![second, child_id]
+        );
+        assert_eq!(app.schematic_notice.text, "Moved sheet up.");
+        app.move_hierarchy_sheet(second, -1);
+        assert_eq!(app.schematic_notice.text, "Sheet is already at the end of its sibling list.");
+
+        app.sheet_rename_target = Some(second);
+        app.sheet_rename_input = "   ".to_string();
+        app.confirm_sheet_rename();
+        assert!(app.schematic_notice.kind == NoticeKind::Error);
+        assert_eq!(app.sheet_rename_target, Some(second));
+        app.sheet_rename_target = None;
+
+        app.sheet_delete_target = Some(child_id);
+        let _ = context.run(make_input(), |ctx| app.sheet_delete_window(ctx));
+        let output = context.run(make_input(), |ctx| app.sheet_delete_window(ctx));
+        let texts = rendered_text(&output);
+        assert!(texts.iter().any(|text| text == "Delete Sheet"), "{texts:?}");
+        assert!(texts.iter().any(|text| text.contains("Delete sheet 'Power Supply'")), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Child sheet files on disk are kept."));
+        assert!(texts.iter().any(|text| text == "Delete"));
+        assert!(texts.iter().any(|text| text == "Cancel"));
+        assert_eq!(app.sheet_delete_target, Some(child_id));
+        app.confirm_sheet_delete();
+        assert!(app.sheet_delete_target.is_none());
+        assert_eq!(app.schematic_notice.text, "Deleted 1 sheet(s).");
+        let document = app.schematic.as_ref().expect("schematic");
+        assert!(document.data().sheets.iter().all(|sheet| sheet.id != child_id));
+        assert_eq!(document.root_sheet().expect("root").children, vec![second]);
+
+        let before = document.data().sheets.len();
+        app.add_child_sheet_under(second);
+        let document = app.schematic.as_ref().expect("schematic");
+        assert_eq!(document.data().sheets.len(), before + 1);
+        let new_sheet = document.data().sheets.last().expect("new nested sheet");
+        assert_eq!(new_sheet.parent, Some(second));
+        assert!(app.schematic_notice.text.contains("Created child sheet"));
+    }
+
+    #[test]
     fn top_bar_file_edit_attributes_and_exports_work_headlessly() {
         let directory = temp_dir();
         let schematic_path = directory.join("top_bar_demo.kicad_sch");
@@ -14738,7 +15665,10 @@ mod tests {
         app.process_file_picker_request(&context);
         let netlist = std::fs::read_to_string(&net_path).expect("netlist file");
         assert!(netlist.starts_with("(export (version \"E\")"), "unexpected netlist: {netlist}");
-        assert!(netlist.contains("(comp (ref \"R1\")"), "unexpected netlist: {netlist}");
+        assert!(netlist.contains("(ref \"R1\")"), "unexpected netlist: {netlist}");
+        assert!(netlist.contains("(value \"10k\")"), "unexpected netlist: {netlist}");
+        assert!(netlist.contains("(libpart"), "unexpected netlist: {netlist}");
+        assert!(netlist.contains("(pintype \"passive\")"), "unexpected netlist: {netlist}");
         assert!(app.schematic_notice.text.contains("Exported KiCad netlist"));
 
         assert!(app.schematic_menu_command_enabled(SchematicMenuCommand::Revert));
@@ -15066,6 +15996,7 @@ mod tests {
             "Show ERC errors",
             "Show ERC warnings",
             "Show ERC exclusions",
+            "ERC rule severities",
             "Override locks",
         ] {
             assert!(

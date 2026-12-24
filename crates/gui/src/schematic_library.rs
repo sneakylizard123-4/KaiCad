@@ -769,6 +769,7 @@ fn describe_pin(pin: &core::Pin) -> String {
         core::PinType::Bidirectional => "bidirectional",
         core::PinType::Passive => "passive",
         core::PinType::Power => "power_in",
+        core::PinType::PowerOut => "power_out",
         core::PinType::OpenCollector => "open_collector",
         core::PinType::OpenEmitter => "open_emitter",
         core::PinType::TriState => "tri_state",

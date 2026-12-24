@@ -27,9 +27,10 @@
 > KiCad schematic menus with Properties/Search/Schematic Hierarchy/Net Navigator/
 > automatic Selection Filter panes, wire/junction/no-connect/label placement,
 > project-library symbol and power placement, child-sheet hierarchy editing and
-> sheet-pin sync, geometry-derived nets and ERC markers, find/replace, Symbol
-> Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 535 passing
+> sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
+> persisted severities and exclusions, label orientation editing, find/replace,
+> Symbol Fields Table, autosave/backup and per-project display settings. The
+> P2 KiCad interoperability milestone is complete. The workspace has 585 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -135,13 +136,18 @@ deterministic self-check that calls every subsystem. `kai-cad-gui` is KaiCad
 Studio (`crates/gui/`): a KiCad 10-style native eframe window for board viewing,
 inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
 schematic editor with parsed symbol graphics and hit testing, project-library
-symbol/power placement, recursive hierarchy editing, component transforms and
-deletion, field editing with style controls, Symbol Fields Table, find/replace,
-right-click context menus, geometry-derived connectivity with Net Navigator and
-ERC markers, the eight KiCad schematic menus and
+symbol/power placement, recursive child-sheet editing, component transforms and
+deletion, field editing with style controls, editable label text and
+orientation, child-sheet properties/rename/delete/sibling reorder, Symbol Fields Table,
+find/replace, right-click context menus,
+geometry-derived connectivity with Net Navigator and ERC markers with
+persisted rule severities and exclusions, the eight KiCad schematic menus and
 Properties/Search/Schematic Hierarchy/Net Navigator/automatic Selection Filter
-panes. Footprint/pad editing, buses/graphics, lasso/pin selection, a full symbol
-library manager/editor, pin-conflict ERC rules and cross-probing remain
+panes, plus typed bus/bus-entry/sheet-graphic rendering, a continuous bus
+tool, a text tool, and reused child-sheet instances with deterministic cloned
+object ids. Footprint/pad editing, full bus unfolding/member connectivity,
+directive labels, full graphic tool dialogs, lasso/pin selection, a full symbol
+library manager/editor, reused-sheet annotation tables and cross-probing remain
 unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
@@ -234,7 +240,11 @@ Dependencies: `core`, `serde`, `uuid`. Modules:
   yield empty or `false` results rather than panics, and net nodes are isolated
   because edges only join symbol pins.
 - `erc` — `run_erc`, `ERCResult`, `Violation`, `ViolationSeverity` and the five
-  built-in rules listed below.
+  legacy netlist rules listed below.
+- `connectivity` — `derive_connectivity`, `run_connectivity_erc`,
+  `CONNECTIVITY_ERC_RULES` and `apply_erc_severity_overrides` implement the
+  KiCad-aligned physical connectivity graph, pin-conflict matrix and ERC rules
+  used by Studio.
 
 ### `pcb` — PCB engine
 
@@ -442,7 +452,8 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
   placements with position, rotation, font size and justification), symbol
   `arc`/`text` graphics and pin decoration styles with nested unit/body-style
   context, wires, labels, junctions, no-connects, sheet symbols and typed
-  child-sheet pins into `core::project::SchematicData`.
+  child-sheet pins, bus lines, wire-to-bus entries and sheet polyline/
+  rectangle/circle/arc/text graphics into `core::project::SchematicData`.
 - Schematic export rewrites preserved per-symbol `instances` and legacy
   `symbol_instances` references from component edits, and emits component
   mirror/convert state and property rotation semantically.
@@ -465,10 +476,14 @@ a `.kicad_sym` file and maps each top-level `(symbol ...)` to
   DRC uses standard pad outlines and the modeled zone/arc geometry; routing
   still uses pad rectangles.
 - Schematic conversion retains `lib_symbols`, property effects, pin blocks,
-  instance paths, buses, text, images and unknown nodes. Child sheet symbols
-  record their file name, placement and `SheetPin` entries (name, electrical
-  type, position, rotation, font size and justification); source pin nodes stay
-  preserved on the sheet for export.
+  instance paths, text boxes, tables, images and unknown nodes. Child sheet
+  symbols record their file name, placement and `SheetPin` entries (name,
+  electrical type, position, rotation, font size and justification); source pin
+  nodes stay preserved on the sheet for export. Repeated references to one child
+  file load as distinct instances with deterministic cloned component/wire/bus/
+  graphic/sheet ids; ancestor-path cycle checks still skip true recursive loops.
+  Bundle export writes each shared child file once. Per-instance reference
+  overrides and sheet page numbers from KiCad instance tables are not modeled.
 - `ParseError::{Io, Syntax, Unsupported}` implements `Display` and
   `std::error::Error`; malformed input never panics.
 - The parser implements a minimal deterministic S-expression tokenizer/parser
@@ -653,11 +668,14 @@ it horizontally/vertically; `Ctrl+Shift+A` clears the selection, `Ctrl+H`
 toggles Schematic Hierarchy and `Ctrl+G` toggles the Search bottom pane.
 Shortcuts are ignored while a text field owns the keyboard. The shell uses native OS file dialogs for project, schematic and
 board open/save. Schematic editing includes project-library symbol/power
-placement, recursive hierarchy editing, field style controls, Symbol Fields
-Table, find/replace, right-click context menus, geometry-derived connectivity
-and ERC markers. Footprint/pad/via placement, buses/graphics, a full library
-manager/editor, pin-conflict rules, preferences and cross-probing remain
-unimplemented. The window uses eframe/glow for presentation but the board image
+placement, recursive child-sheet editing, field style controls, label text and
+orientation editing, Symbol Fields Table, find/replace, right-click context
+menus, geometry-derived connectivity and ERC markers with persisted rule
+severities and exclusions, continuous bus and text tools, and typed
+bus/bus-entry/sheet-graphic rendering. Footprint/pad/via placement, full bus
+unfolding/member connectivity, directive labels, full graphic tool dialogs, a
+full library manager/editor, reused-sheet annotation tables, general
+preferences and cross-probing remain unimplemented. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
 ### `kai-cad` — application binary
@@ -755,6 +773,21 @@ order. It reports:
 
 `ERCResult::valid` is true only when there are no `Error` or `Critical`
 violations. `ERCResult::is_valid()` is the accessor.
+
+Studio uses the extended connectivity engine instead of the legacy netlist
+rules above. `run_connectivity_erc(&SchematicData)` builds a physical graph
+from wires, pins, labels, child-sheet pins, junctions and no-connect markers.
+`CONNECTIVITY_ERC_RULES` lists 25 rule IDs with KiCad default severities, and
+`apply_erc_severity_overrides` ignores or rewrites findings without changing
+deterministic order. Rules cover missing pin connections and drivers
+(`pin_not_connected`, `pin_not_driven`, `power_pin_not_driven`), the KiCad
+12×12 pin conflict matrix (`pin_to_pin`), no-connect conflicts and dangling
+markers, dangling or multiple-wire labels, isolated/multiple/similar/same-name
+labels and power labels, wire endpoints, unannotated and duplicate references,
+duplicate sheet names, empty label/power values, field-name whitespace, wired
+implicit power, off-grid endpoints and ground pins that are not on a ground
+net. Studio persists per-rule severity overrides and marker exclusions under
+the project `kaicad` key.
 
 ### Design-rule check (DRC)
 
@@ -890,10 +923,10 @@ nudge/rotate/mirror/delete,
 parsed symbol arcs/text and pin decorations with body/pin hit testing,
 wire/junction/no-connect/local/global-label placement and shared undo/redo,
 plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
-semantic zones/arcs/graphics, library tables and opaque preservation, a
-five-file corpus and a 19-project template validation pass, CI (including a
-Markdown link check and coverage job), and documentation. The workspace has
-**535 passing tests**.
+semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
+reused-sheet instance loading and opaque preservation, a five-file corpus and a
+19-project template validation pass, CI (including a Markdown link check and
+coverage job), and documentation. The workspace has **585 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

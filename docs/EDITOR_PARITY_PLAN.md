@@ -13,11 +13,13 @@ fields table, find/replace, autosave/backup and project display-setting slices,
 the UI-15 KiCad schematic view/keybind alignment slice, the UI-16 schematic
 grid-preset and dock-control slice, the UI-17 Properties-grid/Hierarchy-tree
 slice, the UI-18 schematic top-bar action slice, the UI-19 schematic library
-management slice and the UI-20 schematic annotation dialog slice are implemented
-and verified (562 workspace tests). Editing global/system library tables and
-user/third-party global libraries, full library/symbol editing, buses/graphics,
-lasso/pin selection, pin-conflict rules, output workflows and a bounded
-standalone PCB slice remain open.
+management slice, the UI-20 schematic annotation dialog slice, the UI-21
+connectivity ERC slice and the UI-24 bus/graphics/reused-sheet-instance slice
+are implemented and verified (585 workspace tests). Editing global/system
+library tables and user/third-party global libraries, full library/symbol
+editing, bus unfolding/member connectivity, directive labels, full graphic tool
+dialogs, reused-sheet annotation tables, lasso/pin selection, remaining ERC
+providers and output workflows and a bounded standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -86,7 +88,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 562.
+the current verified workspace total is 585.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -492,9 +494,10 @@ no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests
   hidden `.autosave.kicad_sch` snapshot while dirty and clears it on save, and
   persists schematic display settings under the `.kicad_pro` `kaicad` key.
 - **Still open:** lasso/pin selection, general object property dialogs,
-  buses/graphics, full library manager/editor, pin-conflict ERC matrix/
-  exclusions, sheet rename/delete/reorder/reused instances, full import/export
-  workflows, configurable grid/preferences and PCB integration.
+  full bus unfolding/connectivity, full graphic tool dialogs, full library
+  manager/editor, remaining ERC providers, reused-sheet annotation tables,
+  full import/export workflows, configurable grid/preferences and PCB
+  integration.
 
 **Verified evidence:** 535 workspace tests pass. New tests cover catalog
 resolution and filtering, chooser/unit/power placement, field style edits,
@@ -613,10 +616,10 @@ close buttons, project round trips for grid/dock width/pane visibility, and
   `Sync Sheet Pins`, `Expand All` and `Collapse All`; active-sheet ancestors
   auto-expand. Helper text, detail lines, path line and bottom buttons were
   removed.
-- **Still open:** KiCad tree actions for page number, rename, delete top-level
-  sheet and new top-level sheet; persisted tree collapse state; used-once and
-  reused sheet instances; symbol Attributes checkboxes, Pin Map and full field
-  dialogs.
+- **Still open:** KiCad tree actions for page number, new top-level sheet and
+  drag reorder; persisted tree collapse state; used-once and reused sheet
+  instances; symbol Attributes checkboxes, Pin Map and full field dialogs.
+  Child-sheet rename, delete and sibling move up/down landed in UI-22.
 
 **Verified evidence:** 547 workspace tests pass. New GUI tests cover the
 Properties captions, categories and rows for symbol, wire, label, junction,
@@ -639,13 +642,14 @@ labels, removed legacy text and active-ancestor expansion.
   reference, step and current/all-sheet scope. Interactive Delete removes clicked
   objects until Escape or another tool is selected.
 - View/Inspect add Show Hidden Pins and persisted Show ERC Errors/Warnings/
-  Exclusions toggles, Previous/Next Marker navigation, session-local marker
-  Exclude Marker, and a Bus Syntax Help window. Preferences edits grid, units,
-  hidden-field/pin, net-highlight, override-lock and ERC marker display options.
+  Exclusions toggles, Previous/Next Marker navigation, marker Exclude Marker
+  (made persistent in UI-21), and a Bus Syntax Help window. Preferences edits
+  grid, units, hidden-field/pin, net-highlight, override-lock and ERC marker
+  display options.
   Help links open the KiCad documentation/support pages.
 - Unsupported import/export formats, compare, board transfer, variants, plugins,
-  library managers, plot/print, simulation and bus/graphics tools stay visible
-  and disabled. Empty child sheet files no longer copy root components during
+  library managers, plot/print, simulation and remaining bus/graphics tools stay
+  visible and disabled. Empty child sheet files no longer copy root components during
   hierarchy export.
 
 **Verified evidence:** 553 workspace tests pass. Four new headless GUI tests
@@ -732,6 +736,109 @@ sort order, reset, keep, sheet numbering, scope reservation, clear and undo,
 plus a headless GUI test for the dialog labels, apply, clear, persisted options
 and reload.
 
+### UI-21 — Schematic ERC, connectivity and interchange parity
+
+**Status: complete for the documented subset.**
+
+- `schematic::run_connectivity_erc` now builds a physical connectivity graph
+  from wires, pins, labels, child-sheet pins, junctions and no-connect markers
+  and evaluates 25 KiCad-keyed rules with KiCad default severities and messages,
+  including the 12×12 pin conflict matrix and signal/power driver rules.
+  `CONNECTIVITY_ERC_RULES` lists every rule and default severity;
+  `apply_erc_severity_overrides` ignores or rewrites findings deterministically.
+- Schematic Setup and Preferences list ERC rule severities (Default, Warning,
+  Error or Ignore); overrides persist under `kaicad.erc_severities`, and marker
+  exclusions persist under `kaicad.erc_exclusions`. Exclude Marker saves the
+  project settings immediately.
+- Label Properties offers 0/90/180/270 degree orientation as one undoable edit
+  that saves and reopens with the schematic.
+- Symbol parsing handles `extends` inheritance, alternate pins, `power_global`,
+  `PowerOut`, hide syntax and stock symbol library scanning; File → Export →
+  Netlist writes the KiCad E-format netlist through `export_kicad_netlist`.
+- **Still open:** KiCad embedded-symbol/library mismatch and simulation-model
+  ERC providers, bus/rule-area ERC, name-priority edge cases, excluded-marker
+  comments, reused-sheet instances and a user-editable pin conflict matrix.
+
+**Verified evidence:** covered by the workspace test suite; new tests cover
+physical connectivity ERC rules/drivers/pin conflicts, no-connect and naming /
+grid / ground rules, severity ignore/rewrite overrides, GUI persistence of
+severities and exclusions, label orientation undo/save/reopen, symbol
+inheritance and stock-library parsing, and KiCad E-format netlist export.
+
+### UI-22 — Hierarchy sheet management
+
+**Status: complete for the documented subset.**
+
+- Hierarchy row context menus offer Rename Sheet..., Move Up, Move Down and
+  Delete Sheet for child rows. Rename opens a sheet-name dialog and rejects
+  empty, control-character, oversized and duplicate sibling names. Delete asks
+  for confirmation, removes the child sheet and all descendants with their
+  components, falls back to a surviving parent or root sheet when needed and
+  keeps child files on disk. Move Up/Down clamp at the sibling ends and
+  normalize both the parent child list and saved sheet order.
+- `rename_sheet`, `delete_sheet` and `move_sheet` are atomic undoable document
+  edits. Renamed sheet names and sibling order round-trip through hierarchy
+  save/reopen.
+- **Still open:** sheet page-number editing, new top-level sheets, drag reorder,
+  page-number fields and reused sheet instances (name, file, position and size
+  editing landed in UI-23).
+
+**Verified evidence:** document tests cover rename validation, delete of nested
+subtrees with active-sheet fallback, sibling reorder clamping, undo/redo and
+save/reopen name/order round-trip; a headless GUI test covers the Rename Sheet
+and Delete Sheet dialog labels, confirmation state, notices and hierarchy moves.
+
+### UI-23 — Sheet properties and targeted sheet creation
+
+**Status: complete for the documented subset.**
+
+- Hierarchy child rows add Sheet Properties..., which opens a Sheet Properties
+  dialog with name, file, position X/Y and size W/H. `update_sheet_properties`
+  validates names and relative unique file names, snaps position to the active
+  grid, is one undoable edit and round-trips through save/reopen.
+- `create_sheet_under` creates a child under an explicit parent sheet. Add Child
+  Sheet in the Hierarchy pane now uses the clicked row as its parent instead of
+  always using the active sheet.
+- **Still open:** sheet page-number fields and leading-slash paths, file rename
+  of external files on disk page/title-block settings and reused-sheet
+  annotation/page tables (reused child files load as distinct instances since
+  UI-24).
+
+**Verified evidence:** a document test covers property validation, undo/redo,
+reopen and explicit-parent creation; the headless hierarchy GUI test covers the
+Sheet Properties dialog labels, apply/error handling and targeted Add Child.
+
+### UI-24 — Buses, sheet graphics and reused sheet instances
+
+**Status: complete for the documented subset.**
+
+- `core::sheet::Sheet` adds `buses`, `bus_entries` and `graphics` with serde
+  defaults. `Bus`, `BusEntry` and `SheetGraphic::{Polyline, Rectangle, Circle,
+  Arc, Text}` preserve source stroke/fill/effects and UUIDs.
+- Parser reads/writes `(bus ...)`, `(bus_entry ...)` and sheet `polyline`,
+  `rectangle`, `circle`, `arc` and `text`; text boxes, tables, images and
+  instance paths stay opaque-preserved. Saved files contain valid KiCad syntax
+  accepted by the installed `kicad-cli` netlist export.
+- Document APIs add continuous undoable bus chains (`begin_bus`/`bus_click`/
+  `finish_bus`), `place_bus_entry`, `place_sheet_text`, `place_sheet_polyline`,
+  `place_sheet_rectangle`, `place_sheet_circle` and `place_sheet_arc`. Studio
+  renders buses, bus entries and all five graphics, and wires the `B` Bus tool
+  and `T` Text tool with Properties input.
+- Reused sheet files load once per referenced file into distinct `Sheet`
+  entries. Repeated instances clone components, wires, buses, entries,
+  graphics, labels, junctions, no-connects and nested sheet ids with
+  deterministic UUIDv5 ids; true ancestor-path cycles are skipped with a
+  warning. Bundle and hierarchy save write each shared child file once and
+  `sheet_file_count` counts distinct files.
+- **Still open:** bus unfolding and member/net connectivity, bus labels in
+  connectivity/ERC, directive labels, rectangle/circle/arc/line GUI tools,
+  bus/graphic selection, editing and deletion, text-box/table/image objects and
+  KiCad per-instance symbol reference/page tables.
+
+**Verified evidence:** parser tests cover bus/entry/graphics parse-write-reopen
+and repeated-sheet load/save; GUI document and headless paint tests cover bus
+chains, graphic placement, undo/redo, round-trip and rendering without a window.
+
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
 **Partial groundwork implemented in UI-6/UI-7/UI-8/UI-10/UI-11:** parsed
@@ -793,13 +900,15 @@ correct netlist.
 
 ### M4 — Geometry-derived connectivity and integrated ERC
 
-**Status: partial; UI-14 delivered the core slice.** Deterministic connection
-points and net identity cover component pins, wires, junctions, labels, power
-symbols and sheet pins, with a netlist adapter, Net Navigator highlight, ERC
-window/markers/navigation and five connectivity rules. Full KiCad naming
-priority, buses, pin-conflict matrix rules, severity configuration and
-exclusions remain open. Child-sheet files and active-sheet editing landed in
-UI-14; reused-sheet instances and full sheet management remain open.
+**Status: partial; UI-14 delivered the core slice and UI-21 expanded ERC.**
+Deterministic connection points and net identity cover component pins, wires,
+junctions, labels, power symbols and sheet pins, with a netlist adapter, Net
+Navigator highlight, ERC window/markers/navigation and 25 KiCad-keyed rules
+including the 12×12 pin conflict matrix, driver rules, severity configuration
+and persistent exclusions. Remaining KiCad ERC providers, full net-name
+priority edge cases, buses and a user-editable conflict matrix remain open.
+Child-sheet files and active-sheet editing landed in UI-14; reused-sheet
+instances and full sheet management remain open.
 
 - Reuse the `schematic` engine for netlist, graph and rule evaluation; define a
   deliberate adapter between parsed canvas geometry and that API.

@@ -63,6 +63,9 @@ pub struct Symbol {
     /// Whether this symbol is a KiCad power symbol.
     #[serde(default)]
     pub power: bool,
+    /// Whether a power symbol is marked global (`(power global)`).
+    #[serde(default)]
+    pub power_global: bool,
 }
 
 impl Default for Symbol {
@@ -78,6 +81,7 @@ impl Default for Symbol {
             pin_name_offset: DEFAULT_PIN_NAME_OFFSET,
             properties: Vec::new(),
             power: false,
+            power_global: false,
         }
     }
 }
@@ -220,6 +224,9 @@ pub struct Pin {
     /// Zero-based occurrence in the source symbol, including duplicate numbers.
     #[serde(default)]
     pub source_ordinal: usize,
+    /// Alternate pin functions defined by the library symbol.
+    #[serde(default)]
+    pub alternates: Vec<PinAlternate>,
 }
 
 impl Default for Pin {
@@ -237,6 +244,7 @@ impl Default for Pin {
             graphic: PinGraphic::Line,
             visible: true,
             source_ordinal: 0,
+            alternates: Vec::new(),
         }
     }
 }
@@ -286,6 +294,14 @@ pub enum PinGraphic {
     Unsupported(String),
 }
 
+/// An alternate pin function with its own name and electrical type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinAlternate {
+    pub name: String,
+    #[serde(default)]
+    pub electrical_type: PinType,
+}
+
 /// Electrical type of a pin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PinType {
@@ -295,7 +311,10 @@ pub enum PinType {
     Output,
     Bidirectional,
     Passive,
+    /// KiCad `power_in` pin.
     Power,
+    /// KiCad `power_out` pin.
+    PowerOut,
     OpenCollector,
     OpenEmitter,
     TriState,

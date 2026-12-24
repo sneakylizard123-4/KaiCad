@@ -1,11 +1,11 @@
 //! Import and export for the supported subset of KiCad `.kicad_sch` files.
 //!
-//! KaiCad's schematic model covers placed components, wires, labels, junctions,
-//! no-connects and hierarchical sheet symbols. Everything else that KiCad
-//! stores in a schematic — library symbol graphics, bus objects, text, images,
-//! instance paths — is retained as opaque source data and re-emitted on export.
-//! That makes a compatibility round trip possible without pretending those
-//! constructs have engineering semantics inside KaiCad.
+//! KaiCad's schematic model covers placed components, wires, buses, bus
+//! entries, labels, junctions, no-connects, sheet symbols and basic sheet
+//! graphics. Constructs with no model field — text boxes, tables, images,
+//! rule areas and instance paths — are retained as opaque source data and
+//! re-emitted on export. Buses and graphics are display and round-trip data;
+//! KaiCad does not unfold bus members or run electrical rules on them yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,7 +16,8 @@ use core::component::{
     ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::sheet::{
-    Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire, WirePoint,
+    Bus, BusEntry, BusPoint, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet,
+    SheetGraphic, SheetPin, Wire, WirePoint,
 };
 use core::{Point, PreservedNode, SourceDocument, Symbol};
 use uuid::Uuid;
@@ -72,6 +73,11 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
                 components.push(component);
             }
             Some("wire") => root_sheet.wires.push(parse_wire(item, &mut warnings)?),
+            Some("bus") => root_sheet.buses.push(parse_bus(item, &mut warnings)?),
+            Some("bus_entry") => root_sheet.bus_entries.push(parse_bus_entry(item)?),
+            Some(head @ ("polyline" | "rectangle" | "circle" | "arc" | "text")) => {
+                root_sheet.graphics.push(parse_sheet_graphic(item, head)?);
+            }
             Some("junction") => root_sheet.junctions.push(parse_junction(item)?),
             Some("no_connect") => root_sheet.no_connects.push(parse_no_connect(item)?),
             Some(head @ ("label" | "global_label" | "hierarchical_label")) => {
@@ -149,6 +155,15 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
 
     for wire in &root.wires {
         write_wire(&mut output, wire);
+    }
+    for bus in &root.buses {
+        write_bus(&mut output, bus);
+    }
+    for entry in &root.bus_entries {
+        write_bus_entry(&mut output, entry);
+    }
+    for graphic in &root.graphics {
+        write_sheet_graphic(&mut output, graphic);
     }
     for junction in &root.junctions {
         write_junction(&mut output, junction);
@@ -229,13 +244,17 @@ pub fn save_schematic_hierarchy(
     let path = path.as_ref();
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     save_schematic(&sheet_document(data, None), path)?;
+    let mut written = BTreeSet::new();
     for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
         if sheet.file_name.is_empty() {
             continue;
         }
+        let child_path = base.join(&sheet.file_name);
+        if !written.insert(child_path.clone()) {
+            continue;
+        }
         let mut document = sheet_document(data, Some(sheet.id));
         document.sheets[0].parent = None;
-        let child_path = base.join(&sheet.file_name);
         save_schematic(&document, &child_path)?;
     }
     Ok(())
@@ -399,7 +418,11 @@ fn write_symbol_definition_body(
 ) -> Result<(), ParseError> {
     let _ = writeln!(output, "(symbol {}", quote(&symbol.name));
     if symbol.power {
-        output.push_str("  (power)\n");
+        if symbol.power_global {
+            output.push_str("  (power global)\n");
+        } else {
+            output.push_str("  (power)\n");
+        }
     }
     if !symbol.pin_numbers_visible {
         output.push_str("  (pin_numbers hide)\n");
@@ -519,6 +542,7 @@ fn write_symbol_pin(output: &mut String, pin: &core::Pin) {
         core::PinType::Bidirectional => "bidirectional",
         core::PinType::Passive => "passive",
         core::PinType::Power => "power_in",
+        core::PinType::PowerOut => "power_out",
         core::PinType::OpenCollector => "open_collector",
         core::PinType::OpenEmitter => "open_emitter",
         core::PinType::TriState => "tri_state",
@@ -823,7 +847,9 @@ fn property_hidden(item: &SExpr, effects: &[SExpr]) -> bool {
                 && effect.items().is_some_and(|items| {
                     items.get(1).and_then(SExpr::atom).is_none_or(|value| value != "no")
                 }))
-    }) || item.child("hide").is_some()
+    }) || item
+        .child("hide")
+        .is_some_and(|hide| hide.get(1).and_then(SExpr::atom).is_none_or(|value| value != "no"))
 }
 
 fn parse_properties(node: &SExpr) -> Vec<ComponentProperty> {
@@ -870,6 +896,208 @@ fn parse_wire(node: &SExpr, warnings: &mut Warnings) -> Result<Wire, ParseError>
         warnings.note("wire has no stroke; export will use KiCad's default");
     }
     Ok(Wire { id, points: wire_points, preserved: preserved_children(node, &["pts", "uuid"]) })
+}
+
+fn parse_bus(node: &SExpr, warnings: &mut Warnings) -> Result<Bus, ParseError> {
+    let points = node
+        .child("pts")
+        .ok_or_else(|| ParseError::Syntax("bus is missing its points".to_string()))?;
+    let mut bus_points = Vec::new();
+    for point in points.iter().skip(1) {
+        if point.head() != Some("xy") {
+            continue;
+        }
+        let values = point.items().unwrap_or_default();
+        bus_points.push(BusPoint {
+            x: number_at(values, 1, "bus x")?,
+            y: number_at(values, 2, "bus y")?,
+        });
+    }
+    if bus_points.len() < 2 {
+        return Err(ParseError::Unsupported("bus has fewer than two points".to_string()));
+    }
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        let mut seed = String::from("kicad-schematic-bus");
+        for point in &bus_points {
+            let _ = write!(seed, "|{}|{}", point.x, point.y);
+        }
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes())
+    });
+    if node.child("stroke").is_none() {
+        warnings.note("bus has no stroke; export will use KiCad's default");
+    }
+    Ok(Bus { id, points: bus_points, preserved: preserved_children(node, &["pts", "uuid"]) })
+}
+
+fn parse_bus_entry(node: &SExpr) -> Result<BusEntry, ParseError> {
+    let (position, _) = parse_at(node)?;
+    let size_items = node
+        .child("size")
+        .ok_or_else(|| ParseError::Syntax("bus entry is missing its size".to_string()))?;
+    let size = Point::new(
+        number_at(size_items, 1, "bus entry width")?,
+        number_at(size_items, 2, "bus entry height")?,
+    );
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!(
+                "kicad-schematic-bus-entry|{}|{}|{}|{}",
+                position.x, position.y, size.x, size.y
+            )
+            .as_bytes(),
+        )
+    });
+    Ok(BusEntry {
+        id,
+        position,
+        size,
+        preserved: preserved_children(node, &["at", "size", "uuid"]),
+    })
+}
+
+fn parse_graphic_style(node: &SExpr) -> (f64, bool) {
+    let width = node
+        .child("stroke")
+        .and_then(|stroke| stroke.iter().skip(1).find(|item| item.head() == Some("width")))
+        .and_then(SExpr::items)
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0);
+    let fill = node
+        .child("fill")
+        .and_then(|fill| fill.iter().skip(1).find(|item| item.head() == Some("type")))
+        .and_then(SExpr::items)
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .is_some_and(|kind| matches!(kind, "outline" | "background" | "color"));
+    (width, fill)
+}
+
+fn parse_graphic_points(node: &SExpr, field: &str) -> Result<Vec<Point>, ParseError> {
+    let points = node
+        .child("pts")
+        .ok_or_else(|| ParseError::Syntax(format!("graphic is missing '{field}'")))?;
+    let mut output = Vec::new();
+    for point in points.iter().skip(1) {
+        if point.head() != Some("xy") {
+            continue;
+        }
+        let values = point.items().unwrap_or_default();
+        output.push(Point::new(
+            number_at(values, 1, "graphic x")?,
+            number_at(values, 2, "graphic y")?,
+        ));
+    }
+    Ok(output)
+}
+
+fn parse_graphic_point(node: &SExpr, field: &str) -> Result<Point, ParseError> {
+    let items = node
+        .child(field)
+        .ok_or_else(|| ParseError::Syntax(format!("graphic is missing its {field}")))?;
+    Ok(Point::new(number_at(items, 1, "graphic x")?, number_at(items, 2, "graphic y")?))
+}
+
+fn parse_sheet_graphic(node: &SExpr, head: &str) -> Result<SheetGraphic, ParseError> {
+    let (width, fill) = parse_graphic_style(node);
+    let by_position = |seed: String| {
+        parse_uuid(node).unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes()))
+    };
+    match head {
+        "polyline" => {
+            let points = parse_graphic_points(node, "pts")?;
+            if points.len() < 2 {
+                return Err(ParseError::Unsupported(
+                    "polyline has fewer than two points".to_string(),
+                ));
+            }
+            let seed = format!("kicad-schematic-polyline|{}", node.to_source());
+            Ok(SheetGraphic::Polyline {
+                id: by_position(seed),
+                points,
+                width,
+                fill,
+                preserved: preserved_children(node, &["pts", "uuid"]),
+            })
+        }
+        "rectangle" => {
+            let start = parse_graphic_point(node, "start")?;
+            let end = parse_graphic_point(node, "end")?;
+            let seed = format!("kicad-schematic-rectangle|{}", node.to_source());
+            Ok(SheetGraphic::Rectangle {
+                id: by_position(seed),
+                start,
+                end,
+                width,
+                fill,
+                preserved: preserved_children(node, &["start", "end", "uuid"]),
+            })
+        }
+        "circle" => {
+            let center = parse_graphic_point(node, "center")?;
+            let radius_items = node
+                .child("radius")
+                .ok_or_else(|| ParseError::Syntax("circle is missing its radius".to_string()))?;
+            let radius = number_at(radius_items, 1, "circle radius")?;
+            if radius <= 0.0 {
+                return Err(ParseError::Unsupported("circle radius must be positive".to_string()));
+            }
+            let seed = format!("kicad-schematic-circle|{}", node.to_source());
+            Ok(SheetGraphic::Circle {
+                id: by_position(seed),
+                center,
+                radius,
+                width,
+                fill,
+                preserved: preserved_children(node, &["center", "radius", "uuid"]),
+            })
+        }
+        "arc" => {
+            let start = parse_graphic_point(node, "start")?;
+            let mid = parse_graphic_point(node, "mid")?;
+            let end = parse_graphic_point(node, "end")?;
+            let seed = format!("kicad-schematic-arc|{}", node.to_source());
+            Ok(SheetGraphic::Arc {
+                id: by_position(seed),
+                start,
+                mid,
+                end,
+                width,
+                fill,
+                preserved: preserved_children(node, &["start", "mid", "end", "uuid"]),
+            })
+        }
+        "text" => {
+            let items = node.items().unwrap_or_default();
+            let text = items.get(1).and_then(SExpr::atom).unwrap_or_default().to_string();
+            let (position, rotation) = parse_at(node)?;
+            let font_size = node
+                .child("effects")
+                .and_then(|effects| effects.iter().find(|item| item.head() == Some("font")))
+                .and_then(SExpr::items)
+                .and_then(|font| font.iter().find(|item| item.head() == Some("size")))
+                .and_then(SExpr::items)
+                .and_then(|size| size.get(1))
+                .and_then(SExpr::atom)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(1.27);
+            let seed =
+                format!("kicad-schematic-text|{text}|{}|{}|{rotation}", position.x, position.y);
+            Ok(SheetGraphic::Text {
+                id: by_position(seed),
+                text,
+                position,
+                rotation,
+                font_size,
+                preserved: preserved_children(node, &["at", "uuid"]),
+            })
+        }
+        other => Err(ParseError::Unsupported(format!("unsupported sheet graphic '{other}'"))),
+    }
 }
 
 fn parse_junction(node: &SExpr) -> Result<Junction, ParseError> {
@@ -1138,57 +1366,119 @@ fn merge_component_property_source(
     let Some(placement) = placement else {
         return;
     };
-    if let Some(at) = items.iter_mut().find(|item| item.head() == Some("at"))
-        && let SExpr::List(at_items) = at
-        && at_items.len() >= 3
-    {
-        let current_x = at_items[1].atom().and_then(|value| value.parse::<f64>().ok());
-        let current_y = at_items[2].atom().and_then(|value| value.parse::<f64>().ok());
-        if current_x != Some(placement.position.x) {
-            at_items[1] = SExpr::Atom(number(placement.position.x));
-        }
-        if current_y != Some(placement.position.y) {
-            at_items[2] = SExpr::Atom(number(placement.position.y));
-        }
-        if at_items.len() > 3 {
-            let current_rotation = at_items[3].atom().and_then(|value| value.parse::<f64>().ok());
-            if current_rotation != Some(placement.rotation) {
+    let had_top_level_hide = items.iter().any(|item| item.head() == Some("hide"));
+    items.retain(|item| item.head() != Some("hide"));
+    match items.iter_mut().find(|item| item.head() == Some("at")) {
+        Some(SExpr::List(at_items)) => {
+            while at_items.len() < 4 {
+                at_items.push(SExpr::Atom("0".to_string()));
+            }
+            if at_items[1].atom().and_then(|value| value.parse::<f64>().ok())
+                != Some(placement.position.x)
+            {
+                at_items[1] = SExpr::Atom(number(placement.position.x));
+            }
+            if at_items[2].atom().and_then(|value| value.parse::<f64>().ok())
+                != Some(placement.position.y)
+            {
+                at_items[2] = SExpr::Atom(number(placement.position.y));
+            }
+            if at_items[3].atom().and_then(|value| value.parse::<f64>().ok())
+                != Some(placement.rotation)
+            {
                 at_items[3] = SExpr::Atom(number(placement.rotation));
             }
         }
+        _ => items.push(SExpr::List(vec![
+            SExpr::Atom("at".to_string()),
+            SExpr::Atom(number(placement.position.x)),
+            SExpr::Atom(number(placement.position.y)),
+            SExpr::Atom(number(placement.rotation)),
+        ])),
     }
-    set_property_effects_visibility(items, placement.visible);
-}
-
-/// Add or remove KiCad's `hide` marker on a property effects list.
-fn set_property_effects_visibility(items: &mut Vec<SExpr>, visible: bool) {
-    let effects_index = items.iter().position(|item| item.head() == Some("effects"));
-    let effects_index = match effects_index {
+    let effects_index = match items.iter().position(|item| item.head() == Some("effects")) {
         Some(index) => index,
-        None if visible => return,
         None => {
-            items.push(SExpr::List(vec![
-                SExpr::Atom("effects".to_string()),
-                SExpr::List(vec![
-                    SExpr::Atom("font".to_string()),
-                    SExpr::List(vec![
-                        SExpr::Atom("size".to_string()),
-                        SExpr::Atom(number(DEFAULT_PROPERTY_FONT_SIZE)),
-                        SExpr::Atom(number(DEFAULT_PROPERTY_FONT_SIZE)),
-                    ]),
-                ]),
-            ]));
+            items.push(SExpr::List(vec![SExpr::Atom("effects".to_string())]));
             items.len() - 1
         }
     };
     let SExpr::List(effects) = &mut items[effects_index] else {
         return;
     };
-    let has_hide = effects.iter().any(|item| item.atom() == Some("hide"));
-    if visible {
-        effects.retain(|item| item.atom() != Some("hide") && item.head() != Some("hide"));
-    } else if !has_hide {
-        effects.push(SExpr::Atom("hide".to_string()));
+    set_effects_font_size(effects, placement.font_size);
+    let mut justify = Vec::new();
+    if placement.justify_left {
+        justify.push("left");
+    }
+    if placement.justify_right {
+        justify.push("right");
+    }
+    if placement.justify_top {
+        justify.push("top");
+    }
+    if placement.justify_bottom {
+        justify.push("bottom");
+    }
+    set_effects_justify(effects, &justify);
+    effects.retain(|item| item.atom() != Some("hide") && item.head() != Some("hide"));
+    if !placement.visible {
+        if had_top_level_hide {
+            items.push(SExpr::List(vec![
+                SExpr::Atom("hide".to_string()),
+                SExpr::Atom("yes".to_string()),
+            ]));
+        } else {
+            effects.push(SExpr::Atom("hide".to_string()));
+        }
+    }
+}
+
+/// Ensure a font size in an `(effects ...)` item list.
+fn set_effects_font_size(effects: &mut Vec<SExpr>, font_size: f64) {
+    let font_index = match effects.iter().position(|item| item.head() == Some("font")) {
+        Some(index) => index,
+        None => {
+            effects.push(SExpr::List(vec![SExpr::Atom("font".to_string())]));
+            effects.len() - 1
+        }
+    };
+    let SExpr::List(font) = &mut effects[font_index] else {
+        return;
+    };
+    match font.iter_mut().find(|item| item.head() == Some("size")) {
+        Some(SExpr::List(size)) => {
+            while size.len() < 3 {
+                size.push(SExpr::Atom(number(font_size)));
+            }
+            size[1] = SExpr::Atom(number(font_size));
+            size[2] = SExpr::Atom(number(font_size));
+        }
+        _ => font.push(SExpr::List(vec![
+            SExpr::Atom("size".to_string()),
+            SExpr::Atom(number(font_size)),
+            SExpr::Atom(number(font_size)),
+        ])),
+    }
+}
+
+/// Replace the justification tokens in an `(effects ...)` item list.
+fn set_effects_justify(effects: &mut Vec<SExpr>, tokens: &[&str]) {
+    let index = effects.iter().position(|item| item.head() == Some("justify"));
+    if tokens.is_empty() {
+        if let Some(index) = index {
+            effects.remove(index);
+        }
+        return;
+    }
+    let justify = SExpr::List(
+        std::iter::once(SExpr::Atom("justify".to_string()))
+            .chain(tokens.iter().map(|token| SExpr::Atom((*token).to_string())))
+            .collect(),
+    );
+    match index {
+        Some(index) => effects[index] = justify,
+        None => effects.push(justify),
     }
 }
 
@@ -1325,6 +1615,130 @@ fn write_wire(output: &mut String, wire: &Wire) {
     output.push_str(")\n");
 }
 
+fn write_preserved_children(output: &mut String, nodes: &[PreservedNode], skip: &[&str]) {
+    for node in nodes {
+        if !skip.contains(&node.head.as_str()) {
+            output.push(' ');
+            output.push_str(&node.source);
+        }
+    }
+}
+
+fn write_bus(output: &mut String, bus: &Bus) {
+    let _ = write!(output, "  (bus (pts");
+    for point in &bus.points {
+        let _ = write!(output, " (xy {} {})", number(point.x), number(point.y));
+    }
+    output.push(')');
+    write_preserved_children(output, &bus.preserved, &["pts", "uuid"]);
+    let _ = write!(output, " (uuid {})", quote(&bus.id.to_string()));
+    output.push_str(")\n");
+}
+
+fn write_bus_entry(output: &mut String, entry: &BusEntry) {
+    let _ = write!(
+        output,
+        "  (bus_entry (at {} {}) (size {} {})",
+        number(entry.position.x),
+        number(entry.position.y),
+        number(entry.size.x),
+        number(entry.size.y)
+    );
+    write_preserved_children(output, &entry.preserved, &["at", "size", "uuid"]);
+    let _ = write!(output, " (uuid {})", quote(&entry.id.to_string()));
+    output.push_str(")\n");
+}
+
+fn write_graphic_style(output: &mut String, width: f64, fill: bool, preserved: &[PreservedNode]) {
+    if !has_head(preserved, "stroke") {
+        let _ = write!(output, " (stroke (width {}) (type default))", number(width.max(0.0)));
+    }
+    if !has_head(preserved, "fill") {
+        let fill_type = if fill { "outline" } else { "none" };
+        let _ = write!(output, " (fill (type {fill_type}))");
+    }
+}
+
+fn write_sheet_graphic(output: &mut String, graphic: &SheetGraphic) {
+    match graphic {
+        SheetGraphic::Polyline { points, width, fill, preserved, .. } => {
+            let _ = write!(output, "  (polyline (pts");
+            for point in points {
+                let _ = write!(output, " (xy {} {})", number(point.x), number(point.y));
+            }
+            output.push(')');
+            write_graphic_style(output, *width, *fill, preserved);
+            write_preserved_children(output, preserved, &["pts", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+        SheetGraphic::Rectangle { start, end, width, fill, preserved, .. } => {
+            let _ = write!(
+                output,
+                "  (rectangle (start {} {}) (end {} {})",
+                number(start.x),
+                number(start.y),
+                number(end.x),
+                number(end.y)
+            );
+            write_graphic_style(output, *width, *fill, preserved);
+            write_preserved_children(output, preserved, &["start", "end", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+        SheetGraphic::Circle { center, radius, width, fill, preserved, .. } => {
+            let _ = write!(
+                output,
+                "  (circle (center {} {}) (radius {})",
+                number(center.x),
+                number(center.y),
+                number(*radius)
+            );
+            write_graphic_style(output, *width, *fill, preserved);
+            write_preserved_children(output, preserved, &["center", "radius", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+        SheetGraphic::Arc { start, mid, end, width, fill, preserved, .. } => {
+            let _ = write!(
+                output,
+                "  (arc (start {} {}) (mid {} {}) (end {} {})",
+                number(start.x),
+                number(start.y),
+                number(mid.x),
+                number(mid.y),
+                number(end.x),
+                number(end.y)
+            );
+            write_graphic_style(output, *width, *fill, preserved);
+            write_preserved_children(output, preserved, &["start", "mid", "end", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+        SheetGraphic::Text { text, position, rotation, font_size, preserved, .. } => {
+            let _ = write!(
+                output,
+                "  (text {} (at {} {} {})",
+                quote(text),
+                number(position.x),
+                number(position.y),
+                number(*rotation)
+            );
+            if !has_head(preserved, "effects") {
+                let _ = write!(output, " (effects (font (size {0} {0})))", number(*font_size));
+            }
+            write_preserved_children(output, preserved, &["at", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+    }
+}
+
 fn write_junction(output: &mut String, junction: &Junction) {
     let _ = write!(
         output,
@@ -1390,6 +1804,7 @@ fn pin_type_keyword(pin_type: core::PinType) -> &'static str {
         core::PinType::Bidirectional => "bidirectional",
         core::PinType::Passive => "passive",
         core::PinType::Power => "power_in",
+        core::PinType::PowerOut => "power_out",
         core::PinType::OpenCollector => "open_collector",
         core::PinType::OpenEmitter => "open_emitter",
         core::PinType::TriState => "tri_state",
@@ -1414,25 +1829,86 @@ fn write_sheet(output: &mut String, sheet: &Sheet) {
         }
         write_node(output, &node.source, 4);
     }
+    let mut wrote_name = false;
+    let mut wrote_file = false;
     for node in &sheet.preserved {
-        if node.head == "property"
-            && !node.source.contains("\"Sheetname\"")
-            && !node.source.contains("\"Sheetfile\"")
-        {
-            write_node(output, &node.source, 4);
+        if node.head != "property" {
+            continue;
         }
+        let mut expression = match parse_document(&node.source) {
+            Ok(expression) => expression,
+            Err(_) => {
+                write_node(output, &node.source, 4);
+                continue;
+            }
+        };
+        let name = expression
+            .items()
+            .and_then(|items| items.get(1))
+            .and_then(SExpr::atom)
+            .map(str::to_string);
+        match name.as_deref() {
+            Some("Sheetname") => {
+                set_property_value(&mut expression, &sheet.name);
+                wrote_name = true;
+            }
+            Some("Sheetfile") => {
+                set_property_value(&mut expression, &sheet.file_name);
+                wrote_file = true;
+            }
+            _ => {}
+        }
+        write_node(output, &expression.to_source(), 4);
     }
-    let _ = writeln!(
-        output,
-        "    (property \"Sheetname\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
-        quote(&sheet.name)
-    );
-    let _ = writeln!(
-        output,
-        "    (property \"Sheetfile\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
-        quote(&sheet.file_name)
-    );
-    for pin in &sheet.pins {
+    if !wrote_name {
+        let _ = writeln!(
+            output,
+            "    (property \"Sheetname\" {} (at {} {} 0) (effects (font (size 1.27 1.27)) (justify left bottom)))",
+            quote(&sheet.name),
+            number(sheet.position.x),
+            number(sheet.position.y - 0.762)
+        );
+    }
+    if !wrote_file {
+        let _ = writeln!(
+            output,
+            "    (property \"Sheetfile\" {} (at {} {} 0) (effects (font (size 1.27 1.27)) (justify left top)))",
+            quote(&sheet.file_name),
+            number(sheet.position.x),
+            number(sheet.position.y + sheet.size.y + 0.762)
+        );
+    }
+    let mut emitted_pins = vec![false; sheet.pins.len()];
+    for node in &sheet.preserved {
+        if node.head != "pin" {
+            continue;
+        }
+        let mut expression = match parse_document(&node.source) {
+            Ok(expression) => expression,
+            Err(_) => continue,
+        };
+        let pin_id = expression
+            .child("uuid")
+            .and_then(|uuid| uuid.get(1))
+            .and_then(SExpr::atom)
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let Some(index) = sheet
+            .pins
+            .iter()
+            .enumerate()
+            .find(|(index, pin)| !emitted_pins[*index] && Some(pin.id) == pin_id)
+            .map(|(index, _)| index)
+        else {
+            continue;
+        };
+        merge_sheet_pin_source(&mut expression, &sheet.pins[index]);
+        emitted_pins[index] = true;
+        write_node(output, &expression.to_source(), 4);
+    }
+    for (index, pin) in sheet.pins.iter().enumerate() {
+        if emitted_pins[index] {
+            continue;
+        }
         let mut justify = String::new();
         if pin.justify_left {
             justify.push_str(" left");
@@ -1459,6 +1935,69 @@ fn write_sheet(output: &mut String, sheet: &Sheet) {
     }
     let _ = writeln!(output, "    (uuid {})", quote(&sheet.id.to_string()));
     output.push_str("  )\n");
+}
+
+fn set_property_value(expression: &mut SExpr, value: &str) {
+    if let SExpr::List(items) = expression {
+        while items.len() < 3 {
+            items.push(SExpr::Quoted(String::new()));
+        }
+        items[2] = SExpr::Quoted(value.to_string());
+    }
+}
+
+fn merge_sheet_pin_source(expression: &mut SExpr, pin: &SheetPin) {
+    let SExpr::List(items) = expression else {
+        return;
+    };
+    while items.len() < 3 {
+        items.push(SExpr::Quoted(String::new()));
+    }
+    items[1] = SExpr::Quoted(pin.name.clone());
+    items[2] = SExpr::Atom(pin_type_keyword(pin.electrical_type).to_string());
+    match items.iter_mut().find(|item| item.head() == Some("at")) {
+        Some(SExpr::List(at_items)) => {
+            while at_items.len() < 4 {
+                at_items.push(SExpr::Atom("0".to_string()));
+            }
+            at_items[1] = SExpr::Atom(number(pin.position.x));
+            at_items[2] = SExpr::Atom(number(pin.position.y));
+            at_items[3] = SExpr::Atom(number(pin.rotation));
+        }
+        _ => items.push(SExpr::List(vec![
+            SExpr::Atom("at".to_string()),
+            SExpr::Atom(number(pin.position.x)),
+            SExpr::Atom(number(pin.position.y)),
+            SExpr::Atom(number(pin.rotation)),
+        ])),
+    }
+    let effects_index = match items.iter().position(|item| item.head() == Some("effects")) {
+        Some(index) => index,
+        None => {
+            items.push(SExpr::List(vec![SExpr::Atom("effects".to_string())]));
+            items.len() - 1
+        }
+    };
+    if let SExpr::List(effects) = &mut items[effects_index] {
+        set_effects_font_size(effects, pin.font_size);
+        let mut justify = Vec::new();
+        if pin.justify_left {
+            justify.push("left");
+        }
+        if pin.justify_right {
+            justify.push("right");
+        }
+        let existing_vertical: Vec<String> = effects
+            .iter()
+            .flat_map(|item| item.items().into_iter().flatten().skip(1))
+            .filter_map(SExpr::atom)
+            .filter(|token| matches!(*token, "top" | "bottom"))
+            .map(str::to_string)
+            .collect();
+        let mut tokens: Vec<&str> = justify;
+        tokens.extend(existing_vertical.iter().map(String::as_str));
+        set_effects_justify(effects, &tokens);
+    }
 }
 
 fn write_sheet_instances(output: &mut String, data: &core::project::SchematicData) {
@@ -1657,7 +2196,54 @@ mod tests {
             pin.id,
             uuid::Uuid::parse_str("00000000-0000-0000-0000-00000000000b").expect("pin uuid")
         );
-        assert!(imported.warnings.iter().any(|warning| warning.contains("text")));
+        assert_eq!(data.sheets[0].graphics.len(), 1);
+        assert!(matches!(
+            &data.sheets[0].graphics[0],
+            core::sheet::SheetGraphic::Text { text, .. } if text == "note"
+        ));
+    }
+
+    #[test]
+    fn buses_entries_and_sheet_graphics_round_trip() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000101")
+  (lib_symbols)
+  (bus (pts (xy 10 10) (xy 40 10) (xy 40 30)) (stroke (width 0) (type default) (color 0 0 0 5)) (uuid "00000000-0000-0000-0000-000000000102"))
+  (bus_entry (at 15 10) (size 2.54 -2.54) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000103"))
+  (polyline (pts (xy 1 1) (xy 3 2) (xy 5 1)) (stroke (width 0.3) (type default) (color 255 0 0 1)) (fill (type none)) (uuid "00000000-0000-0000-0000-000000000104"))
+  (rectangle (start 60 20) (end 70 30) (stroke (width 0.2) (type dash)) (fill (type background)) (uuid "00000000-0000-0000-0000-000000000105"))
+  (circle (center 80 20) (radius 4) (stroke (width 0)) (fill (type outline)) (uuid "00000000-0000-0000-0000-000000000106"))
+  (arc (start 90 10) (mid 94 14) (end 90 18) (stroke (width 0)) (fill (type none)) (uuid "00000000-0000-0000-0000-000000000107"))
+  (text "Hello bus" (exclude_from_sim no) (at 12 30 90) (effects (font (size 2 2)) (justify left)) (uuid "00000000-0000-0000-0000-000000000108"))
+  (text_box "opaque" (at 0 0 0) (size 10 10) (uuid "00000000-0000-0000-0000-000000000109"))
+)"#;
+        let imported = parse_schematic(fixture).expect("fixture parses");
+        let sheet = &imported.data.sheets[0];
+        assert_eq!(sheet.buses.len(), 1);
+        assert_eq!(sheet.buses[0].points.len(), 3);
+        assert_eq!(sheet.bus_entries.len(), 1);
+        assert_eq!(sheet.bus_entries[0].end(), core::Point::new(17.54, 7.46));
+        assert_eq!(sheet.graphics.len(), 5);
+        assert!(imported.warnings.iter().any(|warning| warning.contains("text_box")));
+
+        let exported = write_schematic(&imported.data).expect("export");
+        assert!(exported.contains(" (bus (pts"));
+        assert!(exported.contains(" (bus_entry (at 15 10) (size 2.54 -2.54)"));
+        assert!(exported.contains("(polyline (pts (xy 1 1) (xy 3 2) (xy 5 1))"));
+        assert!(exported.contains("color 255 0 0 1"));
+        assert!(exported.contains("(rectangle (start 60 20) (end 70 30)"));
+        assert!(exported.contains("(circle (center 80 20) (radius 4)"));
+        assert!(exported.contains("(arc (start 90 10) (mid 94 14) (end 90 18)"));
+        assert!(exported.contains("(text \"Hello bus\" (at 12 30 90)"));
+        assert!(exported.contains("(justify left)"));
+        assert!(exported.contains("(text_box \"opaque\""));
+        let reopened = parse_schematic(&exported).expect("reopen");
+        let reopened_sheet = &reopened.data.sheets[0];
+        assert_eq!(reopened_sheet.buses.len(), 1);
+        assert_eq!(reopened_sheet.buses[0].id, sheet.buses[0].id);
+        assert_eq!(reopened_sheet.bus_entries[0].size, sheet.bus_entries[0].size);
+        assert_eq!(reopened_sheet.graphics.len(), 5);
+        assert_eq!(reopened_sheet.graphics[4].id(), sheet.graphics[4].id());
     }
 
     #[test]
@@ -1816,5 +2402,93 @@ mod tests {
     #[test]
     fn unwritten_parentheses_are_rejected() {
         assert!(parse_schematic("(kicad_sch (symbol").is_err());
+    }
+
+    #[test]
+    fn property_font_justify_and_visibility_edits_round_trip() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (lib_symbols)
+  (symbol (lib_id "Device:R") (at 50.8 54.61 0) (unit 1)
+    (property "Reference" "R1" (at 52.832 53.34 0)
+      (effects (font (size 1.27 1.27)) (justify left)))
+    (property "Value" "10k" (at 52.832 55.88 0) (hide yes)
+      (effects (font (size 1.27 1.27))))
+    (uuid "00000000-0000-0000-0000-000000000002"))
+  (sheet_instances (path "/" (page "1")))
+)"#;
+        let mut data = parse_schematic(fixture).expect("fixture parses").data;
+        let component = &mut data.components[0];
+        for placement in &mut component.property_placements {
+            if placement.name == "Reference" {
+                placement.font_size = 2.5;
+                placement.justify_left = false;
+                placement.justify_right = true;
+                placement.visible = false;
+            }
+            if placement.name == "Value" {
+                placement.visible = true;
+            }
+        }
+
+        let document = write_schematic(&data).expect("schematic writes");
+        assert!(document.contains("(size 2.5 2.5)"), "{document}");
+        assert!(document.contains("(justify right) hide"), "{document}");
+        let restored = parse_schematic(&document).expect("written schematic parses").data;
+        let placements = &restored.components[0].property_placements;
+        let reference = placements.iter().find(|p| p.name == "Reference").expect("Reference");
+        assert_eq!(reference.font_size, 2.5);
+        assert!(reference.justify_right && !reference.justify_left);
+        assert!(!reference.visible);
+        let value = placements.iter().find(|p| p.name == "Value").expect("Value");
+        assert!(value.visible);
+        assert!(
+            !document.contains("(property \"Value\" \"10k\" (at 52.832 55.88 0) (hide yes)"),
+            "{document}"
+        );
+    }
+
+    #[test]
+    fn sheet_property_placement_effects_and_pin_source_round_trip() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (lib_symbols)
+  (sheet (at 100 100) (size 20 10)
+    (stroke (width 0.1524) (type solid)) (fill (color 0 0 0 0.0000))
+    (property "Sheetname" "Sub" (at 100 99.4322 0)
+      (effects (font (size 1.27 1.27)) (justify left bottom)))
+    (property "Sheetfile" "child.kicad_sch" (at 100 110.5418 0)
+      (effects (font (size 1.27 1.27)) (justify left top)))
+    (pin "EN" input (at 120 102.54 0)
+      (effects (font (size 1.27 1.27)) (justify right bottom))
+      (uuid "00000000-0000-0000-0000-00000000000b"))
+    (uuid "00000000-0000-0000-0000-000000000009"))
+  (sheet_instances (path "/" (page "1")))
+)"#;
+        let mut data = parse_schematic(fixture).expect("fixture parses").data;
+        data.sheets[1].name = "Renamed".to_string();
+        data.sheets[1].file_name = "renamed.kicad_sch".to_string();
+        data.sheets[1].pins[0].name = "GATE".to_string();
+        data.sheets[1].pins[0].font_size = 2.0;
+        data.sheets[1].pins[0].justify_left = true;
+        data.sheets[1].pins[0].justify_right = false;
+
+        let document = write_schematic(&data).expect("schematic writes");
+        assert!(document.contains("(at 100 99.4322 0)"), "{document}");
+        assert!(document.contains("(at 100 110.5418 0)"), "{document}");
+        assert!(document.contains("(justify left bottom)"), "{document}");
+        assert!(document.contains("(justify left top)"), "{document}");
+        assert!(document.contains("(property \"Sheetname\" \"Renamed\""), "{document}");
+        assert!(document.contains("(property \"Sheetfile\" \"renamed.kicad_sch\""), "{document}");
+        assert!(document.contains("(pin \"GATE\" input (at 120 102.54 0) (effects (font (size 2 2)) (justify left bottom))"), "{document}");
+
+        let restored = parse_schematic(&document).expect("written schematic parses").data;
+        let sheet = &restored.sheets[1];
+        assert_eq!(sheet.name, "Renamed");
+        assert_eq!(sheet.file_name, "renamed.kicad_sch");
+        assert_eq!(sheet.pins[0].name, "GATE");
+        assert_eq!(sheet.pins[0].font_size, 2.0);
+        assert!(sheet.pins[0].justify_left);
+        assert!(!sheet.pins[0].justify_right);
     }
 }

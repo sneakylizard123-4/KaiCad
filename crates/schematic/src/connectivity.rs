@@ -10,12 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use core::Point;
 use core::component::Component;
 use core::project::SchematicData;
-use core::sheet::{LabelType, Sheet};
+use core::sheet::{Label, LabelType, Sheet};
 use core::symbol::{Pin, PinType, Symbol};
 use uuid::Uuid;
 
 use crate::erc::ViolationSeverity;
-use crate::netlist::{Netlist, generate_netlist};
+use crate::netlist::{Netlist, escape_token, generate_netlist};
 
 /// Quantization used to compare schematic coordinates.
 const GRID_SCALE: f64 = 10_000.0;
@@ -118,6 +118,60 @@ pub struct ConnectivityErcResult {
     pub violations: Vec<ConnectivityViolation>,
 }
 
+/// Rule IDs emitted by [`run_connectivity_erc`] with their default severities.
+pub const CONNECTIVITY_ERC_RULES: &[(&str, ViolationSeverity)] = &[
+    ("pin_not_connected", ViolationSeverity::Error),
+    ("pin_not_driven", ViolationSeverity::Error),
+    ("power_pin_not_driven", ViolationSeverity::Error),
+    ("pin_to_pin", ViolationSeverity::Error),
+    ("no_connect_connected", ViolationSeverity::Warning),
+    ("no_connect_dangling", ViolationSeverity::Warning),
+    ("multiple_net_names", ViolationSeverity::Warning),
+    ("isolated_pin_label", ViolationSeverity::Warning),
+    ("label_dangling", ViolationSeverity::Error),
+    ("label_multiple_wires", ViolationSeverity::Warning),
+    ("unconnected_wire_endpoint", ViolationSeverity::Warning),
+    ("unannotated", ViolationSeverity::Error),
+    ("duplicate_reference", ViolationSeverity::Error),
+    ("duplicate_sheet_names", ViolationSeverity::Error),
+    ("empty_label_name", ViolationSeverity::Error),
+    ("empty_power_value", ViolationSeverity::Error),
+    ("field_name_whitespace", ViolationSeverity::Warning),
+    ("wired_implicit_power", ViolationSeverity::Warning),
+    ("endpoint_off_grid", ViolationSeverity::Warning),
+    ("ground_pin_not_ground", ViolationSeverity::Warning),
+    ("similar_labels", ViolationSeverity::Warning),
+    ("similar_power", ViolationSeverity::Warning),
+    ("similar_label_and_power", ViolationSeverity::Warning),
+    ("same_local_global_label", ViolationSeverity::Warning),
+    ("same_local_global_power", ViolationSeverity::Warning),
+];
+
+/// Apply per-rule severity overrides to a connectivity ERC result.
+///
+/// A `None` override ignores the rule and removes its findings. `Some` replaces
+/// the finding severity. The violation order stays deterministic.
+pub fn apply_erc_severity_overrides(
+    mut result: ConnectivityErcResult,
+    overrides: &BTreeMap<String, Option<ViolationSeverity>>,
+) -> ConnectivityErcResult {
+    if overrides.is_empty() {
+        return result;
+    }
+    result.violations.retain_mut(|violation| match overrides.get(&violation.rule_id) {
+        Some(None) => false,
+        Some(Some(severity)) => {
+            violation.severity = *severity;
+            true
+        }
+        None => true,
+    });
+    result.valid = !result.violations.iter().any(|violation| {
+        matches!(violation.severity, ViolationSeverity::Error | ViolationSeverity::Critical)
+    });
+    result
+}
+
 #[derive(Debug)]
 struct UnionFind {
     parent: Vec<usize>,
@@ -170,7 +224,14 @@ struct Builder<'a> {
     pins: Vec<(usize, NetPin)>,
     component_sheet: BTreeMap<Uuid, Uuid>,
     power_names: BTreeMap<usize, BTreeSet<String>>,
+    sheet_paths: BTreeMap<Uuid, String>,
 }
+
+/// Net-name precedence: lower values win, as in KiCad.
+const PRIORITY_POWER: u8 = 0;
+const PRIORITY_GLOBAL: u8 = 1;
+const PRIORITY_HIERARCHICAL: u8 = 2;
+const PRIORITY_LOCAL: u8 = 3;
 
 impl<'a> Builder<'a> {
     fn new(data: &'a SchematicData) -> Self {
@@ -182,6 +243,7 @@ impl<'a> Builder<'a> {
             pins: Vec::new(),
             component_sheet: BTreeMap::new(),
             power_names: BTreeMap::new(),
+            sheet_paths: BTreeMap::new(),
         }
     }
 
@@ -219,6 +281,30 @@ impl<'a> Builder<'a> {
         }
 
         let sheets = self.data.sheets.clone();
+        let mut sheet_paths = BTreeMap::new();
+        if let Some(root) = root_sheet_id {
+            sheet_paths.insert(root, String::new());
+        }
+        loop {
+            let mut added = false;
+            for sheet in &sheets {
+                if sheet_paths.contains_key(&sheet.id) {
+                    continue;
+                }
+                let Some(parent) = sheet.parent else {
+                    continue;
+                };
+                if let Some(parent_path) = sheet_paths.get(&parent).cloned() {
+                    let path = format!("{parent_path}/{}", sheet.name);
+                    sheet_paths.insert(sheet.id, path);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        self.sheet_paths = sheet_paths;
         for sheet in &sheets {
             self.register_sheet(sheet);
         }
@@ -287,13 +373,14 @@ impl<'a> Builder<'a> {
                     )
                     .as_bytes(),
                 );
+                let (pin_name, _) = effective_pin(pin, component);
                 self.pins.push((
                     node,
                     NetPin {
                         component_id: component.id,
                         reference: component.reference_designator.clone(),
                         pin_number: pin.number.clone(),
-                        pin_name: pin.name.clone(),
+                        pin_name,
                         pin_id,
                         position,
                     },
@@ -498,6 +585,40 @@ impl<'a> Builder<'a> {
             }
             self.power_names.entry(first).or_default().insert(name);
         }
+        // An invisible power input pin on a non-power symbol creates an
+        // implicit global net named after the pin.
+        for component in &self.data.components {
+            let Some(symbol) = resolve_symbol(self.data, component) else {
+                continue;
+            };
+            if symbol.power {
+                continue;
+            }
+            let Some(sheet_id) = self.component_sheet.get(&component.id).copied() else {
+                continue;
+            };
+            for pin in &symbol.pins {
+                if !pin_applies(pin, component) || pin.visible {
+                    continue;
+                }
+                let (pin_name, electrical_type) = effective_pin(pin, component);
+                if !matches!(electrical_type, PinType::Power) || pin_name.trim().is_empty() {
+                    continue;
+                }
+                let Some(position) = component.placement.pin_connection(pin) else {
+                    continue;
+                };
+                let Some(&node) = self.point_nodes.get(&point_key(sheet_id, position)) else {
+                    continue;
+                };
+                if let Some(&global) = globals.get(&pin_name) {
+                    self.uf.union(global, node);
+                } else {
+                    globals.insert(pin_name.clone(), node);
+                }
+                self.power_names.entry(node).or_default().insert(pin_name);
+            }
+        }
     }
 
     fn finish(mut self) -> Connectivity {
@@ -527,8 +648,9 @@ impl<'a> Builder<'a> {
             }
         }
         let mut label_ids: BTreeMap<usize, BTreeSet<Uuid>> = BTreeMap::new();
-        let mut names: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut names: BTreeMap<usize, BTreeMap<String, u8>> = BTreeMap::new();
         for sheet in &self.data.sheets {
+            let sheet_path = self.sheet_paths.get(&sheet.id).map(String::as_str).unwrap_or("");
             for label in &sheet.labels {
                 let point = Point::new(label.position.x, label.position.y);
                 let root = self
@@ -540,7 +662,15 @@ impl<'a> Builder<'a> {
                     continue;
                 };
                 label_ids.entry(root).or_default().insert(label.id);
-                names.entry(root).or_default().insert(label.name.clone());
+                let (priority, name) = match label.label_type {
+                    LabelType::Power => (PRIORITY_POWER, label.name.clone()),
+                    LabelType::Global => (PRIORITY_GLOBAL, label.name.clone()),
+                    LabelType::Hierarchical => {
+                        (PRIORITY_HIERARCHICAL, format!("{sheet_path}/{}", label.name))
+                    }
+                    LabelType::Local => (PRIORITY_LOCAL, format!("{sheet_path}/{}", label.name)),
+                };
+                names.entry(root).or_default().entry(name).or_insert(priority);
             }
         }
         let mut pins_by_root: BTreeMap<usize, Vec<NetPin>> = BTreeMap::new();
@@ -552,7 +682,9 @@ impl<'a> Builder<'a> {
         }
         for (&node, power_names) in &self.power_names {
             let root = roots.get(&node).copied().unwrap_or(node);
-            names.entry(root).or_default().extend(power_names.iter().cloned());
+            for name in power_names {
+                names.entry(root).or_default().insert(name.clone(), PRIORITY_POWER);
+            }
         }
         let mut all_roots: BTreeSet<usize> = BTreeSet::new();
         all_roots.extend(pins_by_root.keys().copied());
@@ -575,11 +707,17 @@ impl<'a> Builder<'a> {
                         .cmp(&(b.position.x.to_bits(), b.position.y.to_bits())),
                 )
             });
-            let mut names = names.remove(&root).unwrap_or_default();
-            let name = if let Some(name) = names.pop_first() {
+            let names = names.remove(&root).unwrap_or_default();
+            let name = if let Some((name, _)) =
+                names.into_iter().min_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)))
+            {
                 name
             } else if let Some(first) = pins.first() {
-                format!("Net-({}-Pad{})", first.reference, first.pin_number)
+                if pins.len() == 1 {
+                    format!("unconnected-({}-Pad{})", first.reference, first.pin_number)
+                } else {
+                    format!("Net-({}-Pad{})", first.reference, first.pin_number)
+                }
             } else {
                 unnamed += 1;
                 format!("Net-(unnamed-{unnamed})")
@@ -626,6 +764,10 @@ pub fn derive_netlist(data: &SchematicData) -> Netlist {
         let Some(library_symbol) = resolve_symbol(data, component) else {
             continue;
         };
+        // KiCad excludes power symbols from netlist components and nodes.
+        if library_symbol.power {
+            continue;
+        }
         let mut symbol = Symbol {
             id: component.id,
             name: component.reference_designator.clone(),
@@ -666,6 +808,758 @@ pub fn derive_netlist(data: &SchematicData) -> Netlist {
     generate_netlist(&symbols, &nets)
 }
 
+/// Render a KiCad S-expression netlist with full component, library and net metadata.
+///
+/// The output follows KiCad's version E netlist structure: design sheets, components
+/// with field and library source data, library parts, libraries and nets with pin
+/// types. Generation is deterministic and never reads the clock or environment.
+pub fn export_kicad_netlist(data: &SchematicData) -> String {
+    let netlist = derive_netlist(data);
+    let mut output = String::new();
+    output.push_str("(export (version \"E\")\n");
+    write_export_design(&mut output, data);
+
+    let export_sheets = export_sheet_paths(data);
+    let mut net_symbols: Vec<&Symbol> = netlist.symbols.iter().collect();
+    net_symbols.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    let mut pin_info: BTreeMap<Uuid, ExportPinNode> = BTreeMap::new();
+    let mut libparts: BTreeMap<(String, String), Option<&Symbol>> = BTreeMap::new();
+    let mut libraries: BTreeSet<String> = BTreeSet::new();
+
+    if net_symbols.is_empty() {
+        output.push_str("  (components)\n");
+    } else {
+        output.push_str("  (components\n");
+        for net_symbol in &net_symbols {
+            let component = data.components.iter().find(|component| component.id == net_symbol.id);
+            let lib_symbol = component.and_then(|component| resolve_symbol(data, component));
+            let library_id = component.map(|component| component.library_id.as_str()).unwrap_or("");
+            let (lib, part) = match library_id.split_once(':') {
+                Some((lib, part)) => (lib.to_string(), part.to_string()),
+                None => (String::new(), library_id.to_string()),
+            };
+            if !lib.is_empty() {
+                libraries.insert(lib.clone());
+            }
+            libparts.entry((lib.clone(), part.clone())).or_insert(lib_symbol);
+
+            let value = component_property(component, lib_symbol, "Value");
+            let description = component_property(component, lib_symbol, "Description");
+            let sheet = component
+                .and_then(|component| {
+                    data.sheets.iter().find(|sheet| sheet.components.contains(&component.id))
+                })
+                .or_else(|| data.sheets.iter().find(|sheet| sheet.parent.is_none()))
+                .or_else(|| data.sheets.first());
+            let (sheet_names, sheet_tstamps) = sheet
+                .and_then(|sheet| export_sheets.iter().find(|item| item.id == sheet.id))
+                .map(|item| (item.names.clone(), item.tstamps.clone()))
+                .unwrap_or(("/".to_string(), "/".to_string()));
+            write_export_component(
+                &mut output,
+                net_symbol,
+                component,
+                lib_symbol,
+                &lib,
+                &part,
+                &value,
+                &description,
+                sheet,
+                &sheet_names,
+                &sheet_tstamps,
+            );
+            for pin in &net_symbol.pins {
+                let (name, electrical_type) = lib_symbol
+                    .and_then(|symbol| {
+                        symbol
+                            .pins
+                            .iter()
+                            .find(|candidate| {
+                                candidate.number == pin.number
+                                    && candidate.source_ordinal == pin.source_ordinal
+                            })
+                            .map(|candidate| {
+                                component
+                                    .map(|component| effective_pin(candidate, component))
+                                    .unwrap_or_else(|| {
+                                        (candidate.name.clone(), candidate.electrical_type)
+                                    })
+                            })
+                    })
+                    .unwrap_or_else(|| (pin.name.clone(), pin.electrical_type));
+                pin_info.insert(
+                    pin.id,
+                    ExportPinNode {
+                        reference: net_symbol.name.clone(),
+                        number: pin.number.clone(),
+                        name,
+                        electrical_type,
+                    },
+                );
+            }
+        }
+        output.push_str("  )\n");
+    }
+
+    output.push_str("  (groups)\n  (variants)\n");
+    write_export_libparts(&mut output, &libparts);
+    if libraries.is_empty() {
+        output.push_str("  (libraries)\n");
+    } else {
+        output.push_str("  (libraries\n");
+        for library in &libraries {
+            output.push_str(&format!(
+                "    (library (logical {}) (uri \"\"))\n",
+                quote_export(library)
+            ));
+        }
+        output.push_str("  )\n");
+    }
+
+    let mut nets: Vec<&core::net::Net> = netlist.nets.iter().collect();
+    nets.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    if nets.is_empty() {
+        output.push_str("  (nets)\n");
+    } else {
+        output.push_str("  (nets\n");
+        for (index, net) in nets.iter().enumerate() {
+            output.push_str(&format!(
+                "    (net (code \"{}\") (name {}) (class \"Default\")\n",
+                index + 1,
+                quote_export(&net.name)
+            ));
+            let mut nodes: Vec<&ExportPinNode> =
+                net.pins.iter().filter_map(|pin_id| pin_info.get(pin_id)).collect();
+            nodes.sort_by(|a, b| {
+                a.reference
+                    .cmp(&b.reference)
+                    .then(a.number.cmp(&b.number))
+                    .then(a.name.cmp(&b.name))
+            });
+            for node in nodes {
+                output.push_str("      (node\n");
+                output.push_str(&format!(
+                    "        (ref {}) (pin {}) (pintype \"{}\")\n",
+                    quote_export(&node.reference),
+                    quote_export(&node.number),
+                    kicad_pin_type(node.electrical_type)
+                ));
+                if !node.name.is_empty() && node.name != "~" {
+                    output
+                        .push_str(&format!("        (pinfunction {})\n", quote_export(&node.name)));
+                }
+                output.push_str("      )\n");
+            }
+            output.push_str("    )\n");
+        }
+        output.push_str("  )\n");
+    }
+    output.push_str(")\n");
+    output
+}
+
+#[derive(Debug)]
+struct ExportSheet {
+    id: Uuid,
+    number: usize,
+    names: String,
+    tstamps: String,
+}
+
+#[derive(Debug)]
+struct ExportPinNode {
+    reference: String,
+    number: String,
+    name: String,
+    electrical_type: PinType,
+}
+
+fn export_sheet_paths(data: &SchematicData) -> Vec<ExportSheet> {
+    let Some(root) =
+        data.sheets.iter().find(|sheet| sheet.parent.is_none()).or(data.sheets.first())
+    else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(root.id, "/".to_string(), "/".to_string())];
+    while let Some((id, names, tstamps)) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(sheet) = data.sheets.iter().find(|sheet| sheet.id == id) else {
+            continue;
+        };
+        result.push(ExportSheet { id, number: result.len() + 1, names, tstamps });
+        let (parent_names, parent_tstamps) = result
+            .last()
+            .map(|item| (item.names.clone(), item.tstamps.clone()))
+            .unwrap_or_else(|| ("/".to_string(), "/".to_string()));
+        for child in sheet.children.iter().rev() {
+            let Some(child_sheet) = data.sheets.iter().find(|candidate| candidate.id == *child)
+            else {
+                continue;
+            };
+            let child_names = format!("{parent_names}{}/", child_sheet.name);
+            let child_tstamps = format!("{parent_tstamps}{child}/");
+            stack.push((*child, child_names, child_tstamps));
+        }
+    }
+    for sheet in &data.sheets {
+        if visited.insert(sheet.id) {
+            result.push(ExportSheet {
+                id: sheet.id,
+                number: result.len() + 1,
+                names: format!("/{}/", sheet.name),
+                tstamps: format!("/{}/", sheet.id),
+            });
+        }
+    }
+    result
+}
+
+fn write_export_design(output: &mut String, data: &SchematicData) {
+    output.push_str("  (design\n    (source \"\")\n    (date \"\")\n    (tool \"KaiCad\")\n");
+    let sheets = export_sheet_paths(data);
+    if sheets.is_empty() {
+        output.push_str("    (sheet (number \"1\") (name \"/\") (tstamps \"/\"))\n");
+    } else {
+        for sheet in &sheets {
+            let source = data
+                .sheets
+                .iter()
+                .find(|candidate| candidate.id == sheet.id)
+                .map(|candidate| candidate.file_name.as_str())
+                .unwrap_or("");
+            output.push_str("    (sheet\n");
+            output.push_str(&format!("      (number \"{}\")\n", sheet.number));
+            output.push_str(&format!("      (name {})\n", quote_export(&sheet.names)));
+            output.push_str(&format!("      (tstamps {})\n", quote_export(&sheet.tstamps)));
+            output.push_str("      (title_block\n        (title)\n        (company)\n        (rev)\n        (date)\n");
+            output.push_str(&format!("        (source {})\n", quote_export(source)));
+            for comment in 1..=9 {
+                output.push_str("        (comment\n");
+                output.push_str(&format!("          (number \"{comment}\")\n"));
+                output.push_str("          (value \"\")\n        )\n");
+            }
+            output.push_str("      )\n    )\n");
+        }
+    }
+    output.push_str("  )\n");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_export_component(
+    output: &mut String,
+    net_symbol: &Symbol,
+    component: Option<&Component>,
+    lib_symbol: Option<&Symbol>,
+    lib: &str,
+    part: &str,
+    value: &str,
+    description: &str,
+    sheet: Option<&Sheet>,
+    sheet_names: &str,
+    sheet_tstamps: &str,
+) {
+    output.push_str("    (comp\n");
+    output.push_str(&format!("      (ref {})\n", quote_export(&net_symbol.name)));
+    output.push_str(&format!("      (value {})\n", quote_export(value)));
+    let mut field_names =
+        vec!["Footprint".to_string(), "Datasheet".to_string(), "Description".to_string()];
+    for property in component.iter().flat_map(|component| component.properties.iter()) {
+        if matches!(property.name.as_str(), "Reference" | "Value")
+            || field_names.iter().any(|name| name == &property.name)
+        {
+            continue;
+        }
+        field_names.push(property.name.clone());
+    }
+    output.push_str("      (fields\n");
+    for name in field_names {
+        let field_value = component_property(component, lib_symbol, &name);
+        if field_value.is_empty() {
+            output.push_str(&format!("        (field (name {}))\n", quote_export(&name)));
+        } else {
+            output.push_str(&format!(
+                "        (field (name {}) {})\n",
+                quote_export(&name),
+                quote_export(&field_value)
+            ));
+        }
+    }
+    output.push_str("      )\n");
+    output.push_str(&format!(
+        "      (libsource (lib {}) (part {}) (description {}))\n",
+        quote_export(lib),
+        quote_export(part),
+        quote_export(description)
+    ));
+    output.push_str(&format!(
+        "      (property (name \"Sheetname\") (value {}))\n",
+        quote_export(sheet.map(|sheet| sheet.name.as_str()).unwrap_or("Root"))
+    ));
+    output.push_str(&format!(
+        "      (property (name \"Sheetfile\") (value {}))\n",
+        quote_export(sheet.map(|sheet| sheet.file_name.as_str()).unwrap_or(""))
+    ));
+    output.push_str(&format!(
+        "      (sheetpath (names {}) (tstamps {}))\n",
+        quote_export(sheet_names),
+        quote_export(sheet_tstamps)
+    ));
+    output.push_str(&format!(
+        "      (tstamps {})\n",
+        quote_export(
+            &component
+                .map_or_else(|| net_symbol.id.to_string(), |component| component.id.to_string())
+        )
+    ));
+    let mut units: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for pin in &net_symbol.pins {
+        let unit = if pin.unit == 0 { 1 } else { pin.unit };
+        units.entry(unit).or_default().push(pin.number.clone());
+    }
+    if units.is_empty() {
+        output.push_str("      (units)\n");
+    } else {
+        output.push_str("      (units\n");
+        for (unit, mut pins) in units {
+            pins.sort();
+            output.push_str("        (unit\n");
+            output.push_str(&format!("          (name {})\n", quote_export(&unit_name(unit))));
+            if pins.is_empty() {
+                output.push_str("          (pins)\n");
+            } else {
+                output.push_str("          (pins\n");
+                for pin in pins {
+                    output.push_str(&format!("            (pin (num {}))\n", quote_export(&pin)));
+                }
+                output.push_str("          )\n");
+            }
+            output.push_str("        )\n");
+        }
+        output.push_str("      )\n");
+    }
+    output.push_str("    )\n");
+}
+
+fn write_export_libparts(
+    output: &mut String,
+    libparts: &BTreeMap<(String, String), Option<&Symbol>>,
+) {
+    if libparts.is_empty() {
+        output.push_str("  (libparts)\n");
+        return;
+    }
+    output.push_str("  (libparts\n");
+    for ((lib, part), symbol) in libparts {
+        output.push_str("    (libpart\n");
+        output.push_str(&format!("      (lib {})\n", quote_export(lib)));
+        output.push_str(&format!("      (part {})\n", quote_export(part)));
+        output.push_str("      (fields\n");
+        for name in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
+            let default = match name {
+                "Reference" => "U".to_string(),
+                "Value" => part.clone(),
+                _ => String::new(),
+            };
+            let value = symbol
+                .and_then(|symbol| symbol.properties.iter().find(|p| p.name == name))
+                .map(|property| property.value.clone())
+                .unwrap_or(default);
+            if value.is_empty() {
+                output.push_str(&format!("        (field (name {}))\n", quote_export(name)));
+            } else {
+                output.push_str(&format!(
+                    "        (field (name {}) {})\n",
+                    quote_export(name),
+                    quote_export(&value)
+                ));
+            }
+        }
+        output.push_str("      )\n");
+        let mut pins: Vec<&Pin> =
+            symbol.map(|symbol| symbol.pins.iter().collect()).unwrap_or_default();
+        pins.sort_by(|a, b| {
+            a.number
+                .cmp(&b.number)
+                .then(a.unit.cmp(&b.unit))
+                .then(a.body_style.cmp(&b.body_style))
+                .then(a.source_ordinal.cmp(&b.source_ordinal))
+        });
+        if pins.is_empty() {
+            output.push_str("      (pins)\n");
+        } else {
+            output.push_str("      (pins\n");
+            for pin in pins {
+                let name = if pin.name == "~" { "" } else { pin.name.as_str() };
+                output.push_str("        (pin\n");
+                output.push_str(&format!("          (num {})\n", quote_export(&pin.number)));
+                output.push_str(&format!("          (name {})\n", quote_export(name)));
+                output.push_str(&format!(
+                    "          (type \"{}\")\n",
+                    kicad_pin_type(pin.electrical_type)
+                ));
+                output.push_str("        )\n");
+            }
+            output.push_str("      )\n");
+        }
+        output.push_str("    )\n");
+    }
+    output.push_str("  )\n");
+}
+
+fn component_property(
+    component: Option<&Component>,
+    symbol: Option<&Symbol>,
+    name: &str,
+) -> String {
+    component
+        .and_then(|component| component.properties.iter().find(|property| property.name == name))
+        .map(|property| property.value.clone())
+        .or_else(|| {
+            symbol
+                .and_then(|symbol| symbol.properties.iter().find(|property| property.name == name))
+                .map(|property| property.value.clone())
+        })
+        .unwrap_or_default()
+}
+
+fn unit_name(unit: u32) -> String {
+    let mut value = unit.max(1);
+    let mut name = String::new();
+    while value > 0 {
+        let remainder = (value - 1) % 26;
+        name.insert(0, (b'A' + remainder as u8) as char);
+        value = (value - 1) / 26;
+    }
+    name
+}
+
+fn kicad_pin_type(pin_type: PinType) -> &'static str {
+    match pin_type {
+        PinType::Input => "input",
+        PinType::Output => "output",
+        PinType::Bidirectional => "bidirectional",
+        PinType::Passive => "passive",
+        PinType::Power => "power_in",
+        PinType::PowerOut => "power_out",
+        PinType::OpenCollector => "open_collector",
+        PinType::OpenEmitter => "open_emitter",
+        PinType::TriState => "tri_state",
+        PinType::Free => "free",
+        PinType::NoConnect => "no_connect",
+        PinType::Unspecified => "unspecified",
+    }
+}
+
+fn quote_export(value: &str) -> String {
+    format!("\"{}\"", escape_token(value))
+}
+
+struct PhysicalConnectivity {
+    connected_pin_points: BTreeSet<PointKey>,
+    dangling_wire_endpoints: Vec<(Uuid, Point)>,
+}
+
+fn physical_node(
+    uf: &mut UnionFind,
+    point_nodes: &mut BTreeMap<PointKey, usize>,
+    key: PointKey,
+) -> usize {
+    if let Some(node) = point_nodes.get(&key) {
+        return *node;
+    }
+    let node = uf.add();
+    point_nodes.insert(key, node);
+    node
+}
+
+/// Build physical connectivity from drawn wires, pins, labels and sheet pins.
+///
+/// Unlike [`derive_connectivity`], this does not merge global names, power names
+/// or hidden power pins. It tells the ERC which pins actually touch a wire or
+/// another item on the drawing.
+fn build_physical_connectivity(
+    data: &SchematicData,
+    component_sheet: &BTreeMap<Uuid, Uuid>,
+) -> PhysicalConnectivity {
+    let mut uf = UnionFind::new();
+    let mut point_nodes: BTreeMap<PointKey, usize> = BTreeMap::new();
+    let mut pin_points: Vec<PointKey> = Vec::new();
+    let mut other_terminal_points: Vec<PointKey> = Vec::new();
+    let mut connection_counts: BTreeMap<PointKey, usize> = BTreeMap::new();
+
+    for sheet in &data.sheets {
+        let mut terminals: Vec<(PointKey, Point)> = Vec::new();
+        for wire in &sheet.wires {
+            if wire.points.len() < 2 {
+                continue;
+            }
+            let mut previous: Option<usize> = None;
+            for point in &wire.points {
+                let node = physical_node(&mut uf, &mut point_nodes, point_key(sheet.id, *point));
+                if let Some(previous) = previous {
+                    uf.union(previous, node);
+                }
+                previous = Some(node);
+            }
+            let start = wire.points[0];
+            let end = wire.points[wire.points.len() - 1];
+            if start != end {
+                *connection_counts.entry(point_key(sheet.id, start)).or_default() += 1;
+                *connection_counts.entry(point_key(sheet.id, end)).or_default() += 1;
+            }
+        }
+        for label in &sheet.labels {
+            let point = Point::new(label.position.x, label.position.y);
+            let key = point_key(sheet.id, point);
+            physical_node(&mut uf, &mut point_nodes, key);
+            other_terminal_points.push(key);
+            terminals.push((key, point));
+            *connection_counts.entry(key).or_default() += 1;
+        }
+        for child in &data.sheets {
+            if child.parent != Some(sheet.id) {
+                continue;
+            }
+            for pin in &child.pins {
+                let key = point_key(sheet.id, pin.position);
+                physical_node(&mut uf, &mut point_nodes, key);
+                other_terminal_points.push(key);
+                terminals.push((key, pin.position));
+                *connection_counts.entry(key).or_default() += 1;
+            }
+        }
+        for junction in &sheet.junctions {
+            let key = point_key(sheet.id, junction.position);
+            physical_node(&mut uf, &mut point_nodes, key);
+            terminals.push((key, junction.position));
+            *connection_counts.entry(key).or_default() += 1;
+        }
+        for marker in &sheet.no_connects {
+            *connection_counts.entry(point_key(sheet.id, marker.position)).or_default() += 1;
+        }
+        for component in &data.components {
+            if component_sheet.get(&component.id) != Some(&sheet.id) {
+                continue;
+            }
+            let Some(symbol) = resolve_symbol(data, component) else {
+                continue;
+            };
+            for pin in &symbol.pins {
+                if !pin_applies(pin, component) {
+                    continue;
+                }
+                let Some(position) = component.placement.pin_connection(pin) else {
+                    continue;
+                };
+                let key = point_key(sheet.id, position);
+                physical_node(&mut uf, &mut point_nodes, key);
+                pin_points.push(key);
+                terminals.push((key, position));
+                *connection_counts.entry(key).or_default() += 1;
+            }
+        }
+        for (key, terminal) in &terminals {
+            let Some(&terminal_node) = point_nodes.get(key) else {
+                continue;
+            };
+            for wire in &sheet.wires {
+                for segment in wire.points.windows(2) {
+                    let [start, end] = segment else { continue };
+                    let start_key = point_key(sheet.id, *start);
+                    let end_key = point_key(sheet.id, *end);
+                    if *key == start_key || *key == end_key {
+                        continue;
+                    }
+                    if point_on_segment(*terminal, *start, *end)
+                        && let (Some(&start_node), Some(&end_node)) =
+                            (point_nodes.get(&start_key), point_nodes.get(&end_key))
+                    {
+                        uf.union(terminal_node, start_node);
+                        uf.union(terminal_node, end_node);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pin_root_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for key in &pin_points {
+        if let Some(&node) = point_nodes.get(key) {
+            *pin_root_counts.entry(uf.find(node)).or_default() += 1;
+        }
+    }
+    let mut other_root_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for key in &other_terminal_points {
+        if let Some(&node) = point_nodes.get(key) {
+            *other_root_counts.entry(uf.find(node)).or_default() += 1;
+        }
+    }
+    let mut connected_pin_points = BTreeSet::new();
+    for key in &pin_points {
+        if let Some(&node) = point_nodes.get(key) {
+            let root = uf.find(node);
+            let count = pin_root_counts.get(&root).copied().unwrap_or(0)
+                + other_root_counts.get(&root).copied().unwrap_or(0);
+            if count >= 2 {
+                connected_pin_points.insert(*key);
+            }
+        }
+    }
+    let mut dangling_wire_endpoints = Vec::new();
+    for sheet in &data.sheets {
+        for wire in &sheet.wires {
+            if wire.points.len() < 2 {
+                continue;
+            }
+            let start = wire.points[0];
+            let end = wire.points[wire.points.len() - 1];
+            if start == end {
+                continue;
+            }
+            let start_key = point_key(sheet.id, start);
+            let end_key = point_key(sheet.id, end);
+            let start_dangling = connection_counts.get(&start_key).copied().unwrap_or(0) < 2;
+            let end_dangling = connection_counts.get(&end_key).copied().unwrap_or(0) < 2;
+            if start_dangling || end_dangling {
+                // KiCad anchors a dangling-wire marker at the wire's start point.
+                dangling_wire_endpoints.push((sheet.id, start));
+            }
+        }
+    }
+    PhysicalConnectivity { connected_pin_points, dangling_wire_endpoints }
+}
+
+fn pin_type_kicad_name(pin_type: PinType) -> &'static str {
+    match pin_type {
+        PinType::Input => "Input",
+        PinType::Output => "Output",
+        PinType::Bidirectional => "Bidirectional",
+        PinType::TriState => "Tri-state",
+        PinType::Passive => "Passive",
+        PinType::Free => "Free",
+        PinType::Unspecified => "Unspecified",
+        PinType::Power => "Power input",
+        PinType::PowerOut => "Power output",
+        PinType::OpenCollector => "Open collector",
+        PinType::OpenEmitter => "Open emitter",
+        PinType::NoConnect => "Unconnected",
+    }
+}
+
+/// Default KiCad electrical pin conflict matrix.
+///
+/// Order matches `common/pin_type.h`: Input, Output, Bidirectional, Tri-state,
+/// Passive, Free, Unspecified, Power input, Power output, Open collector,
+/// Open emitter, Unconnected.
+fn pin_conflict_matrix(a: PinType, b: PinType) -> Option<ViolationSeverity> {
+    const OK: u8 = 0;
+    const WARN: u8 = 1;
+    const ERROR: u8 = 2;
+    const MATRIX: [[u8; 12]; 12] = [
+        [OK, OK, OK, OK, OK, OK, WARN, OK, OK, OK, OK, ERROR],
+        [OK, ERROR, OK, WARN, OK, OK, WARN, OK, ERROR, ERROR, ERROR, ERROR],
+        [OK, OK, OK, OK, OK, OK, WARN, OK, WARN, OK, WARN, ERROR],
+        [OK, WARN, OK, OK, OK, OK, WARN, WARN, ERROR, WARN, WARN, ERROR],
+        [OK, OK, OK, OK, OK, OK, WARN, OK, OK, OK, OK, ERROR],
+        [OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, ERROR],
+        [WARN, WARN, WARN, WARN, WARN, OK, WARN, WARN, WARN, WARN, WARN, ERROR],
+        [OK, OK, OK, WARN, OK, OK, WARN, OK, OK, OK, OK, ERROR],
+        [OK, ERROR, WARN, ERROR, OK, OK, WARN, OK, ERROR, ERROR, ERROR, ERROR],
+        [OK, ERROR, OK, WARN, OK, OK, WARN, OK, ERROR, OK, OK, ERROR],
+        [OK, ERROR, WARN, WARN, OK, OK, WARN, OK, ERROR, OK, OK, ERROR],
+        [ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR],
+    ];
+    let index = |pin_type: PinType| match pin_type {
+        PinType::Input => 0,
+        PinType::Output => 1,
+        PinType::Bidirectional => 2,
+        PinType::TriState => 3,
+        PinType::Passive => 4,
+        PinType::Free => 5,
+        PinType::Unspecified => 6,
+        PinType::Power => 7,
+        PinType::PowerOut => 8,
+        PinType::OpenCollector => 9,
+        PinType::OpenEmitter => 10,
+        PinType::NoConnect => 11,
+    };
+    match MATRIX[index(a)][index(b)] {
+        OK => None,
+        WARN => Some(ViolationSeverity::Warning),
+        _ => Some(ViolationSeverity::Error),
+    }
+}
+
+fn pin_is_physical_connected(
+    physical: &PhysicalConnectivity,
+    component_sheet: &BTreeMap<Uuid, Uuid>,
+    pin: &NetPin,
+) -> bool {
+    component_sheet.get(&pin.component_id).is_some_and(|sheet_id| {
+        physical.connected_pin_points.contains(&point_key(*sheet_id, pin.position))
+    })
+}
+
+fn net_pin_type(data: &SchematicData, pin: &NetPin) -> PinType {
+    let Some(component) = data.components.iter().find(|component| component.id == pin.component_id)
+    else {
+        return PinType::Unspecified;
+    };
+    let Some(symbol) = resolve_symbol(data, component) else {
+        return PinType::Unspecified;
+    };
+    symbol
+        .pins
+        .iter()
+        .find(|candidate| candidate.number == pin.pin_number && pin_applies(candidate, component))
+        .map(|candidate| effective_pin(candidate, component).1)
+        .unwrap_or(PinType::Unspecified)
+}
+
+struct NamedEntry {
+    name: String,
+    sheet_id: Uuid,
+    position: Point,
+    is_power_pin: bool,
+    is_global: bool,
+    is_local_label: bool,
+}
+
+fn normalize_similar_label(name: &str) -> String {
+    name.trim().trim_start_matches('+').to_lowercase().replace(['µ', 'μ'], "u")
+}
+
+fn is_ground_name(text: &str) -> bool {
+    let upper = text.to_uppercase();
+    upper.contains("GND")
+        || upper == "EARTH"
+        || upper.starts_with("EARTH_")
+        || upper == "VSS"
+        || upper == "VSSA"
+}
+
+fn point_off_connection_grid(point: Point) -> bool {
+    const GRID: f64 = 1.27;
+    let off_grid = |value: f64| {
+        let steps = value / GRID;
+        (steps - steps.round()).abs() > 1e-4
+    };
+    off_grid(point.x) || off_grid(point.y)
+}
+
+fn component_value(component: &Component) -> &str {
+    component
+        .properties
+        .iter()
+        .find(|property| property.name == "Value")
+        .map(|property| property.value.as_str())
+        .unwrap_or("")
+}
+
 /// Run geometry-aware electrical rule checks.
 pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
     let connectivity = derive_connectivity(data);
@@ -696,41 +1590,26 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
             sheet.no_connects.iter().map(move |marker| point_key(sheet.id, marker.position))
         })
         .collect();
+    let physical = build_physical_connectivity(data, &component_sheet);
     let mut violations = Vec::new();
     for net in &connectivity.nets {
-        if net.pins.is_empty() || net.pins.len() >= 2 {
-            continue;
-        }
-        let pin = &net.pins[0];
-        let sheet_id = component_sheet.get(&pin.component_id).copied();
-        let marked = sheet_id
-            .is_some_and(|sheet_id| no_connects.contains(&point_key(sheet_id, pin.position)));
-        if marked {
-            continue;
-        }
-        violations.push(ConnectivityViolation {
-            rule_id: "net-single-pin".to_string(),
-            description: format!("net \"{}\" has 1 pin; at least 2 are required", net.name),
-            severity: ViolationSeverity::Warning,
-            sheet_id,
-            position: Some(pin.position),
-        });
-    }
-    // A pin marked no-connect may not also have a multi-pin net.
-    for net in &connectivity.nets {
-        if net.pins.len() < 2 {
-            continue;
-        }
         for pin in &net.pins {
             let sheet_id = component_sheet.get(&pin.component_id).copied();
-            if sheet_id
-                .is_some_and(|sheet_id| no_connects.contains(&point_key(sheet_id, pin.position)))
-            {
+            let marked = sheet_id
+                .is_some_and(|sheet_id| no_connects.contains(&point_key(sheet_id, pin.position)));
+            if marked {
+                continue;
+            }
+            let electrical_type = net_pin_type(data, pin);
+            if matches!(electrical_type, PinType::NoConnect | PinType::Free) {
+                continue;
+            }
+            if !pin_is_physical_connected(&physical, &component_sheet, pin) {
                 violations.push(ConnectivityViolation {
-                    rule_id: "no-connect-conflict".to_string(),
+                    rule_id: "pin_not_connected".to_string(),
                     description: format!(
-                        "pin {} on {} is marked no-connect but belongs to net \"{}\"",
-                        pin.pin_number, pin.reference, net.name
+                        "Pin {} of {} is not connected",
+                        pin.pin_number, pin.reference
                     ),
                     severity: ViolationSeverity::Error,
                     sheet_id,
@@ -739,59 +1618,595 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
             }
         }
     }
-    // Two output pins on the same net indicate a drive conflict.
-    for net in &connectivity.nets {
-        let outputs: Vec<&NetPin> = net
-            .pins
+    let net_has_no_connect_flag = |net: &DerivedNet| {
+        net.points
             .iter()
-            .filter(|pin| {
-                let Some(component) =
-                    data.components.iter().find(|component| component.id == pin.component_id)
-                else {
-                    return false;
+            .any(|point| no_connects.contains(&point_key(point.sheet_id, point.position)))
+    };
+    // No-connect flags must attach to one pin and nothing else.
+    for sheet in &data.sheets {
+        for marker in &sheet.no_connects {
+            let key = point_key(sheet.id, marker.position);
+            let Some(net) = connectivity.nets.iter().find(|net| {
+                net.points.iter().any(|point| point_key(point.sheet_id, point.position) == key)
+            }) else {
+                violations.push(ConnectivityViolation {
+                    rule_id: "no_connect_dangling".to_string(),
+                    description: "Unconnected \"no connection\" flag".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(sheet.id),
+                    position: Some(marker.position),
+                });
+                continue;
+            };
+            if net.pins.len() >= 2 {
+                let connected_pin = net
+                    .pins
+                    .iter()
+                    .find(|pin| {
+                        component_sheet.get(&pin.component_id) == Some(&sheet.id)
+                            && point_key(sheet.id, pin.position) == key
+                    })
+                    .or_else(|| net.pins.first());
+                violations.push(ConnectivityViolation {
+                    rule_id: "no_connect_connected".to_string(),
+                    description: "A pin with a \"no connection\" flag is connected".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(sheet.id),
+                    position: Some(connected_pin.map_or(marker.position, |pin| pin.position)),
+                });
+            } else if net.pins.is_empty() && net.label_ids.is_empty() {
+                violations.push(ConnectivityViolation {
+                    rule_id: "no_connect_dangling".to_string(),
+                    description: "Unconnected \"no connection\" flag".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(sheet.id),
+                    position: Some(marker.position),
+                });
+            }
+        }
+    }
+    // Pin-to-pin conflict matrix and driver checks.
+    for net in &connectivity.nets {
+        let pin_types: Vec<(&NetPin, PinType)> =
+            net.pins.iter().map(|pin| (pin, net_pin_type(data, pin))).collect();
+        let no_connect = net_has_no_connect_flag(net)
+            || pin_types.iter().any(|(_, pin_type)| *pin_type == PinType::NoConnect);
+        let power_net = pin_types.iter().any(|(_, pin_type)| *pin_type == PinType::Power);
+        let has_signal_driver = pin_types.iter().any(|(_, pin_type)| {
+            matches!(
+                pin_type,
+                PinType::Output
+                    | PinType::PowerOut
+                    | PinType::Passive
+                    | PinType::TriState
+                    | PinType::Bidirectional
+            )
+        });
+        let has_power_driver = pin_types.iter().any(|(_, pin_type)| *pin_type == PinType::PowerOut);
+        if !no_connect {
+            if power_net {
+                if !has_power_driver
+                    && let Some((pin, _)) =
+                        pin_types.iter().find(|(_, pin_type)| *pin_type == PinType::Power)
+                {
+                    violations.push(ConnectivityViolation {
+                        rule_id: "power_pin_not_driven".to_string(),
+                        description: "Input Power pin not driven by any Output Power pins"
+                            .to_string(),
+                        severity: ViolationSeverity::Error,
+                        sheet_id: component_sheet.get(&pin.component_id).copied(),
+                        position: Some(pin.position),
+                    });
+                }
+            } else if !has_signal_driver
+                && let Some((pin, _)) =
+                    pin_types.iter().find(|(_, pin_type)| *pin_type == PinType::Input)
+            {
+                violations.push(ConnectivityViolation {
+                    rule_id: "pin_not_driven".to_string(),
+                    description: "Input pin not driven by any Output pins".to_string(),
+                    severity: ViolationSeverity::Error,
+                    sheet_id: component_sheet.get(&pin.component_id).copied(),
+                    position: Some(pin.position),
+                });
+            }
+        }
+        for first in 0..pin_types.len() {
+            for second in (first + 1)..pin_types.len() {
+                let (pin_a, type_a) = pin_types[first];
+                let (pin_b, type_b) = pin_types[second];
+                let stacked = pin_a.component_id == pin_b.component_id
+                    && pin_a.position == pin_b.position
+                    && pin_a.pin_name == pin_b.pin_name
+                    && (type_a == type_b
+                        || matches!(type_a, PinType::Passive | PinType::Free)
+                        || matches!(type_b, PinType::Passive | PinType::Free));
+                if stacked {
+                    continue;
+                }
+                let Some(severity) = pin_conflict_matrix(type_a, type_b) else {
+                    continue;
                 };
-                let Some(symbol) = resolve_symbol(data, component) else {
-                    return false;
-                };
-                symbol.pins.iter().any(|candidate| {
-                    candidate.number == pin.pin_number
-                        && matches!(candidate.electrical_type, PinType::Output)
-                        && pin_applies(candidate, component)
-                })
-            })
+                violations.push(ConnectivityViolation {
+                    rule_id: "pin_to_pin".to_string(),
+                    description: format!(
+                        "Pins of type {} and {} are connected",
+                        pin_type_kicad_name(type_a),
+                        pin_type_kicad_name(type_b)
+                    ),
+                    severity,
+                    sheet_id: component_sheet.get(&pin_a.component_id).copied(),
+                    position: Some(pin_a.position),
+                });
+            }
+        }
+    }
+    // Label connectivity and multiple net names.
+    let labels_by_id: BTreeMap<Uuid, (&Label, Uuid)> = data
+        .sheets
+        .iter()
+        .flat_map(|sheet| sheet.labels.iter().map(move |label| (label.id, (label, sheet.id))))
+        .collect();
+    for net in &connectivity.nets {
+        let labels: Vec<&Label> = net
+            .label_ids
+            .iter()
+            .filter_map(|id| labels_by_id.get(id).map(|(label, _)| *label))
             .collect();
-        if outputs.len() > 1 {
-            let first = outputs[0];
+        if labels.is_empty() {
+            continue;
+        }
+        let distinct: BTreeSet<&str> = labels.iter().map(|label| label.name.as_str()).collect();
+        if distinct.len() > 1 {
+            let mut ordered: Vec<&str> = Vec::new();
+            if distinct.contains(net.name.as_str()) {
+                ordered.push(net.name.as_str());
+            }
+            for label in &labels {
+                if label.name != net.name && !ordered.contains(&label.name.as_str()) {
+                    ordered.push(label.name.as_str());
+                }
+            }
+            for name in &distinct {
+                if !ordered.contains(name) {
+                    ordered.push(name);
+                }
+            }
+            let first = ordered.first().copied().unwrap_or("");
+            let others: Vec<&str> = ordered.iter().skip(1).copied().collect();
+            let marker =
+                labels.iter().find(|label| label.name == first).copied().unwrap_or(labels[0]);
+            let sheet_id = labels_by_id.get(&marker.id).map(|(_, sheet_id)| *sheet_id);
             violations.push(ConnectivityViolation {
-                rule_id: "multiple-output-pins".to_string(),
-                description: format!("net \"{}\" connects {} output pins", net.name, outputs.len()),
+                rule_id: "multiple_net_names".to_string(),
+                description: format!(
+                    "Both {} and {} are attached to the same items; {} will be used in the netlist",
+                    first,
+                    others.join(", "),
+                    net.name
+                ),
+                severity: ViolationSeverity::Warning,
+                sheet_id,
+                position: Some(Point::new(marker.position.x, marker.position.y)),
+            });
+        }
+        if net.pins.len() == 1 {
+            for label in &labels {
+                let sheet_id = labels_by_id.get(&label.id).map(|(_, sheet_id)| *sheet_id);
+                violations.push(ConnectivityViolation {
+                    rule_id: "isolated_pin_label".to_string(),
+                    description: format!("Label '{}' is connected to only one pin", label.name),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id,
+                    position: Some(Point::new(label.position.x, label.position.y)),
+                });
+            }
+        } else if net.pins.is_empty() {
+            for label in &labels {
+                let sheet_id = labels_by_id.get(&label.id).map(|(_, sheet_id)| *sheet_id);
+                violations.push(ConnectivityViolation {
+                    rule_id: "label_dangling".to_string(),
+                    description: "Label not connected".to_string(),
+                    severity: ViolationSeverity::Error,
+                    sheet_id,
+                    position: Some(Point::new(label.position.x, label.position.y)),
+                });
+            }
+        }
+    }
+    for (sheet_id, position) in &physical.dangling_wire_endpoints {
+        violations.push(ConnectivityViolation {
+            rule_id: "unconnected_wire_endpoint".to_string(),
+            description: "Unconnected wire endpoint".to_string(),
+            severity: ViolationSeverity::Warning,
+            sheet_id: Some(*sheet_id),
+            position: Some(*position),
+        });
+    }
+    // Duplicate sibling sheet names.
+    for parent in &data.sheets {
+        let children: Vec<&Sheet> =
+            data.sheets.iter().filter(|sheet| sheet.parent == Some(parent.id)).collect();
+        for first in 0..children.len() {
+            for second in (first + 1)..children.len() {
+                if children[first].name.eq_ignore_ascii_case(&children[second].name) {
+                    violations.push(ConnectivityViolation {
+                        rule_id: "duplicate_sheet_names".to_string(),
+                        description: format!(
+                            "Duplicate sheet names within a given sheet: {}",
+                            children[first].name
+                        ),
+                        severity: ViolationSeverity::Error,
+                        sheet_id: Some(parent.id),
+                        position: Some(children[first].position),
+                    });
+                }
+            }
+        }
+    }
+    // Empty label names and label-to-wire structure checks.
+    for sheet in &data.sheets {
+        let mut multi_wire_labels: BTreeSet<PointKey> = BTreeSet::new();
+        for label in &sheet.labels {
+            let position = Point::new(label.position.x, label.position.y);
+            if matches!(
+                label.label_type,
+                LabelType::Local | LabelType::Global | LabelType::Hierarchical
+            ) && label.name.trim().is_empty()
+            {
+                violations.push(ConnectivityViolation {
+                    rule_id: "empty_label_name".to_string(),
+                    description: "Label has an empty name".to_string(),
+                    severity: ViolationSeverity::Error,
+                    sheet_id: Some(sheet.id),
+                    position: Some(position),
+                });
+            }
+            if !position.x.is_finite() || !position.y.is_finite() {
+                continue;
+            }
+            let mut crossing_wires: BTreeSet<Uuid> = BTreeSet::new();
+            for wire in &sheet.wires {
+                for segment in wire.points.windows(2) {
+                    let [start, end] = segment else { continue };
+                    if position != *start
+                        && position != *end
+                        && point_on_segment(position, *start, *end)
+                    {
+                        crossing_wires.insert(wire.id);
+                    }
+                }
+            }
+            let key = point_key(sheet.id, position);
+            if crossing_wires.len() >= 2 && multi_wire_labels.insert(key) {
+                violations.push(ConnectivityViolation {
+                    rule_id: "label_multiple_wires".to_string(),
+                    description: "Label connects more than one wire".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(sheet.id),
+                    position: Some(position),
+                });
+            }
+        }
+    }
+    // Component field, power value, hidden-power and endpoint checks.
+    for component in &data.components {
+        let sheet_id = component_sheet.get(&component.id).copied();
+        for property in &component.properties {
+            if property.name != property.name.trim() {
+                let position = component
+                    .property_placements
+                    .iter()
+                    .find(|placement| placement.name == property.name)
+                    .map(|placement| placement.position)
+                    .unwrap_or(component.placement.position);
+                violations.push(ConnectivityViolation {
+                    rule_id: "field_name_whitespace".to_string(),
+                    description: format!(
+                        "Field name has leading or trailing whitespace: '{}'",
+                        property.name
+                    ),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id,
+                    position: Some(position),
+                });
+            }
+        }
+        let Some(symbol) = resolve_symbol(data, component) else {
+            continue;
+        };
+        let applied_pins: Vec<&Pin> =
+            symbol.pins.iter().filter(|pin| pin_applies(pin, component)).collect();
+        if symbol.power
+            && component_value(component).trim().is_empty()
+            && let Some(pin) = applied_pins.first()
+            && let Some(position) = component.placement.pin_connection(pin)
+        {
+            violations.push(ConnectivityViolation {
+                rule_id: "empty_power_value".to_string(),
+                description: "Power symbol has an empty value".to_string(),
                 severity: ViolationSeverity::Error,
-                sheet_id: component_sheet.get(&first.component_id).copied(),
-                position: Some(first.position),
+                sheet_id,
+                position: Some(position),
+            });
+        }
+        for pin in &applied_pins {
+            let Some(position) = component.placement.pin_connection(pin) else {
+                continue;
+            };
+            let electrical_type = effective_pin(pin, component).1;
+            if !symbol.power
+                && !pin.visible
+                && electrical_type == PinType::Power
+                && sheet_id.is_some_and(|sheet_id| {
+                    physical.connected_pin_points.contains(&point_key(sheet_id, position))
+                })
+            {
+                violations.push(ConnectivityViolation {
+                    rule_id: "wired_implicit_power".to_string(),
+                    description: "Wired hidden power input pin also connects globally by name"
+                        .to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id,
+                    position: Some(position),
+                });
+            }
+        }
+        // Only report the first off-grid pin of each symbol, like KiCad.
+        if let Some(pin) = applied_pins.iter().find(|pin| {
+            effective_pin(pin, component).1 != PinType::NoConnect
+                && component.placement.pin_connection(pin).is_some_and(point_off_connection_grid)
+        }) && let Some(position) = component.placement.pin_connection(pin)
+        {
+            violations.push(ConnectivityViolation {
+                rule_id: "endpoint_off_grid".to_string(),
+                description: "Symbol pin or wire end off connection grid".to_string(),
+                severity: ViolationSeverity::Warning,
+                sheet_id,
+                position: Some(position),
             });
         }
     }
-    // Duplicate and unannotated references.
-    let mut references: BTreeMap<String, Uuid> = BTreeMap::new();
+    for sheet in &data.sheets {
+        for wire in &sheet.wires {
+            if wire.points.len() < 2 {
+                continue;
+            }
+            let start = wire.points[0];
+            let end = wire.points[wire.points.len() - 1];
+            let off_grid = if point_off_connection_grid(start) {
+                Some(start)
+            } else if point_off_connection_grid(end) {
+                Some(end)
+            } else {
+                None
+            };
+            if let Some(position) = off_grid {
+                violations.push(ConnectivityViolation {
+                    rule_id: "endpoint_off_grid".to_string(),
+                    description: "Symbol pin or wire end off connection grid".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(sheet.id),
+                    position: Some(position),
+                });
+            }
+        }
+    }
+    // Ground-named power pins connected to a non-ground net on a symbol that
+    // has another power pin on a ground net.
+    for component in &data.components {
+        let Some(symbol) = resolve_symbol(data, component) else {
+            continue;
+        };
+        let sheet_id = component_sheet.get(&component.id).copied();
+        let mut has_ground_net = false;
+        let mut mismatched: Vec<(String, Point)> = Vec::new();
+        for pin in &symbol.pins {
+            if !pin_applies(pin, component) {
+                continue;
+            }
+            let (pin_name, electrical_type) = effective_pin(pin, component);
+            if !matches!(electrical_type, PinType::Power | PinType::PowerOut) {
+                continue;
+            }
+            let Some(position) = component.placement.pin_connection(pin) else {
+                continue;
+            };
+            let net_name = sheet_id
+                .and_then(|sheet_id| connectivity.net_at_point(sheet_id, position))
+                .map(|net| net.name.as_str())
+                .unwrap_or("");
+            let ground = is_ground_name(net_name);
+            if ground {
+                has_ground_net = true;
+            }
+            if is_ground_name(&pin_name) && !ground {
+                mismatched.push((pin_name, position));
+            }
+        }
+        if has_ground_net {
+            for (pin_name, position) in mismatched {
+                violations.push(ConnectivityViolation {
+                    rule_id: "ground_pin_not_ground".to_string(),
+                    description: format!("Pin {pin_name} not connected to ground net"),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id,
+                    position: Some(position),
+                });
+            }
+        }
+    }
+    // Similar names and local/global name collisions.
+    let mut named: Vec<NamedEntry> = Vec::new();
+    let mut push_named = |entry: NamedEntry| {
+        if entry.name.trim().is_empty() {
+            return;
+        }
+        let duplicate = named.iter().any(|existing| {
+            existing.name == entry.name
+                && existing.sheet_id == entry.sheet_id
+                && existing.position == entry.position
+                && existing.is_power_pin == entry.is_power_pin
+                && existing.is_global == entry.is_global
+                && existing.is_local_label == entry.is_local_label
+        });
+        if !duplicate {
+            named.push(entry);
+        }
+    };
+    for sheet in &data.sheets {
+        for label in &sheet.labels {
+            let position = Point::new(label.position.x, label.position.y);
+            push_named(NamedEntry {
+                name: label.name.clone(),
+                sheet_id: sheet.id,
+                position,
+                is_power_pin: false,
+                is_global: matches!(label.label_type, LabelType::Global | LabelType::Power),
+                is_local_label: label.label_type == LabelType::Local,
+            });
+        }
+    }
+    for sheet in &data.sheets {
+        for component in &data.components {
+            if component_sheet.get(&component.id) != Some(&sheet.id) {
+                continue;
+            }
+            let Some(symbol) = resolve_symbol(data, component) else {
+                continue;
+            };
+            for pin in &symbol.pins {
+                if !pin_applies(pin, component) {
+                    continue;
+                }
+                let (pin_name, electrical_type) = effective_pin(pin, component);
+                if !matches!(electrical_type, PinType::Power | PinType::PowerOut) {
+                    continue;
+                }
+                if !symbol.power && pin.visible {
+                    continue;
+                }
+                let Some(position) = component.placement.pin_connection(pin) else {
+                    continue;
+                };
+                let name =
+                    if symbol.power { component_value(component).to_string() } else { pin_name };
+                push_named(NamedEntry {
+                    name,
+                    sheet_id: sheet.id,
+                    position,
+                    is_power_pin: true,
+                    is_global: true,
+                    is_local_label: false,
+                });
+            }
+        }
+    }
+    let mut similar_groups: BTreeMap<String, Vec<&NamedEntry>> = BTreeMap::new();
+    for entry in &named {
+        similar_groups.entry(normalize_similar_label(&entry.name)).or_default().push(entry);
+    }
+    for entries in similar_groups.values() {
+        for first in 0..entries.len() {
+            for second in (first + 1)..entries.len() {
+                let a = entries[first];
+                let b = entries[second];
+                if a.name == b.name {
+                    continue;
+                }
+                if a.is_local_label && b.is_local_label && a.sheet_id != b.sheet_id {
+                    continue;
+                }
+                let (rule_id, description) = if a.is_power_pin && b.is_power_pin {
+                    ("similar_power", "Power pins are similar")
+                } else if a.is_power_pin || b.is_power_pin {
+                    ("similar_label_and_power", "Power pin and label are similar")
+                } else if a.name.trim().to_lowercase() == b.name.trim().to_lowercase() {
+                    ("similar_labels", "Labels are similar (lower/upper case difference only)")
+                } else {
+                    ("similar_labels", "Labels are similar")
+                };
+                violations.push(ConnectivityViolation {
+                    rule_id: rule_id.to_string(),
+                    description: description.to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: Some(a.sheet_id),
+                    position: Some(a.position),
+                });
+            }
+        }
+    }
+    let mut local_names: BTreeMap<String, &NamedEntry> = BTreeMap::new();
+    let mut global_names: BTreeMap<String, &NamedEntry> = BTreeMap::new();
+    for entry in &named {
+        if entry.is_local_label {
+            local_names.entry(entry.name.clone()).or_insert(entry);
+        }
+        if entry.is_global {
+            global_names.entry(entry.name.clone()).or_insert(entry);
+        }
+    }
+    for (name, global) in &global_names {
+        let Some(local) = local_names.get(name) else {
+            continue;
+        };
+        let power = global.is_power_pin && local.is_power_pin;
+        violations.push(ConnectivityViolation {
+            rule_id: if power {
+                "same_local_global_power".to_string()
+            } else {
+                "same_local_global_label".to_string()
+            },
+            description: if power {
+                "Local and global power symbols have same name".to_string()
+            } else {
+                "Local and global labels have same name".to_string()
+            },
+            severity: ViolationSeverity::Warning,
+            sheet_id: Some(global.sheet_id),
+            position: Some(global.position),
+        });
+    }
+    // Duplicate and unannotated references. Different units of one multi-unit
+    // symbol share a reference legally.
+    let mut reference_groups: BTreeMap<String, Vec<&Component>> = BTreeMap::new();
     for component in &data.components {
         let reference = component.reference_designator.trim();
         if reference.is_empty() || reference.contains('?') {
             violations.push(ConnectivityViolation {
-                rule_id: "unannotated-reference".to_string(),
+                rule_id: "unannotated".to_string(),
                 description: format!(
-                    "symbol \"{}\" is not annotated",
+                    "Symbol \"{}\" is not annotated",
                     component.reference_designator
                 ),
-                severity: ViolationSeverity::Warning,
+                severity: ViolationSeverity::Error,
                 sheet_id: component_sheet.get(&component.id).copied(),
                 position: Some(component.placement.position),
             });
         }
-        if !reference.is_empty() && references.insert(reference.to_string(), component.id).is_some()
-        {
+        if !reference.is_empty() {
+            reference_groups.entry(reference.to_string()).or_default().push(component);
+        }
+    }
+    for (reference, group) in &reference_groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let multi_unit = group.iter().all(|component| {
+            component.placement.unit != 0 && component.cache_lib_id() == group[0].cache_lib_id()
+        }) && {
+            let units: BTreeSet<u32> =
+                group.iter().map(|component| component.placement.unit).collect();
+            units.len() == group.len()
+        };
+        if multi_unit {
+            continue;
+        }
+        for component in group.iter().skip(1) {
             violations.push(ConnectivityViolation {
-                rule_id: "duplicate-reference".to_string(),
-                description: format!("reference \"{reference}\" is used more than once"),
+                rule_id: "duplicate_reference".to_string(),
+                description: format!("Reference \"{reference}\" is used more than once"),
                 severity: ViolationSeverity::Error,
                 sheet_id: component_sheet.get(&component.id).copied(),
                 position: Some(component.placement.position),
@@ -825,4 +2240,597 @@ fn pin_applies(pin: &Pin, component: &Component) -> bool {
         && (pin.body_style == 0
             || component.placement.body_style == 0
             || pin.body_style == component.placement.body_style)
+}
+
+/// Resolve a pin's selected alternate function, if one is set.
+fn effective_pin(pin: &Pin, component: &Component) -> (String, PinType) {
+    if let Some(alternate_name) = component
+        .pins
+        .iter()
+        .find(|placed| placed.number == pin.number && !placed.alternate.is_empty())
+        .map(|placed| placed.alternate.as_str())
+        && let Some(alternate) = pin.alternates.iter().find(|item| item.name == alternate_name)
+    {
+        return (alternate.name.clone(), alternate.electrical_type);
+    }
+    (pin.name.clone(), pin.electrical_type)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::component::{Component, ComponentPin, ComponentPlacement, ComponentProperty};
+    use core::sheet::{Label, LabelPosition, LabelType, NoConnect, Sheet, Wire};
+    use core::symbol::{PinAlternate, PinPosition, PinType};
+    use uuid::Uuid;
+
+    fn test_pin(number: &str, name: &str, electrical_type: PinType, x: f64, y: f64) -> Pin {
+        Pin {
+            id: Uuid::new_v4(),
+            number: number.to_string(),
+            name: name.to_string(),
+            electrical_type,
+            position: PinPosition { x, y, angle: 0.0 },
+            ..Pin::default()
+        }
+    }
+
+    fn test_component(
+        reference: &str,
+        library_id: &str,
+        x: f64,
+        y: f64,
+        pins: Vec<ComponentPin>,
+        value: &str,
+    ) -> Component {
+        Component {
+            id: Uuid::new_v4(),
+            reference_designator: reference.to_string(),
+            properties: vec![
+                ComponentProperty { name: "Reference".to_string(), value: reference.to_string() },
+                ComponentProperty { name: "Value".to_string(), value: value.to_string() },
+            ],
+            placement: ComponentPlacement {
+                position: Point::new(x, y),
+                rotation: 0.0,
+                unit: 1,
+                body_style: 1,
+                mirror: None,
+            },
+            library_id: library_id.to_string(),
+            pins,
+            ..Component::default()
+        }
+    }
+
+    fn test_label(name: &str, label_type: LabelType, x: f64, y: f64) -> Label {
+        Label {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            label_type,
+            position: LabelPosition { x, y, rotation: 0.0 },
+            ..Label::default()
+        }
+    }
+
+    #[test]
+    fn local_labels_are_qualified_per_sheet_and_do_not_duplicate() {
+        let root_id = Uuid::new_v4();
+        let child_id = Uuid::new_v4();
+        let r1 = test_component("R1", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        let r2 = test_component("R2", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        let symbol = Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            pins: vec![test_pin("1", "~", PinType::Passive, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            children: vec![child_id],
+            components: vec![r1.id],
+            labels: vec![test_label("A", LabelType::Local, 0.0, 0.0)],
+            ..Sheet::default()
+        };
+        let child = Sheet {
+            id: child_id,
+            name: "Sub".to_string(),
+            parent: Some(root_id),
+            components: vec![r2.id],
+            labels: vec![test_label("A", LabelType::Local, 0.0, 0.0)],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root, child],
+            symbols: vec![symbol],
+            components: vec![r1, r2],
+            ..SchematicData::default()
+        };
+
+        let connectivity = derive_connectivity(&data);
+        let names: Vec<&str> = connectivity.nets.iter().map(|net| net.name.as_str()).collect();
+        assert_eq!(names, vec!["/A", "/Sub/A"]);
+        assert_eq!(connectivity.nets[0].pins[0].reference, "R1");
+        assert_eq!(connectivity.nets[1].pins[0].reference, "R2");
+        let erc = crate::run_erc(&derive_netlist(&data));
+        assert!(erc.violations.iter().all(|v| v.rule_id != "duplicate-net-name"));
+    }
+
+    #[test]
+    fn global_label_name_beats_lexicographically_smaller_local_label() {
+        let r1 = test_component("R1", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        let symbol = Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            pins: vec![test_pin("1", "~", PinType::Passive, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![r1.id],
+            labels: vec![
+                test_label("ALOCAL", LabelType::Local, 0.0, 0.0),
+                test_label("ZGLOBAL", LabelType::Global, 0.0, 0.0),
+            ],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![symbol],
+            components: vec![r1],
+            ..SchematicData::default()
+        };
+
+        let connectivity = derive_connectivity(&data);
+        assert_eq!(connectivity.nets.len(), 1);
+        assert_eq!(connectivity.nets[0].name, "ZGLOBAL");
+    }
+
+    #[test]
+    fn hidden_power_pin_joins_global_net_and_power_symbols_are_not_netlist_components() {
+        let mut hidden = test_pin("8", "VCC", PinType::Power, 2.54, 0.0);
+        hidden.visible = false;
+        let ic_symbol = Symbol {
+            name: "Test:IC".to_string(),
+            library: "Test".to_string(),
+            pins: vec![test_pin("1", "IN", PinType::Input, 0.0, 0.0), hidden],
+            ..Symbol::default()
+        };
+        let power_symbol = Symbol {
+            name: "power:VCC".to_string(),
+            library: "power".to_string(),
+            power: true,
+            pins: vec![test_pin("1", "VCC", PinType::Power, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let u1 = test_component("U1", "Test:IC", 0.0, 0.0, Vec::new(), "IC");
+        let pwr = test_component("#PWR01", "power:VCC", 10.0, 0.0, Vec::new(), "VCC");
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![u1.id, pwr.id],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![ic_symbol, power_symbol],
+            components: vec![u1, pwr],
+            ..SchematicData::default()
+        };
+
+        let connectivity = derive_connectivity(&data);
+        let vcc = connectivity.nets.iter().find(|net| net.name == "VCC").expect("VCC net");
+        let pins: Vec<String> =
+            vcc.pins.iter().map(|pin| format!("{}.{}", pin.reference, pin.pin_number)).collect();
+        assert!(pins.contains(&"U1.8".to_string()), "VCC pins: {pins:?}");
+        assert!(pins.contains(&"#PWR01.1".to_string()), "VCC pins: {pins:?}");
+
+        let netlist = derive_netlist(&data);
+        assert_eq!(netlist.symbols.len(), 1);
+        assert_eq!(netlist.symbols[0].name, "U1");
+        let document = crate::to_kicad_netlist(&netlist);
+        assert!(document.contains("(ref \"U1\")"), "{document}");
+        assert!(document.contains("(pin \"8\")"), "{document}");
+        assert!(!document.contains("#PWR01"), "{document}");
+    }
+
+    #[test]
+    fn kicad_export_includes_components_fields_libparts_libraries_and_nets() {
+        let mut r1 = test_component("R1", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        r1.properties.push(ComponentProperty {
+            name: "Footprint".to_string(),
+            value: "Resistor_SMD:R_0805".to_string(),
+        });
+        let symbol = Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            properties: vec![
+                ComponentProperty { name: "Reference".to_string(), value: "R".to_string() },
+                ComponentProperty { name: "Value".to_string(), value: "R".to_string() },
+                ComponentProperty {
+                    name: "Description".to_string(),
+                    value: "Resistor".to_string(),
+                },
+            ],
+            pins: vec![test_pin("1", "~", PinType::Passive, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![r1.id],
+            labels: vec![test_label("SIG", LabelType::Local, 0.0, 0.0)],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![symbol],
+            components: vec![r1],
+            ..SchematicData::default()
+        };
+        let export = export_kicad_netlist(&data);
+        assert!(export.starts_with("(export (version \"E\")\n"), "{export}");
+        assert!(export.contains("(design"), "{export}");
+        assert!(export.contains("(ref \"R1\")"), "{export}");
+        assert!(export.contains("(value \"10k\")"), "{export}");
+        assert!(
+            export.contains("(field (name \"Footprint\") \"Resistor_SMD:R_0805\")"),
+            "{export}"
+        );
+        assert!(
+            export.contains("(libsource (lib \"Device\") (part \"R\") (description \"Resistor\"))"),
+            "{export}"
+        );
+        assert!(export.contains("(libpart"), "{export}");
+        assert!(export.contains("(libraries"), "{export}");
+        assert!(export.contains("(logical \"Device\")"), "{export}");
+        assert!(export.contains("(name \"/SIG\")"), "{export}");
+        assert!(export.contains("(pintype \"passive\")"), "{export}");
+        assert!(export.ends_with(")\n"));
+    }
+
+    #[test]
+    fn selected_alternate_pin_name_and_type_drive_erc() {
+        let mut pin = test_pin("1", "GPIO", PinType::Input, 0.0, 0.0);
+        pin.alternates =
+            vec![PinAlternate { name: "ALT".to_string(), electrical_type: PinType::Output }];
+        let symbol = Symbol {
+            name: "Test:U".to_string(),
+            library: "Test".to_string(),
+            pins: vec![pin],
+            ..Symbol::default()
+        };
+        let selected = vec![ComponentPin {
+            number: "1".to_string(),
+            uuid: None,
+            alternate: "ALT".to_string(),
+        }];
+        let u1 = test_component("U1", "Test:U", 0.0, 0.0, selected.clone(), "U");
+        let u2 = test_component("U2", "Test:U", 0.0, 0.0, selected, "U");
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![u1.id, u2.id],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![symbol],
+            components: vec![u1, u2],
+            ..SchematicData::default()
+        };
+
+        let connectivity = derive_connectivity(&data);
+        assert_eq!(connectivity.nets.len(), 1);
+        assert!(connectivity.nets[0].pins.iter().all(|pin| pin.pin_name == "ALT"));
+        let result = run_connectivity_erc(&data);
+        assert!(
+            result.violations.iter().any(|violation| violation.rule_id == "pin_to_pin"),
+            "expected output conflict from selected alternate: {:?}",
+            result.violations
+        );
+    }
+
+    #[test]
+    fn erc_matches_kicad_pin_conflicts_drivers_and_connectivity_rules() {
+        let resistor = Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            pins: vec![
+                test_pin("1", "~", PinType::Passive, 0.0, 0.0),
+                test_pin("2", "~", PinType::Passive, 0.0, -2.54),
+            ],
+            ..Symbol::default()
+        };
+        let input = Symbol {
+            name: "Test:IN".to_string(),
+            library: "Test".to_string(),
+            pins: vec![test_pin("1", "IN", PinType::Input, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let gnd = Symbol {
+            name: "power:GND".to_string(),
+            library: "power".to_string(),
+            power: true,
+            pins: vec![test_pin("1", "GND", PinType::Power, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let r1 = test_component("R1", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        let u1 = test_component("U1", "Test:IN", 0.0, 0.0, Vec::new(), "IN");
+        let r2 = test_component("R2", "Device:R", 30.0, 0.0, Vec::new(), "10k");
+        let pwr = test_component("#PWR01", "power:GND", 20.0, 0.0, Vec::new(), "GND");
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![r1.id, u1.id, r2.id, pwr.id],
+            wires: vec![Wire {
+                id: Uuid::new_v4(),
+                points: vec![Point::new(0.0, 0.0), Point::new(10.16, 0.0)],
+                ..Wire::default()
+            }],
+            labels: vec![
+                test_label("A", LabelType::Local, 2.54, 0.0),
+                test_label("B", LabelType::Global, 2.54, 0.0),
+                test_label("C", LabelType::Local, 30.0, 0.0),
+            ],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![resistor, input, gnd],
+            components: vec![r1, u1, r2, pwr],
+            ..SchematicData::default()
+        };
+
+        let result = run_connectivity_erc(&data);
+        let rules: Vec<&str> = result.violations.iter().map(|v| v.rule_id.as_str()).collect();
+        assert!(
+            result.violations.iter().all(|v| v.rule_id != "pin_not_driven"),
+            "a passive pin drives an input pin: {:?}",
+            result.violations
+        );
+        let multiple = result
+            .violations
+            .iter()
+            .find(|v| v.rule_id == "multiple_net_names")
+            .expect("multiple net names warning");
+        assert_eq!(
+            multiple.description,
+            "Both B and A are attached to the same items; B will be used in the netlist"
+        );
+        let wire = result
+            .violations
+            .iter()
+            .find(|v| v.rule_id == "unconnected_wire_endpoint")
+            .expect("dangling wire warning");
+        assert_eq!(wire.position, Some(Point::new(0.0, 0.0)));
+        assert!(rules.contains(&"isolated_pin_label"), "{rules:?}");
+        assert!(rules.contains(&"power_pin_not_driven"), "{rules:?}");
+        assert!(result.violations.iter().any(|v| {
+            v.rule_id == "pin_not_connected" && v.position == Some(Point::new(0.0, 2.54))
+        }));
+    }
+
+    #[test]
+    fn erc_reports_no_connect_flag_connected_and_dangling() {
+        let resistor = Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            pins: vec![
+                test_pin("1", "~", PinType::Passive, 0.0, 0.0),
+                test_pin("2", "~", PinType::Passive, 0.0, -2.54),
+            ],
+            ..Symbol::default()
+        };
+        let r1 = test_component("R1", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        let r2 = test_component("R2", "Device:R", 5.08, 0.0, Vec::new(), "10k");
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![r1.id, r2.id],
+            wires: vec![Wire {
+                id: Uuid::new_v4(),
+                points: vec![Point::new(0.0, 0.0), Point::new(5.08, 0.0)],
+                ..Wire::default()
+            }],
+            no_connects: vec![
+                NoConnect {
+                    id: Uuid::new_v4(),
+                    position: Point::new(0.0, 0.0),
+                    ..NoConnect::default()
+                },
+                NoConnect {
+                    id: Uuid::new_v4(),
+                    position: Point::new(5.08, 2.54),
+                    ..NoConnect::default()
+                },
+                NoConnect {
+                    id: Uuid::new_v4(),
+                    position: Point::new(20.0, 20.0),
+                    ..NoConnect::default()
+                },
+            ],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![resistor],
+            components: vec![r1, r2],
+            ..SchematicData::default()
+        };
+
+        let result = run_connectivity_erc(&data);
+        let connected =
+            result.violations.iter().filter(|v| v.rule_id == "no_connect_connected").count();
+        assert_eq!(connected, 1, "{:?}", result.violations);
+        let dangling =
+            result.violations.iter().filter(|v| v.rule_id == "no_connect_dangling").count();
+        assert_eq!(dangling, 1, "{:?}", result.violations);
+        let unconnected: Vec<Point> = result
+            .violations
+            .iter()
+            .filter(|v| v.rule_id == "pin_not_connected")
+            .filter_map(|v| v.position)
+            .collect();
+        assert_eq!(unconnected, vec![Point::new(0.0, 2.54)]);
+    }
+
+    #[test]
+    fn erc_severity_overrides_ignore_and_rewrite_findings() {
+        assert!(CONNECTIVITY_ERC_RULES.iter().any(|(id, severity)| {
+            *id == "pin_not_connected" && *severity == ViolationSeverity::Error
+        }));
+        assert!(CONNECTIVITY_ERC_RULES.iter().any(|(id, severity)| {
+            *id == "label_dangling" && *severity == ViolationSeverity::Error
+        }));
+        let result = ConnectivityErcResult {
+            valid: true,
+            violations: vec![
+                ConnectivityViolation {
+                    rule_id: "label_dangling".to_string(),
+                    description: "Label not connected".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: None,
+                    position: None,
+                },
+                ConnectivityViolation {
+                    rule_id: "similar_labels".to_string(),
+                    description: "Labels are similar".to_string(),
+                    severity: ViolationSeverity::Warning,
+                    sheet_id: None,
+                    position: None,
+                },
+            ],
+        };
+        let mut overrides: BTreeMap<String, Option<ViolationSeverity>> = BTreeMap::new();
+        overrides.insert("label_dangling".to_string(), Some(ViolationSeverity::Error));
+        overrides.insert("similar_labels".to_string(), None);
+        let adjusted = apply_erc_severity_overrides(result, &overrides);
+        assert!(!adjusted.valid);
+        assert_eq!(adjusted.violations.len(), 1);
+        assert_eq!(adjusted.violations[0].rule_id, "label_dangling");
+        assert_eq!(adjusted.violations[0].severity, ViolationSeverity::Error);
+    }
+
+    #[test]
+    fn erc_reports_name_value_grid_and_ground_rules() {
+        let resistor = Symbol {
+            name: "Device:R".to_string(),
+            library: "Device".to_string(),
+            pins: vec![test_pin("1", "~", PinType::Passive, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let ic = Symbol {
+            name: "Test:IC".to_string(),
+            library: "Test".to_string(),
+            pins: vec![
+                test_pin("1", "GND", PinType::PowerOut, 0.0, 0.0),
+                test_pin("2", "GND", PinType::PowerOut, 0.0, -2.54),
+            ],
+            ..Symbol::default()
+        };
+        let gnd = Symbol {
+            name: "power:GND".to_string(),
+            library: "power".to_string(),
+            power: true,
+            pins: vec![test_pin("1", "GND", PinType::Power, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let mut r1 = test_component("R1", "Device:R", 0.0, 0.0, Vec::new(), "10k");
+        r1.properties
+            .push(ComponentProperty { name: "Note ".to_string(), value: "trim me".to_string() });
+        let u1 = test_component("U1", "Test:IC", 20.32, 20.32, Vec::new(), "IC");
+        let pwr = test_component("#PWR01", "power:GND", 45.72, 45.72, Vec::new(), "");
+        let root_id = Uuid::new_v4();
+        let mut root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![r1.id, u1.id, pwr.id],
+            wires: vec![
+                Wire {
+                    id: Uuid::new_v4(),
+                    points: vec![Point::new(12.7, 12.7), Point::new(38.1, 12.7)],
+                    ..Wire::default()
+                },
+                Wire {
+                    id: Uuid::new_v4(),
+                    points: vec![Point::new(25.4, 0.0), Point::new(25.4, 25.4)],
+                    ..Wire::default()
+                },
+                Wire {
+                    id: Uuid::new_v4(),
+                    points: vec![Point::new(1.0, 1.0), Point::new(2.54, 1.27)],
+                    ..Wire::default()
+                },
+            ],
+            labels: vec![
+                test_label("GND", LabelType::Local, 20.32, 20.32),
+                test_label("VCC", LabelType::Global, 20.32, 22.86),
+                test_label("VCC", LabelType::Local, 30.48, 30.48),
+                test_label("vcc", LabelType::Global, 35.56, 35.56),
+                test_label("   ", LabelType::Local, 40.64, 40.64),
+                test_label("X", LabelType::Local, 25.4, 12.7),
+            ],
+            ..Sheet::default()
+        };
+        let child_a = Uuid::new_v4();
+        let child_b = Uuid::new_v4();
+        root.children = vec![child_a, child_b];
+        let dup_a = Sheet {
+            id: child_a,
+            name: "Dup".to_string(),
+            parent: Some(root_id),
+            position: Point::new(0.0, 0.0),
+            ..Sheet::default()
+        };
+        let dup_b = Sheet {
+            id: child_b,
+            name: "dup".to_string(),
+            parent: Some(root_id),
+            position: Point::new(10.16, 0.0),
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root, dup_a, dup_b],
+            symbols: vec![resistor, ic, gnd],
+            components: vec![r1, u1, pwr],
+            ..SchematicData::default()
+        };
+
+        let result = run_connectivity_erc(&data);
+        let rules: Vec<&str> = result.violations.iter().map(|v| v.rule_id.as_str()).collect();
+        for expected in [
+            "similar_labels",
+            "same_local_global_label",
+            "empty_label_name",
+            "empty_power_value",
+            "field_name_whitespace",
+            "endpoint_off_grid",
+            "label_multiple_wires",
+            "ground_pin_not_ground",
+            "duplicate_sheet_names",
+        ] {
+            assert!(rules.contains(&expected), "missing {expected}: {rules:?}");
+        }
+        assert!(result.violations.iter().any(|v| {
+            v.rule_id == "field_name_whitespace" && v.description.contains("'Note '")
+        }));
+        assert!(result.violations.iter().any(|v| {
+            v.rule_id == "endpoint_off_grid" && v.position == Some(Point::new(1.0, 1.0))
+        }));
+        assert!(result.violations.iter().any(|v| {
+            v.rule_id == "label_multiple_wires" && v.position == Some(Point::new(25.4, 12.7))
+        }));
+        assert!(result.violations.iter().any(|v| {
+            v.rule_id == "ground_pin_not_ground" && v.position == Some(Point::new(20.32, 22.86))
+        }));
+    }
 }

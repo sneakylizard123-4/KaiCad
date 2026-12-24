@@ -149,7 +149,7 @@ and [appearance panel](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#appeara
 |----------|--------|----------------------------|
 | Footprint library browser | **Missing** | `.kicad_mod` and KaiCad JSON library import/export engines exist below the GUI, but Studio has no integrated library browser, chooser, placement or project/global table manager. |
 | Footprint editor | **Missing** | No graphical editing of footprints, pads, graphics, fields, clearance overrides, 3D model associations or footprint wizards. |
-| Fabrication output | **Missing** | No Gerber plotting, Excellon drill, drill map/report, IPC-2581, ODB++, GenCAD, IPC-D-356 or fabrication-job workflow. |
+| Fabrication output | **Missing** | No Gerber plotting, Excellon drill, drill map/report, IPC-2585, ODB++, GenCAD, IPC-D-356 or fabrication-job workflow. |
 | Assembly output | **Missing** | No pick-and-place/position files, BOM, component association files or assembly plots. |
 | Printing and interchange output | **Missing** | No PDF/SVG/PostScript/DXF plotting, printing, Specctra DSN/session workflow or HyperLynx export. |
 | Mechanical CAD | **Missing** | No STEP, GLB, BREP, XAO, PLY, STL, STPZ, U3D, PDF3D, VRML or IDF export. |

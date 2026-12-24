@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (535 tests, clippy/fmt/doc/release all clean). Week 16 release
+> complete (585 tests, clippy/fmt/doc clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -151,19 +151,19 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **535 tests**, all passing:
+`cargo test --workspace` currently runs **585 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 145 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 53 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 179 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 60 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 92 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 24 |
-| `schematic` (`src/lib.rs` and modules) | 33 |
+| `schematic` (`src/lib.rs` and modules) | 42 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
 
@@ -326,10 +326,9 @@ junctions, labels, power symbols and sheet pins; Net Navigator highlights select
 nets, and the Electrical Rules Checker window shows findings with markers and
 go-to-sheet links. The launcher writes a sibling `.bak` before overwriting a
 schematic, keeps a hidden autosave snapshot while dirty and stores schematic
-display settings under the `.kicad_pro` `kaicad` key. Lasso/pin selection, buses
-and graphic shapes, a full symbol library manager/editor, pin-conflict ERC rules,
-sheet rename/delete/reused instances, full import/export workflows, preferences
-and cross-probing are not implemented.
+display settings under the `.kicad_pro` `kaicad` key. Lasso/pin selection, full bus unfolding/member connectivity, directive
+labels, complete graphic tool dialogs, a full symbol library manager/editor,
+reused-sheet annotation/instance tables and cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -388,10 +387,10 @@ inside schematics or project-wide file navigation yet.
 | Drop a file on the window | open that board |
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
-view auto-fits the board while the 2D views support zoom and pan; schematic
-buses/graphics, lasso/pin selection, a full symbol library manager/editor,
-pin-conflict ERC rules, sheet rename/delete/reused instances and full
-import/export workflows are not implemented; cross-probing is not implemented;
+view auto-fits the board while the 2D views support zoom and pan; schematic bus unfolding/member connectivity, full graphic tool dialogs,
+lasso/pin selection, a full symbol library manager/editor, reused-sheet
+annotation/instance tables and full import/export workflows are not
+implemented; cross-probing is not implemented;
 native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and

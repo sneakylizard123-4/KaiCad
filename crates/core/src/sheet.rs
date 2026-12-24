@@ -12,6 +12,15 @@ pub struct Sheet {
     pub children: Vec<Uuid>,
     pub components: Vec<Uuid>,
     pub wires: Vec<Wire>,
+    /// Bus lines drawn on this sheet.
+    #[serde(default)]
+    pub buses: Vec<Bus>,
+    /// Wire-to-bus entry strokes drawn on this sheet.
+    #[serde(default)]
+    pub bus_entries: Vec<BusEntry>,
+    /// Non-electrical line, shape and text objects drawn on this sheet.
+    #[serde(default)]
+    pub graphics: Vec<SheetGraphic>,
     pub labels: Vec<Label>,
     /// Source schematic filename for a child sheet; empty for the root sheet.
     #[serde(default)]
@@ -116,6 +125,166 @@ pub struct Wire {
 
 /// A point on a wire.
 pub type WirePoint = crate::geometry::Point;
+
+/// A bus line connecting two or more points on a schematic sheet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Bus {
+    /// Stable bus UUID from the source, or a deterministic fallback.
+    pub id: Uuid,
+    /// Ordered polyline points.
+    pub points: Vec<BusPoint>,
+    /// Source stroke and other unmodelled fields.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+/// A point on a bus.
+pub type BusPoint = crate::geometry::Point;
+
+/// A wire-to-bus entry stroke.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BusEntry {
+    /// Stable entry UUID from the source, or a deterministic fallback.
+    pub id: Uuid,
+    /// Entry start point in schematic millimetres.
+    pub position: crate::geometry::Point,
+    /// Entry offset in schematic millimetres; the end point is `position + size`.
+    pub size: crate::geometry::Point,
+    /// Source stroke and other unmodelled fields.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+impl BusEntry {
+    /// Entry end point in schematic millimetres.
+    pub fn end(&self) -> crate::geometry::Point {
+        crate::geometry::Point::new(self.position.x + self.size.x, self.position.y + self.size.y)
+    }
+}
+
+/// A non-electrical graphic object drawn on a schematic sheet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SheetGraphic {
+    /// An open line or polyline.
+    Polyline {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Ordered vertices.
+        points: Vec<crate::geometry::Point>,
+        /// Stroke width in millimetres; zero means the KiCad default.
+        #[serde(default)]
+        width: f64,
+        /// Whether the outline is filled.
+        #[serde(default)]
+        fill: bool,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+    /// A rectangle.
+    Rectangle {
+        /// Stable object UUID.
+        id: Uuid,
+        /// First corner.
+        start: crate::geometry::Point,
+        /// Opposite corner.
+        end: crate::geometry::Point,
+        /// Stroke width in millimetres; zero means the KiCad default.
+        #[serde(default)]
+        width: f64,
+        /// Whether the rectangle is filled.
+        #[serde(default)]
+        fill: bool,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+    /// A circle.
+    Circle {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Circle centre.
+        center: crate::geometry::Point,
+        /// Circle radius in millimetres.
+        radius: f64,
+        /// Stroke width in millimetres; zero means the KiCad default.
+        #[serde(default)]
+        width: f64,
+        /// Whether the circle is filled.
+        #[serde(default)]
+        fill: bool,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+    /// A circular arc through start, mid and end points.
+    Arc {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Arc start point.
+        start: crate::geometry::Point,
+        /// Point on the arc.
+        mid: crate::geometry::Point,
+        /// Arc end point.
+        end: crate::geometry::Point,
+        /// Stroke width in millimetres; zero means the KiCad default.
+        #[serde(default)]
+        width: f64,
+        /// Whether the arc is filled.
+        #[serde(default)]
+        fill: bool,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+    /// A text note.
+    Text {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Text content.
+        text: String,
+        /// Anchor position in schematic millimetres.
+        position: crate::geometry::Point,
+        /// Text rotation in degrees.
+        #[serde(default)]
+        rotation: f64,
+        /// Text height in schematic millimetres.
+        #[serde(default = "default_sheet_text_size")]
+        font_size: f64,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+}
+
+fn default_sheet_text_size() -> f64 {
+    1.27
+}
+
+impl SheetGraphic {
+    /// Stable UUID that identifies this graphic object.
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Polyline { id, .. }
+            | Self::Rectangle { id, .. }
+            | Self::Circle { id, .. }
+            | Self::Arc { id, .. }
+            | Self::Text { id, .. } => *id,
+        }
+    }
+
+    /// Stroke width in millimetres; zero means the KiCad default.
+    pub fn width(&self) -> f64 {
+        match self {
+            Self::Polyline { width, .. }
+            | Self::Rectangle { width, .. }
+            | Self::Circle { width, .. }
+            | Self::Arc { width, .. } => *width,
+            Self::Text { .. } => 0.0,
+        }
+    }
+}
 
 /// A label on a schematic sheet (net naming).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

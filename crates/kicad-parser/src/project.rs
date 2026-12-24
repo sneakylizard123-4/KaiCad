@@ -6,12 +6,13 @@
 //! that graph, merges child content into [`core::project::SchematicData`] while
 //! retaining each child's source document, and can write the hierarchy back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use core::project::SchematicData;
 use core::sheet::Sheet;
 use pcb::PcbDesign;
+use uuid::Uuid;
 
 use super::library_table::{LibraryTable, LibraryTableKind};
 use super::schematic::{SchematicImport, load_schematic, write_schematic};
@@ -55,9 +56,7 @@ impl ProjectBundle {
         let mut root = load_schematic(&root_path)?;
         warnings.append(&mut root.warnings);
         let base = root_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        let mut visited = BTreeSet::new();
-        visited.insert(canonical(&root_path));
-        merge_children(&mut root.data, &base, &mut visited, &mut warnings)?;
+        merge_children(&mut root.data, &base, &canonical(&root_path), &mut warnings)?;
 
         let (symbol_library_table, symbol_library_table_path) =
             load_optional_table(&base, LibraryTableKind::Symbol)?;
@@ -124,6 +123,7 @@ impl ProjectBundle {
             .unwrap_or_else(|| PathBuf::from("project.kicad_sch"));
         write_document(&root_document, output_dir.join(root_name))?;
 
+        let mut written_files = BTreeSet::new();
         for sheet in self.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
             let Some(source) = &sheet.source else {
                 continue;
@@ -131,8 +131,11 @@ impl ProjectBundle {
             if sheet.file_name.is_empty() {
                 continue;
             }
-            let document = self.document_for(sheet, false);
             let path = output_dir.join(&sheet.file_name);
+            if !written_files.insert(path.clone()) {
+                continue;
+            }
+            let document = self.document_for(sheet, false);
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -214,9 +217,19 @@ impl ProjectBundle {
         }
     }
 
-    /// Number of schematic files represented by this bundle.
+    /// Number of distinct schematic files represented by this bundle.
+    ///
+    /// Two sheet symbols can reference the same child file. Those are two
+    /// instances, not two files.
     pub fn sheet_file_count(&self) -> usize {
-        1 + self.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()).count()
+        let files: BTreeSet<&str> = self
+            .schematic
+            .sheets
+            .iter()
+            .filter(|sheet| sheet.parent.is_some() && !sheet.file_name.is_empty())
+            .map(|sheet| sheet.file_name.as_str())
+            .collect();
+        1 + files.len()
     }
 
     fn root_base(&self) -> PathBuf {
@@ -341,33 +354,135 @@ pub(crate) fn load_schematic_hierarchy(
     let path = path.as_ref();
     let mut root = load_schematic(path)?;
     let base = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let mut visited = BTreeSet::new();
-    visited.insert(canonical(path));
-    merge_children(&mut root.data, &base, &mut visited, &mut root.warnings)?;
+    merge_children(&mut root.data, &base, &canonical(path), &mut root.warnings)?;
     Ok(root)
+}
+
+fn has_ancestor_file(
+    data: &SchematicData,
+    sheet_paths: &BTreeMap<Uuid, PathBuf>,
+    parent_id: Uuid,
+    candidate: &Path,
+) -> bool {
+    let mut cursor = Some(parent_id);
+    let mut guard = 0usize;
+    while let Some(id) = cursor {
+        guard += 1;
+        if guard > data.sheets.len() + 1 {
+            return true;
+        }
+        if sheet_paths.get(&id).is_some_and(|path| path == candidate) {
+            return true;
+        }
+        cursor = data.sheets.iter().find(|sheet| sheet.id == id).and_then(|sheet| sheet.parent);
+    }
+    false
+}
+
+fn instance_uuid(instance_id: Uuid, kind: &str, original: Uuid) -> Uuid {
+    Uuid::new_v5(&instance_id, format!("kaicad-reused-sheet|{kind}|{original}").as_bytes())
+}
+
+/// Give a repeated use of one child file its own deterministic object IDs.
+///
+/// The first loaded instance keeps the source UUIDs. Later instances clone
+/// their objects with UUIDs derived from the sheet-symbol UUID and the source
+/// UUID, so selections, wires and components do not collide.
+fn remap_reused_instance(
+    child_data: &mut SchematicData,
+    child_root: &mut Sheet,
+    instance_id: Uuid,
+) {
+    for (new_id, component) in
+        child_root.components.iter_mut().zip(child_data.components.iter_mut())
+    {
+        let original = component.id;
+        let remapped = instance_uuid(instance_id, "component", original);
+        component.id = remapped;
+        *new_id = remapped;
+    }
+    for wire in &mut child_root.wires {
+        wire.id = instance_uuid(instance_id, "wire", wire.id);
+    }
+    for bus in &mut child_root.buses {
+        bus.id = instance_uuid(instance_id, "bus", bus.id);
+    }
+    for entry in &mut child_root.bus_entries {
+        entry.id = instance_uuid(instance_id, "bus-entry", entry.id);
+    }
+    for graphic in &mut child_root.graphics {
+        match graphic {
+            core::sheet::SheetGraphic::Polyline { id, .. }
+            | core::sheet::SheetGraphic::Rectangle { id, .. }
+            | core::sheet::SheetGraphic::Circle { id, .. }
+            | core::sheet::SheetGraphic::Arc { id, .. }
+            | core::sheet::SheetGraphic::Text { id, .. } => {
+                *id = instance_uuid(instance_id, "graphic", *id);
+            }
+        }
+    }
+    for label in &mut child_root.labels {
+        label.id = instance_uuid(instance_id, "label", label.id);
+    }
+    for junction in &mut child_root.junctions {
+        junction.id = instance_uuid(instance_id, "junction", junction.id);
+    }
+    for no_connect in &mut child_root.no_connects {
+        no_connect.id = instance_uuid(instance_id, "no-connect", no_connect.id);
+    }
+    let mut sheet_ids: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+    for sheet in &mut child_data.sheets {
+        let remapped = instance_uuid(instance_id, "sheet", sheet.id);
+        sheet_ids.insert(sheet.id, remapped);
+        sheet.id = remapped;
+    }
+    for sheet in &mut child_data.sheets {
+        if let Some(parent) = sheet.parent {
+            if let Some(remapped) = sheet_ids.get(&parent) {
+                sheet.parent = Some(*remapped);
+            }
+        }
+        for child in &mut sheet.children {
+            if let Some(remapped) = sheet_ids.get(child) {
+                *child = *remapped;
+            }
+        }
+    }
 }
 
 fn merge_children(
     data: &mut SchematicData,
     base: &Path,
-    visited: &mut BTreeSet<PathBuf>,
+    root_path: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<(), ParseError> {
+    let mut sheet_bases: BTreeMap<Uuid, PathBuf> = BTreeMap::new();
+    let mut sheet_paths: BTreeMap<Uuid, PathBuf> = BTreeMap::new();
+    let mut loaded_files: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(root) = data.sheets.iter().find(|sheet| sheet.parent.is_none()) {
+        sheet_bases.insert(root.id, base.to_path_buf());
+        sheet_paths.insert(root.id, root_path.to_path_buf());
+    }
     let mut index = 0;
     while index < data.sheets.len() {
         let (parent_id, file_name) = {
             let sheet = &data.sheets[index];
-            (sheet.id, sheet.file_name.clone())
+            (sheet.parent, sheet.file_name.clone())
         };
-        if data.sheets[index].parent.is_none() || file_name.is_empty() {
+        let Some(parent_id) = parent_id else {
+            index += 1;
+            continue;
+        };
+        if file_name.is_empty() {
             index += 1;
             continue;
         }
-
+        let sheet_base =
+            sheet_bases.get(&data.sheets[index].id).cloned().unwrap_or_else(|| base.to_path_buf());
         let path = if Path::new(&file_name).is_absolute() {
             PathBuf::from(&file_name)
         } else {
-            base.join(&file_name)
+            sheet_base.join(&file_name)
         };
         if !path.exists() {
             warnings.push(format!("child sheet file is missing: {}", path.display()));
@@ -375,11 +490,13 @@ fn merge_children(
             continue;
         }
         let canonical_path = canonical(&path);
-        if !visited.insert(canonical_path.clone()) {
+        if has_ancestor_file(data, &sheet_paths, parent_id, &canonical_path) {
             warnings.push(format!("skipped recursive sheet cycle at {}", path.display()));
             index += 1;
             continue;
         }
+        let reused_instance = loaded_files.contains(&canonical_path);
+        loaded_files.insert(canonical_path.clone());
 
         let SchematicImport { data: mut child_data, warnings: mut child_warnings } =
             load_schematic(&path)?;
@@ -390,11 +507,17 @@ fn merge_children(
             continue;
         }
         let mut child_root = child_data.sheets.remove(0);
+        if reused_instance {
+            remap_reused_instance(&mut child_data, &mut child_root, data.sheets[index].id);
+        }
 
         let components = child_root.components.clone();
         {
             let sheet = &mut data.sheets[index];
             sheet.wires = std::mem::take(&mut child_root.wires);
+            sheet.buses = std::mem::take(&mut child_root.buses);
+            sheet.bus_entries = std::mem::take(&mut child_root.bus_entries);
+            sheet.graphics = std::mem::take(&mut child_root.graphics);
             sheet.labels = std::mem::take(&mut child_root.labels);
             sheet.junctions = std::mem::take(&mut child_root.junctions);
             sheet.no_connects = std::mem::take(&mut child_root.no_connects);
@@ -402,12 +525,15 @@ fn merge_children(
             sheet.source = child_data.source.take();
             sheet.children.clear();
         }
+        sheet_paths.insert(data.sheets[index].id, canonical_path.clone());
         data.components.extend(child_data.components);
         data.symbols.extend(child_data.symbols);
         data.nets.extend(child_data.nets);
 
+        let child_base = path.parent().unwrap_or(&sheet_base).to_path_buf();
         for mut child_sheet in child_data.sheets {
             child_sheet.parent = Some(parent_id);
+            sheet_bases.insert(child_sheet.id, child_base.clone());
             data.sheets[index].children.push(child_sheet.id);
             data.sheets.push(child_sheet);
         }
@@ -433,4 +559,139 @@ fn sibling_with_extension(path: &Path, extension: &str) -> Option<PathBuf> {
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProjectBundle;
+    use core::sheet::Sheet;
+
+    #[test]
+    fn nested_child_sheets_resolve_relative_to_their_parent_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("root.kicad_sch");
+        let child_dir = directory.path().join("sub");
+        std::fs::create_dir_all(&child_dir).expect("create sub directory");
+        std::fs::write(
+            &root,
+            r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "10000000-0000-0000-0000-000000000001")
+  (lib_symbols)
+  (sheet (at 50 50) (size 25 25)
+    (property "Sheetname" "Sub" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (property "Sheetfile" "sub/child2.kicad_sch" (at 50 75 0) (effects (font (size 1.27 1.27))))
+    (uuid "20000000-0000-0000-0000-000000000001"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write root");
+        std::fs::write(
+            child_dir.join("child2.kicad_sch"),
+            r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "30000000-0000-0000-0000-000000000001")
+  (lib_symbols)
+  (sheet (at 50 50) (size 25 25)
+    (property "Sheetname" "A" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (property "Sheetfile" "grand.kicad_sch" (at 50 75 0) (effects (font (size 1.27 1.27))))
+    (uuid "40000000-0000-0000-0000-000000000001"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write child");
+        std::fs::write(
+            child_dir.join("grand.kicad_sch"),
+            r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "50000000-0000-0000-0000-000000000001")
+  (lib_symbols)
+  (label "G" (at 10 10 0) (effects (font (size 1.27 1.27)))
+    (uuid "60000000-0000-0000-0000-000000000001"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write grandchild");
+
+        let bundle = ProjectBundle::load(&root).expect("load project");
+        assert!(
+            bundle.warnings.iter().all(|warning| !warning.contains("missing")),
+            "unexpected missing-file warning: {:?}",
+            bundle.warnings
+        );
+        assert!(
+            bundle.schematic.sheets.iter().any(|sheet| {
+                sheet.name == "A" && sheet.labels.iter().any(|label| label.name == "G")
+            }),
+            "nested grandchild content was not loaded: {:?}",
+            bundle.schematic.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn reused_sheet_file_loads_two_instances_and_saves_it_once() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("root.kicad_sch");
+        std::fs::write(
+            &root,
+            r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "10000000-0000-0000-0000-000000000010")
+  (lib_symbols)
+  (sheet (at 50 50) (size 25 25)
+    (property "Sheetname" "First" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (property "Sheetfile" "channel.kicad_sch" (at 50 75 0) (effects (font (size 1.27 1.27))))
+    (uuid "20000000-0000-0000-0000-000000000011"))
+  (sheet (at 100 50) (size 25 25)
+    (property "Sheetname" "Second" (at 100 50 0) (effects (font (size 1.27 1.27))))
+    (property "Sheetfile" "channel.kicad_sch" (at 100 75 0) (effects (font (size 1.27 1.27))))
+    (uuid "20000000-0000-0000-0000-000000000012"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write root");
+        std::fs::write(
+            directory.path().join("channel.kicad_sch"),
+            r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "30000000-0000-0000-0000-000000000013")
+  (lib_symbols)
+  (bus (pts (xy 0 0) (xy 10 0)) (stroke (width 0)) (uuid "30000000-0000-0000-0000-000000000014"))
+  (symbol (lib_id "Device:R") (at 5 5 0) (unit 1)
+    (property "Reference" "R1" (at 5 5 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "1k" (at 5 5 0))
+    (uuid "30000000-0000-0000-0000-000000000015"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write channel");
+
+        let bundle = ProjectBundle::load(&root).expect("load project");
+        assert!(
+            bundle.warnings.iter().all(|warning| !warning.contains("cycle")),
+            "reused sheet was treated as a cycle: {:?}",
+            bundle.warnings
+        );
+        let instances: Vec<&Sheet> =
+            bundle.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()).collect();
+        assert_eq!(instances.len(), 2);
+        assert_ne!(instances[0].id, instances[1].id);
+        assert_eq!(instances[0].file_name, "channel.kicad_sch");
+        assert_eq!(instances[1].file_name, "channel.kicad_sch");
+        assert_eq!(instances[0].components.len(), 1);
+        assert_eq!(instances[1].components.len(), 1);
+        assert_ne!(instances[0].components[0], instances[1].components[0]);
+        assert_eq!(instances[0].buses.len(), 1);
+        assert_eq!(instances[1].buses.len(), 1);
+        assert_ne!(instances[0].buses[0].id, instances[1].buses[0].id);
+        assert_eq!(bundle.sheet_file_count(), 2);
+
+        let output = tempfile::tempdir().expect("output dir");
+        bundle.save(output.path()).expect("save bundle");
+        let child_files: Vec<_> = std::fs::read_dir(output.path())
+            .expect("read output")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "kicad_sch"))
+            .collect();
+        assert_eq!(child_files.len(), 2, "root plus one shared child file");
+        let reopened = ProjectBundle::load(output.path().join("root.kicad_sch")).expect("reopen");
+        let reopened_instances =
+            reopened.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()).count();
+        assert_eq!(reopened_instances, 2);
+    }
 }

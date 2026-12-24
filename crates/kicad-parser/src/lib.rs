@@ -18,7 +18,9 @@ pub mod schematic;
 use std::fmt;
 use std::path::Path;
 
-use core::symbol::{Pin, PinDirection, PinPosition, PinType, Symbol};
+use std::collections::BTreeMap;
+
+use core::symbol::{Pin, PinAlternate, PinDirection, PinPosition, PinType, Symbol};
 use core::symbol_library::{SymbolLibrary, SymbolLibrarySource};
 pub use library_table::{
     LibraryEntry, LibraryTable, LibraryTableKind, load_library_table, parse_library_table,
@@ -95,11 +97,23 @@ pub fn parse_symbol_library(path: impl AsRef<Path>) -> Result<SymbolLibrary, Par
     }
 
     let name = library_name(path);
-    let mut symbols = Vec::new();
+    let mut nodes = BTreeMap::new();
     for item in items.iter().skip(1) {
         if item.head() == Some("symbol") {
-            symbols.push(parse_symbol(item, &name)?);
+            let symbol_name = item
+                .items()
+                .and_then(|values| values.get(1))
+                .and_then(SExpr::atom)
+                .ok_or_else(|| ParseError::Syntax("symbol is missing its name".to_string()))?
+                .to_string();
+            nodes.insert(symbol_name, item);
         }
+    }
+    let mut cache = BTreeMap::new();
+    let mut visiting = Vec::new();
+    let mut symbols = Vec::with_capacity(nodes.len());
+    for symbol_name in nodes.keys() {
+        symbols.push(resolve_symbol(symbol_name, &nodes, &name, &mut cache, &mut visiting)?);
     }
 
     let id = library_id(&name, &symbols);
@@ -127,6 +141,94 @@ fn library_id(name: &str, symbols: &[Symbol]) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes())
 }
 
+fn resolve_symbol(
+    name: &str,
+    nodes: &BTreeMap<String, &SExpr>,
+    library: &str,
+    cache: &mut BTreeMap<String, Symbol>,
+    visiting: &mut Vec<String>,
+) -> Result<Symbol, ParseError> {
+    if let Some(symbol) = cache.get(name) {
+        return Ok(symbol.clone());
+    }
+    let Some(node) = nodes.get(name) else {
+        return Err(ParseError::Unsupported(format!(
+            "symbol '{name}' is not defined in library '{library}'"
+        )));
+    };
+    let parsed = parse_symbol(node, library)?;
+    let extends = node
+        .child("extends")
+        .and_then(|values| values.get(1))
+        .and_then(SExpr::atom)
+        .map(|value| value.rsplit(':').next().unwrap_or(value).to_string());
+    let Some(base_name) = extends else {
+        cache.insert(name.to_string(), parsed.clone());
+        return Ok(parsed);
+    };
+    if visiting.iter().any(|item| item == name) || !nodes.contains_key(&base_name) {
+        cache.insert(name.to_string(), parsed.clone());
+        return Ok(parsed);
+    }
+    visiting.push(name.to_string());
+    let base = resolve_symbol(&base_name, nodes, library, cache, visiting)?;
+    visiting.pop();
+    let derived = inherit_symbol(&base, parsed, node);
+    cache.insert(name.to_string(), derived.clone());
+    Ok(derived)
+}
+
+fn inherit_symbol(base: &Symbol, child: Symbol, node: &SExpr) -> Symbol {
+    let mut properties = base.properties.clone();
+    for property in &child.properties {
+        if let Some(existing) = properties.iter_mut().find(|item| item.name == property.name) {
+            *existing = property.clone();
+        } else {
+            properties.push(property.clone());
+        }
+    }
+    let has_pin_names = node.child("pin_names").is_some();
+    let has_pin_numbers = node.child("pin_numbers").is_some();
+    let has_power = node.child("power").is_some();
+    let pins = if child.pins.is_empty() {
+        base.pins
+            .iter()
+            .enumerate()
+            .map(|(ordinal, pin)| {
+                let mut inherited = pin.clone();
+                inherited.id = Uuid::new_v5(
+                    &Uuid::NAMESPACE_OID,
+                    format!("kicad-pin|{}|{}|{ordinal}", child.id, inherited.number).as_bytes(),
+                );
+                inherited
+            })
+            .collect()
+    } else {
+        child.pins.clone()
+    };
+    Symbol {
+        id: child.id,
+        name: child.name,
+        pins,
+        library: child.library,
+        graphics: if child.graphics.is_empty() { base.graphics.clone() } else { child.graphics },
+        pin_names_visible: if has_pin_names {
+            child.pin_names_visible
+        } else {
+            base.pin_names_visible
+        },
+        pin_numbers_visible: if has_pin_numbers {
+            child.pin_numbers_visible
+        } else {
+            base.pin_numbers_visible
+        },
+        pin_name_offset: if has_pin_names { child.pin_name_offset } else { base.pin_name_offset },
+        properties,
+        power: if has_power { child.power } else { base.power },
+        power_global: if has_power { child.power_global } else { base.power_global },
+    }
+}
+
 pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseError> {
     let items =
         node.items().ok_or_else(|| ParseError::Syntax("symbol must be a list".to_string()))?;
@@ -146,6 +248,7 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
     let mut pin_name_offset = core::symbol::DEFAULT_PIN_NAME_OFFSET;
     let mut properties = Vec::new();
     let mut power = false;
+    let mut power_global = false;
     for item in items.iter().skip(2) {
         match item.head() {
             Some("property") => {
@@ -159,13 +262,15 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
                     });
                 }
             }
+            Some("power") => {
+                power = true;
+                power_global = item.items().is_some_and(|values| {
+                    values.iter().skip(1).any(|v| v.atom() == Some("global"))
+                });
+            }
             Some("_" | "extends") => {}
-            _ if item.atom() == Some("power") => power = true,
             _ => {}
         }
-    }
-    if items.iter().skip(2).any(|item| item.head() == Some("power")) {
-        power = true;
     }
     collect_symbol_body(
         node,
@@ -189,6 +294,7 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
         pin_name_offset,
         properties,
         power,
+        power_global,
     })
 }
 
@@ -248,7 +354,7 @@ fn collect_symbol_body(
                 graphics.push(graphic);
             }
             Some("pin_names") => {
-                if item_has_flag(item, "hide") {
+                if has_hide_flag(item) {
                     *pin_names_visible = false;
                 }
                 if let Some(offset) = child_number(item, "offset") {
@@ -256,7 +362,7 @@ fn collect_symbol_body(
                 }
             }
             Some("pin_numbers") => {
-                if item_has_flag(item, "hide") {
+                if has_hide_flag(item) {
                     *pin_numbers_visible = false;
                 }
             }
@@ -337,7 +443,20 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid, ordinal: usize) -> Result<Pin, Parse
         .unwrap_or(core::symbol::DEFAULT_PIN_LENGTH);
     let unit = child_u32(node, "unit").unwrap_or(1);
     let body_style = child_u32(node, "convert").unwrap_or(1);
-    let visible = !item_has_flag(node, "hide");
+    let visible = !has_hide_flag(node);
+    let alternates = node
+        .items()
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| item.head() == Some("alternate"))
+        .filter_map(|item| {
+            let values = item.items()?;
+            Some(PinAlternate {
+                name: values.get(1)?.atom()?.to_string(),
+                electrical_type: pin_type(values.get(2).and_then(SExpr::atom).unwrap_or_default()),
+            })
+        })
+        .collect();
     let graphic = match graphic_style {
         "line" => core::symbol::PinGraphic::Line,
         "inverted" => core::symbol::PinGraphic::Inverted,
@@ -369,6 +488,7 @@ fn parse_pin(node: &SExpr, symbol_id: Uuid, ordinal: usize) -> Result<Pin, Parse
         graphic,
         visible,
         source_ordinal: ordinal,
+        alternates,
     })
 }
 
@@ -614,7 +734,8 @@ fn pin_type(kicad: &str) -> PinType {
         "bidirectional" => PinType::Bidirectional,
         "passive" => PinType::Passive,
         "free" => PinType::Free,
-        "power_in" | "power_out" => PinType::Power,
+        "power_in" => PinType::Power,
+        "power_out" => PinType::PowerOut,
         "open_collector" => PinType::OpenCollector,
         "open_emitter" => PinType::OpenEmitter,
         "tri_state" => PinType::TriState,
@@ -1067,5 +1188,72 @@ mod tests {
         assert_eq!(symbol.pins[1].graphic, PinGraphic::Clock);
         assert_eq!(symbol.pins[2].graphic, PinGraphic::InputLow);
         assert_eq!(symbol.pins[0].unit, 1);
+    }
+
+    #[test]
+    fn derived_symbols_inherit_pins_graphics_and_flags_but_keep_own_properties() {
+        let library = parse_fixture(
+            r#"(symbol "74LS05"
+                 (pin_numbers (hide yes))
+                 (property "Value" "74LS05")
+                 (symbol "74LS05_1_1"
+                   (rectangle (start -1 -1) (end 1 1))
+                   (pin input line (at -5 0 0) (name "A") (number "1"))
+                   (pin open_collector line (at 5 0 180) (name "Y") (number "2"))))
+               (symbol "74LS06"
+                 (extends "74LS05")
+                 (property "Value" "74LS06")
+                 (property "Datasheet" "http://example.test/74LS06"))
+               (symbol "74LS06N" (extends "74LS06"))"#,
+        );
+
+        assert_eq!(library.symbols.len(), 3);
+        let derived = library.symbols.iter().find(|s| s.name == "74LS06").expect("74LS06");
+        assert_eq!(derived.pins.len(), 2);
+        assert_eq!(derived.graphics.len(), 1);
+        assert!(!derived.pin_numbers_visible);
+        assert_eq!(derived.properties.iter().filter(|p| p.name == "Value").count(), 1);
+        assert_eq!(
+            derived.properties.iter().find(|p| p.name == "Value").map(|p| p.value.as_str()),
+            Some("74LS06")
+        );
+        let grandchild = library.symbols.iter().find(|s| s.name == "74LS06N").expect("74LS06N");
+        assert_eq!(grandchild.pins.len(), 2);
+        assert_eq!(grandchild.graphics.len(), 1);
+        assert_eq!(
+            grandchild.properties.iter().find(|p| p.name == "Datasheet").map(|p| p.value.as_str()),
+            Some("http://example.test/74LS06")
+        );
+        assert_ne!(derived.id, grandchild.id);
+        assert_ne!(derived.pins[0].id, grandchild.pins[0].id);
+    }
+
+    #[test]
+    fn new_hide_syntax_alternates_power_out_and_global_power_parse() {
+        use core::symbol::{PinAlternate, PinType};
+
+        let library = parse_fixture(
+            r#"(symbol "Test:IC"
+                 (power global)
+                 (pin_names (offset 0) (hide yes))
+                 (pin_numbers (hide yes))
+                 (symbol "IC_1_1"
+                   (pin power_out line (at 0 0 0) hide
+                     (name "VDD") (number "1")
+                     (alternate "ALT" input line))
+                   (pin power_in line (at 2 0 180) (name "GND") (number "2"))))"#,
+        );
+        let symbol = &library.symbols[0];
+        assert!(symbol.power);
+        assert!(symbol.power_global);
+        assert!(!symbol.pin_names_visible);
+        assert!(!symbol.pin_numbers_visible);
+        assert!(!symbol.pins[0].visible);
+        assert!(matches!(symbol.pins[0].electrical_type, PinType::PowerOut));
+        assert!(matches!(symbol.pins[1].electrical_type, PinType::Power));
+        assert_eq!(
+            symbol.pins[0].alternates,
+            vec![PinAlternate { name: "ALT".to_string(), electrical_type: PinType::Input }]
+        );
     }
 }

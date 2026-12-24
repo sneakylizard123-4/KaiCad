@@ -80,6 +80,8 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 
 ### M2 — Core object editing parity (minimum usable editing, partial)
 
+**UI-24 note:** sheet text, lines/polylines, rectangles, circles and arcs can be parsed, rendered, placed through undoable document APIs (`place_sheet_text`, `place_sheet_polyline`, `place_sheet_rectangle`, `place_sheet_circle`, `place_sheet_arc`) and round-tripped; a `T` Text tool is wired in the GUI. Rectangle/circle/arc interactive tools, selection/deletion of buses and graphics, and style dialogs remain open.
+
 **Goal:** Daily schematic edits beyond placement.
 
 **Landed slices (UI-8, UI-10, UI-11):** arrow-key/API nudge and pointer
@@ -91,8 +93,9 @@ retained, atomic Reference/Value/Footprint editing with instance-reference
 save/reopen coverage, Shift/Ctrl additive selection, Rectangle box selection,
 multi-object move/delete, Cut/Copy/Paste/Duplicate with fresh deterministic
 UUIDs and general/custom field add/edit/remove, plus field style/position/
-visibility controls and selected-label renaming (UI-14). **Remaining:** lasso
-selection, general property dialogs and wire-preserving drag semantics.
+visibility controls, selected-label renaming and orientation editing (UI-14,
+UI-21) and undoable child-sheet rename/delete/reorder (UI-22). **Remaining:**
+lasso selection, general property dialogs and wire-preserving drag semantics.
 
 **Scope**
 - Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
@@ -110,7 +113,7 @@ selection, general property dialogs and wire-preserving drag semantics.
 
 **Goal:** Wire tool behaves like KiCad for practical capture.
 
-**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset. Wire segment editing, 45-degree doglegs and bus/directive connectivity remain open.
+**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset; UI-21 added KiCad rule IDs, the 12×12 pin-conflict matrix, driver rules, persisted rule severities/exclusions and editable label orientation. UI-24 added typed buses, bus entries, a continuous `B` bus tool, and rendered/round-tripped bus objects. Wire segment editing, 45-degree doglegs, bus unfolding/member connectivity and directive labels remain open.
 
 **Scope**
 - Endpoint snapping to pin endpoints/junctions/wire endpoints (not grid-only).
@@ -128,7 +131,7 @@ selection, general property dialogs and wire-preserving drag semantics.
 
 **Goal:** Work across real multi-sheet KiCad projects.
 
-**Status note:** UI-14 landed recursive child-sheet loading and saving, active-sheet editing, hierarchy click and canvas double-click sheet switching, Back/Up/Forward navigation, active sheet path/breadcrumb display, undoable child-sheet creation with unique files, hierarchical label placement, synchronized typed sheet pins and root/direct-child hierarchy export. Used-once/reused-instance trees, sheet rename/delete/reorder and full sheet property dialogs remain open.
+**Status note:** UI-14 landed recursive child-sheet loading and saving, active-sheet editing, hierarchy click and canvas double-click sheet switching, Back/Up/Forward navigation, active sheet path/breadcrumb display, undoable child-sheet creation with unique files, hierarchical label placement, synchronized typed sheet pins and root/direct-child hierarchy export. UI-22 added child-sheet rename, delete with confirmation and sibling reorder as undoable edits that round-trip. UI-23 added the Sheet Properties dialog (name, file, position, size) and row-targeted child creation. UI-24 loads repeated references to one child file as distinct sheet instances with deterministic per-instance object IDs, keeps true ancestor cycles skipped, and writes each shared child file once. Per-instance reference/page tables, sheet page-number editing, new top-level-sheet actions and page/title-block settings remain open.
 
 **Scope**
 - Load/display sheet hierarchy (root + child sheets) from project/schematic references.
@@ -161,7 +164,7 @@ selection, general property dialogs and wire-preserving drag semantics.
 
 **Goal:** Trustworthy editing loop.
 
-**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and active-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. UI-13 added Find (`Ctrl+F`) pane focus, Enter/click select-and-center and Zoom to Selected Objects. UI-14 added geometry-derived nets, Net Navigator highlight, ERC window/markers/navigation, field style controls, Symbol Fields Table, literal find/replace, right-click canvas context menus, schematic autosave/backup and per-project display settings. Find next/previous, richer ERC exclusions/severity configuration, preferences, hotkey editing and file netlist export remain open.
+**Status note:** UI-9 landed the source-aligned schematic menu bar, Search bottom pane (symbols and active-sheet labels, click to select, `Ctrl+G`), automatic Selection Filter and `Ctrl+H` Schematic Hierarchy toggle. UI-13 added Find (`Ctrl+F`) pane focus, Enter/click select-and-center and Zoom to Selected Objects. UI-14 added geometry-derived nets, Net Navigator highlight, ERC window/markers/navigation, field style controls, Symbol Fields Table, literal find/replace, right-click canvas context menus, schematic autosave/backup and per-project display settings. UI-20 added the Annotate Schematic dialog and UI-21 added KiCad-aligned connectivity ERC rules, persisted rule severities and exclusions, editable label orientation and KiCad E-format netlist export. Find next/previous, remaining ERC providers, general preferences, hotkey editing and remaining output formats remain open.
 
 **Scope**
 - ERC UI action + markers panel/navigation (using/expanding existing schematic ERC engine).

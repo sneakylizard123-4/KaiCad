@@ -281,7 +281,7 @@ define_schematic_actions! {
     PlaceSymbols => ("Place Symbols", None, Some("A"), AddComponent, true),
     PlacePowerSymbols => ("Place Power Symbols", None, Some("P"), AddPower, true),
     DrawWires => ("Draw Wires", None, Some("W"), AddLine, true),
-    DrawBuses => ("Draw Buses", None, Some("B"), AddBus, false),
+    DrawBuses => ("Draw Buses", None, Some("B"), AddBus, true),
     PlaceWireToBusEntries => ("Place Wire to Bus Entries", None, Some("Z"), AddLineToBus, false),
     PlaceNoConnectFlags => ("Place/Remove No Connect Flags", None, Some("Q"), NoConnect, true),
     PlaceJunctions => ("Place Junctions", None, Some("J"), AddJunction, true),
@@ -293,7 +293,7 @@ define_schematic_actions! {
     DrawHierarchicalSheets => ("Draw Hierarchical Sheets", None, Some("S"), AddHierarchicalSubsheet, true),
     PlacePinsFromSheet => ("Place Pins from Sheet", Some("Add sheet pins from existing hierarchical labels found on that sheet"), None, AddHierarchicalPin, true),
     SyncAllSheetPins => ("Sync All Sheet Pins...", Some("Synchronize all sheet pins and hierarchical labels"), None, ImportHierarchicalLabel, true),
-    DrawText => ("Draw Text", None, Some("T"), Text, false),
+    DrawText => ("Draw Text", None, Some("T"), Text, true),
     DrawTextBoxes => ("Draw Text Boxes", None, None, AddTextBox, false),
     DrawTables => ("Draw Tables", None, None, Table, false),
     DrawRectangles => ("Draw Rectangles", None, None, AddRectangle, false),
@@ -649,7 +649,7 @@ mod tests {
         assert!(A::PlaceSymbols.tooltip().contains(" [A]"));
         assert!(!A::PlaceSymbols.tooltip().contains("Not implemented in KaiCad"));
         assert!(
-            A::DrawBuses.tooltip().ends_with("Not implemented in KaiCad"),
+            A::DrawTextBoxes.tooltip().ends_with("Not implemented in KaiCad"),
             "unimplemented tools must still be marked"
         );
     }
@@ -730,6 +730,9 @@ mod tests {
                 assert!(response.enabled());
 
                 let response = assets.action_button(ui, A::DrawBuses, true, false);
+                assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
+                assert!(response.enabled());
+                let response = assets.action_button(ui, A::DrawTextBoxes, true, false);
                 assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
                 assert!(!response.enabled());
 

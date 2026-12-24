@@ -20,7 +20,10 @@ use core::component::{
     Component, ComponentMirror, ComponentPlacement, ComponentProperty, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::project::SchematicData;
-use core::sheet::{Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire};
+use core::sheet::{
+    Bus, BusEntry, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetGraphic,
+    SheetPin, Wire,
+};
 use core::symbol::PinType;
 use core::{Point, PreservedNode};
 use renderer::BoardView;
@@ -128,6 +131,10 @@ pub enum SchematicTool {
     Select,
     /// Preview a connected wire chain and finish it as one undoable edit.
     Wire,
+    /// Preview a connected bus chain and finish it as one undoable edit.
+    Bus,
+    /// Place a text note on the grid.
+    Text,
     /// Place a junction on the grid.
     Junction,
     /// Place a no-connect marker on the grid.
@@ -1394,6 +1401,32 @@ impl SchematicDocument {
             return Ok(false);
         }
         label.name = name.to_string();
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Set the selected label orientation as one undoable edit.
+    pub fn set_selected_label_rotation(
+        &mut self,
+        rotation: f64,
+    ) -> Result<bool, SchematicEditError> {
+        if !rotation.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let rotation = rotation.rem_euclid(360.0);
+        let Some(SchematicSelection::Label(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let Some(label) = candidate.sheets[index].labels.iter_mut().find(|label| label.id == id)
+        else {
+            return Err(SchematicEditError::MissingLabel);
+        };
+        if label.position.rotation == rotation {
+            return Ok(false);
+        }
+        label.position.rotation = rotation;
         self.commit_candidate(candidate);
         Ok(true)
     }
@@ -3127,6 +3160,267 @@ impl SchematicDocument {
         self.pending_points.clear();
     }
 
+    /// Start a new grid-snapped bus chain, replacing any pending chain.
+    pub fn begin_bus(&mut self, point: Point) -> Result<WireClick, SchematicEditError> {
+        self.begin_bus_with_snap(point, true)
+    }
+
+    /// Start a new bus chain with an event-specific grid override.
+    pub fn begin_bus_with_snap(
+        &mut self,
+        point: Point,
+        snap_to_grid: bool,
+    ) -> Result<WireClick, SchematicEditError> {
+        if self.active_sheet_index().is_none() {
+            return Err(SchematicEditError::NoRootSheet);
+        }
+        let point = self.resolve_wire_point(point, snap_to_grid)?;
+        self.pending_points.clear();
+        self.pending_points.push(point);
+        self.selections.clear();
+        self.tool = SchematicTool::Bus;
+        Ok(WireClick::Started)
+    }
+
+    /// Handle one click in the continuous bus tool.
+    pub fn bus_click(
+        &mut self,
+        point: Point,
+        snap_to_grid: bool,
+    ) -> Result<WireClick, SchematicEditError> {
+        if self.pending_points.is_empty() {
+            return self.begin_bus_with_snap(point, snap_to_grid);
+        }
+        let point = self.resolve_wire_preview(point, snap_to_grid)?;
+        let start = *self.pending_points.last().expect("pending bus has a point");
+        if start.x == point.x && start.y == point.y {
+            return Err(SchematicEditError::SamePoint);
+        }
+        self.pending_points.push(point);
+        self.selections.clear();
+        self.tool = SchematicTool::Bus;
+        Ok(WireClick::Continued)
+    }
+
+    /// Finish the pending bus chain and commit all segments in one history step.
+    pub fn finish_bus(&mut self) -> Result<usize, SchematicEditError> {
+        if self.pending_points.is_empty() {
+            return Err(SchematicEditError::NotStarted);
+        }
+        if self.pending_points.len() == 1 {
+            self.pending_points.clear();
+            return Ok(0);
+        }
+        let points = self.pending_points.clone();
+        self.commit_bus_points(&points)
+    }
+
+    fn commit_bus_points(&mut self, points: &[Point]) -> Result<usize, SchematicEditError> {
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        for segment in points.windows(2) {
+            let [start, end] = segment else { unreachable!("a bus segment has two endpoints") };
+            if [start.x, start.y, end.x, end.y].iter().any(|value| !value.is_finite()) {
+                return Err(SchematicEditError::InvalidPoint);
+            }
+            if start.x == end.x && start.y == end.y {
+                return Err(SchematicEditError::SamePoint);
+            }
+            let id = Uuid::new_v5(
+                &sheet.id,
+                format!(
+                    "kaicad-schematic-bus|{}|{}|{}|{}|{}",
+                    start.x,
+                    start.y,
+                    end.x,
+                    end.y,
+                    sheet.buses.len()
+                )
+                .as_bytes(),
+            );
+            sheet.buses.push(Bus { id, points: vec![*start, *end], preserved: Vec::new() });
+        }
+        let segments = points.len().saturating_sub(1);
+        self.commit_candidate(candidate);
+        self.tool = SchematicTool::Bus;
+        Ok(segments)
+    }
+
+    /// Place a grid-snapped wire-to-bus entry as one undoable edit.
+    pub fn place_bus_entry(
+        &mut self,
+        position: Point,
+        size: Point,
+    ) -> Result<Uuid, SchematicEditError> {
+        if !size.x.is_finite() || !size.y.is_finite() || (size.x == 0.0 && size.y == 0.0) {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let position = self.snap_wire_point(position)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        let id = Uuid::new_v5(
+            &sheet.id,
+            format!(
+                "kaicad-schematic-bus-entry|{}|{}|{}|{}|{}",
+                position.x,
+                position.y,
+                size.x,
+                size.y,
+                sheet.bus_entries.len()
+            )
+            .as_bytes(),
+        );
+        sheet.bus_entries.push(BusEntry { id, position, size, preserved: Vec::new() });
+        self.commit_candidate(candidate);
+        Ok(id)
+    }
+
+    /// Place a grid-snapped text note on the active sheet as one undoable edit.
+    pub fn place_sheet_text(
+        &mut self,
+        text: &str,
+        point: Point,
+    ) -> Result<Uuid, SchematicEditError> {
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > LABEL_NAME_MAX_LEN {
+            return Err(SchematicEditError::InvalidLabelName);
+        }
+        let position = self.snap_wire_point(point)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[index];
+        let id = sheet_graphic_uuid(sheet, "text", sheet.graphics.len());
+        self.commit_sheet_graphic(SheetGraphic::Text {
+            id,
+            text: text.to_string(),
+            position,
+            rotation: 0.0,
+            font_size: 1.27,
+            preserved: Vec::new(),
+        })?;
+        Ok(id)
+    }
+
+    /// Place a polyline or line on the active sheet as one undoable edit.
+    pub fn place_sheet_polyline(&mut self, points: &[Point]) -> Result<Uuid, SchematicEditError> {
+        if points.len() < 2
+            || points.iter().any(|point| !point.x.is_finite() || !point.y.is_finite())
+        {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if points.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(SchematicEditError::SamePoint);
+        }
+        let points: Vec<Point> =
+            points.iter().map(|point| self.snap_wire_point(*point)).collect::<Result<_, _>>()?;
+        if points.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(SchematicEditError::SamePoint);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[index];
+        let id = sheet_graphic_uuid(sheet, "polyline", sheet.graphics.len());
+        self.commit_sheet_graphic(SheetGraphic::Polyline {
+            id,
+            points,
+            width: 0.0,
+            fill: false,
+            preserved: Vec::new(),
+        })?;
+        Ok(id)
+    }
+
+    /// Place a rectangle on the active sheet as one undoable edit.
+    pub fn place_sheet_rectangle(
+        &mut self,
+        start: Point,
+        end: Point,
+    ) -> Result<Uuid, SchematicEditError> {
+        let start = self.snap_wire_point(start)?;
+        let end = self.snap_wire_point(end)?;
+        if start == end {
+            return Err(SchematicEditError::SamePoint);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[index];
+        let id = sheet_graphic_uuid(sheet, "rectangle", sheet.graphics.len());
+        self.commit_sheet_graphic(SheetGraphic::Rectangle {
+            id,
+            start,
+            end,
+            width: 0.0,
+            fill: false,
+            preserved: Vec::new(),
+        })?;
+        Ok(id)
+    }
+
+    /// Place a circle on the active sheet as one undoable edit.
+    pub fn place_sheet_circle(
+        &mut self,
+        center: Point,
+        radius: f64,
+    ) -> Result<Uuid, SchematicEditError> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let center = self.snap_wire_point(center)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[index];
+        let id = sheet_graphic_uuid(sheet, "circle", sheet.graphics.len());
+        self.commit_sheet_graphic(SheetGraphic::Circle {
+            id,
+            center,
+            radius,
+            width: 0.0,
+            fill: false,
+            preserved: Vec::new(),
+        })?;
+        Ok(id)
+    }
+
+    /// Place a circular arc through three points as one undoable edit.
+    pub fn place_sheet_arc(
+        &mut self,
+        start: Point,
+        mid: Point,
+        end: Point,
+    ) -> Result<Uuid, SchematicEditError> {
+        if [start, mid, end].iter().any(|point| !point.x.is_finite() || !point.y.is_finite()) {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if start == end || (start == mid && mid == end) {
+            return Err(SchematicEditError::SamePoint);
+        }
+        let start = self.snap_wire_point(start)?;
+        let mid = self.snap_wire_point(mid)?;
+        let end = self.snap_wire_point(end)?;
+        if start == end || (start == mid && mid == end) {
+            return Err(SchematicEditError::SamePoint);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[index];
+        let id = sheet_graphic_uuid(sheet, "arc", sheet.graphics.len());
+        self.commit_sheet_graphic(SheetGraphic::Arc {
+            id,
+            start,
+            mid,
+            end,
+            width: 0.0,
+            fill: false,
+            preserved: Vec::new(),
+        })?;
+        Ok(id)
+    }
+
+    fn commit_sheet_graphic(&mut self, graphic: SheetGraphic) -> Result<(), SchematicEditError> {
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        candidate.sheets[index].graphics.push(graphic);
+        self.commit_candidate(candidate);
+        Ok(())
+    }
+
     fn commit_wire_points(&mut self, points: &[Point]) -> Result<usize, SchematicEditError> {
         let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let mut candidate = self.data.clone();
@@ -3453,9 +3747,28 @@ impl SchematicDocument {
         position: Point,
         size: Point,
     ) -> Result<Uuid, SchematicEditError> {
+        let parent_id = self.active_sheet_id().ok_or(SchematicEditError::NoRootSheet)?;
+        self.create_sheet_under(parent_id, name, file_name, position, size)
+    }
+
+    /// Create a child sheet under an explicit parent sheet as one undoable edit.
+    ///
+    /// A missing file name is derived from the sheet name and made unique in
+    /// the document. Explicit file names must be relative, contain no `..` and
+    /// be unique in the document. The file is written when the schematic is
+    /// saved.
+    pub fn create_sheet_under(
+        &mut self,
+        parent_id: Uuid,
+        name: &str,
+        file_name: Option<&str>,
+        position: Point,
+        size: Point,
+    ) -> Result<Uuid, SchematicEditError> {
         let name = name.trim();
         if name.is_empty()
             || name.chars().count() > LABEL_NAME_MAX_LEN
+            || name.chars().any(char::is_control)
             || !position.x.is_finite()
             || !position.y.is_finite()
             || !size.x.is_finite()
@@ -3465,15 +3778,14 @@ impl SchematicDocument {
         {
             return Err(SchematicEditError::InvalidSheet);
         }
-        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
-        let parent_id = self.data.sheets[index].id;
+        let index = self
+            .data
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == parent_id)
+            .ok_or(SchematicEditError::InvalidSheet)?;
         let requested = file_name.map(str::trim).filter(|value| !value.is_empty());
-        if requested.is_some_and(|value| {
-            value.starts_with('/')
-                || value.starts_with('\\')
-                || value.contains("..")
-                || value.chars().any(char::is_control)
-        }) {
+        if requested.is_some_and(|value| !valid_sheet_file_name(value)) {
             return Err(SchematicEditError::InvalidSheet);
         }
         let mut candidate = self.data.clone();
@@ -3512,6 +3824,254 @@ impl SchematicDocument {
         candidate.sheets[index].children.push(id);
         self.commit_candidate(candidate);
         Ok(id)
+    }
+
+    /// Update a child sheet's name, file, position and size as one undoable edit.
+    ///
+    /// The name and file rules match [`create_sheet_under`](Self::create_sheet_under).
+    /// The position snaps to the active grid. Returns `true` when a field
+    /// changed. The root sheet cannot be edited here.
+    pub fn update_sheet_properties(
+        &mut self,
+        sheet_id: Uuid,
+        name: &str,
+        file_name: &str,
+        position: Point,
+        size: Point,
+    ) -> Result<bool, SchematicEditError> {
+        let name = name.trim();
+        let file_name = file_name.trim();
+        if name.is_empty()
+            || name.chars().count() > LABEL_NAME_MAX_LEN
+            || name.chars().any(char::is_control)
+            || !valid_sheet_file_name(file_name)
+            || !position.x.is_finite()
+            || !position.y.is_finite()
+            || !size.x.is_finite()
+            || !size.y.is_finite()
+            || size.x <= 0.0
+            || size.y <= 0.0
+        {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let mut candidate = self.data.clone();
+        let index = candidate
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == sheet_id)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        let parent = candidate.sheets[index].parent.ok_or(SchematicEditError::InvalidSheet)?;
+        if candidate.sheets.iter().any(|sheet| {
+            sheet.id != sheet_id && sheet.parent == Some(parent) && sheet.name.trim() == name
+        }) || candidate.sheets.iter().any(|sheet| {
+            sheet.id != sheet_id && !sheet.file_name.is_empty() && sheet.file_name == file_name
+        }) {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let snapped = snap_point(position, self.grid_mm);
+        let position = Point::new(snapped.x, snapped.y);
+        let sheet = &mut candidate.sheets[index];
+        if sheet.name == name
+            && sheet.file_name == file_name
+            && sheet.position == position
+            && sheet.size == size
+        {
+            return Ok(false);
+        }
+        sheet.name = name.to_string();
+        sheet.file_name = file_name.to_string();
+        sheet.position = position;
+        sheet.size = size;
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Rename a child sheet as one undoable edit.
+    ///
+    /// The name must be nonempty, at most `LABEL_NAME_MAX_LEN` characters,
+    /// free of control characters and unique among sheets with the same
+    /// parent. The root sheet cannot be renamed.
+    pub fn rename_sheet(&mut self, sheet_id: Uuid, name: &str) -> Result<bool, SchematicEditError> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.chars().count() > LABEL_NAME_MAX_LEN
+            || name.chars().any(char::is_control)
+        {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let mut candidate = self.data.clone();
+        let index = candidate
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == sheet_id)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        let parent = candidate.sheets[index].parent.ok_or(SchematicEditError::InvalidSheet)?;
+        if candidate.sheets.iter().any(|sheet| {
+            sheet.id != sheet_id && sheet.parent == Some(parent) && sheet.name.trim() == name
+        }) {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        if candidate.sheets[index].name == name {
+            return Ok(false);
+        }
+        candidate.sheets[index].name = name.to_string();
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Delete a child sheet and all of its descendants as one undoable edit.
+    ///
+    /// Components owned by removed sheets are removed from the schematic.
+    /// Child sheet files on disk are not deleted. Returns the number of removed
+    /// sheet entries. The root sheet cannot be deleted.
+    pub fn delete_sheet(&mut self, sheet_id: Uuid) -> Result<usize, SchematicEditError> {
+        let mut candidate = self.data.clone();
+        let index = candidate
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == sheet_id)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        if candidate.sheets[index].parent.is_none() {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let mut removed = BTreeSet::new();
+        removed.insert(sheet_id);
+        let mut queue = vec![sheet_id];
+        while let Some(parent) = queue.pop() {
+            for sheet in &candidate.sheets {
+                if sheet.parent == Some(parent) && removed.insert(sheet.id) {
+                    queue.push(sheet.id);
+                }
+            }
+        }
+        let removed_sheets: Vec<Sheet> =
+            candidate.sheets.iter().filter(|sheet| removed.contains(&sheet.id)).cloned().collect();
+        let removed_components: BTreeSet<Uuid> =
+            removed_sheets.iter().flat_map(|sheet| sheet.components.iter().copied()).collect();
+        let active_removed = removed.contains(&self.active_sheet);
+        let fallback = if active_removed {
+            let mut parent = self.data.sheets[index].parent;
+            while let Some(id) = parent {
+                if !removed.contains(&id) && self.data.sheets.iter().any(|sheet| sheet.id == id) {
+                    break;
+                }
+                parent = self
+                    .data
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.id == id)
+                    .and_then(|sheet| sheet.parent);
+            }
+            parent.or_else(|| {
+                self.data.sheets.iter().find(|sheet| sheet.parent.is_none()).map(|sheet| sheet.id)
+            })
+        } else {
+            None
+        };
+        candidate.sheets.retain(|sheet| !removed.contains(&sheet.id));
+        for sheet in &mut candidate.sheets {
+            sheet.children.retain(|id| !removed.contains(id));
+            sheet.components.retain(|id| !removed_components.contains(id));
+        }
+        candidate.components.retain(|component| !removed_components.contains(&component.id));
+        let count = removed.len();
+        self.commit_candidate(candidate);
+        self.sheet_history.retain(|id| !removed.contains(id));
+        if let Some(fallback) = fallback {
+            self.active_sheet = fallback;
+            self.selections.clear();
+            self.tool = SchematicTool::Select;
+        }
+        if self.sheet_history.is_empty() {
+            self.sheet_history.push(self.active_sheet);
+        } else if self.sheet_history.last() != Some(&self.active_sheet) {
+            if self.sheet_history.len() >= 64 {
+                self.sheet_history.remove(0);
+            }
+            self.sheet_history.push(self.active_sheet);
+        }
+        self.sheet_history_index = self.sheet_history.len().saturating_sub(1);
+        Ok(count)
+    }
+
+    /// Move a child sheet up or down among its siblings as one undoable edit.
+    ///
+    /// `offset` is the number of sibling positions to move. Moves past the ends
+    /// clamp to the first or last sibling. Returns `true` when the order
+    /// changed. The root sheet cannot be moved.
+    pub fn move_sheet(
+        &mut self,
+        sheet_id: Uuid,
+        offset: isize,
+    ) -> Result<bool, SchematicEditError> {
+        if offset == 0 {
+            return Ok(false);
+        }
+        let mut candidate = self.data.clone();
+        let index = candidate
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == sheet_id)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        let parent = candidate.sheets[index].parent.ok_or(SchematicEditError::InvalidSheet)?;
+        let parent_index = candidate
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == parent)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        let mut order = Vec::new();
+        for id in candidate.sheets[parent_index].children.clone() {
+            if !order.contains(&id)
+                && candidate
+                    .sheets
+                    .iter()
+                    .any(|sheet| sheet.id == id && sheet.parent == Some(parent))
+            {
+                order.push(id);
+            }
+        }
+        for sheet in &candidate.sheets {
+            if sheet.parent == Some(parent) && !order.contains(&sheet.id) {
+                order.push(sheet.id);
+            }
+        }
+        let position =
+            order.iter().position(|id| *id == sheet_id).ok_or(SchematicEditError::InvalidSheet)?;
+        let target = (position as isize + offset).clamp(0, order.len() as isize - 1) as usize;
+        if target == position {
+            return Ok(false);
+        }
+        order.remove(position);
+        order.insert(target, sheet_id);
+        let slots: Vec<usize> = candidate
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, sheet)| sheet.parent == Some(parent))
+            .map(|(index, _)| index)
+            .collect();
+        if slots.len() != order.len() {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let sheets: BTreeMap<Uuid, Sheet> = order
+            .iter()
+            .filter_map(|id| {
+                candidate
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.id == *id)
+                    .cloned()
+                    .map(|sheet| (*id, sheet))
+            })
+            .collect();
+        for (slot, id) in slots.iter().zip(&order) {
+            if let Some(sheet) = sheets.get(id) {
+                candidate.sheets[*slot] = sheet.clone();
+            }
+        }
+        candidate.sheets[parent_index].children = order;
+        self.commit_candidate(candidate);
+        Ok(true)
     }
 
     /// Synchronize sheet pins with the hierarchical labels on a child sheet.
@@ -4232,6 +4792,10 @@ fn remap_uuid_tokens(source: &str, root_id: Uuid, seed: &str) -> String {
 }
 
 /// Add an automatic junction when wire endpoints meet a wire interior or 3+ ends.
+fn sheet_graphic_uuid(sheet: &Sheet, kind: &str, ordinal: usize) -> Uuid {
+    Uuid::new_v5(&sheet.id, format!("kaicad-sheet-graphic|{kind}|{ordinal}").as_bytes())
+}
+
 fn auto_junction_at(sheet: &mut Sheet, point: Point) {
     if sheet.no_connects.iter().any(|marker| marker.position == point)
         || sheet.junctions.iter().any(|junction| junction.position == point)
@@ -4336,6 +4900,15 @@ fn symbol_extent(symbol: &core::Symbol, unit: u32, body_style: u32) -> f64 {
         }
     }
     extent + 1.27
+}
+
+fn valid_sheet_file_name(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && !value.starts_with('/')
+        && !value.starts_with('\\')
+        && !value.contains("..")
+        && !value.chars().any(char::is_control)
 }
 
 fn sheet_file_slug(name: &str) -> String {
@@ -5614,6 +6187,34 @@ mod tests {
     }
 
     #[test]
+    fn label_rotation_is_undoable_and_round_trips() {
+        let path = temp_path("label-rotation.kicad_sch");
+        let mut document = SchematicDocument::empty();
+        let id =
+            document.place_label(Point::new(25.4, 25.4), LabelType::Global, "SIG").expect("label");
+        assert!(document.select_label(id));
+        assert_eq!(
+            document.set_selected_label_rotation(f64::NAN),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(document.set_selected_label_rotation(90.0), Ok(true));
+        assert_eq!(document.root_sheet().expect("root").labels[0].position.rotation, 90.0);
+        assert_eq!(document.set_selected_label_rotation(450.0), Ok(false));
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").labels[0].position.rotation, 0.0);
+        assert!(document.redo());
+        assert_eq!(document.root_sheet().expect("root").labels[0].position.rotation, 90.0);
+
+        document.save_path(&path).expect("save rotated label");
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&path).expect("reopen rotated label");
+        let label = &reopened.root_sheet().expect("root").labels[0];
+        assert_eq!(label.name, "SIG");
+        assert_eq!(label.position.rotation, 90.0);
+        let _ = std::fs::remove_dir_all(path.parent().expect("temp root"));
+    }
+
+    #[test]
     fn point_selection_prefers_the_nearest_object_and_wires_win() {
         let mut document = SchematicDocument::empty();
         let junction = document.place_junction(Point::new(10.16, 10.16)).expect("junction");
@@ -6593,6 +7194,261 @@ mod tests {
     }
 
     #[test]
+    fn sheet_rename_delete_and_reorder_are_undoable_and_round_trip() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-sheet-manage-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let root_path = directory.join("root.kicad_sch");
+        let mut document = SchematicDocument::empty();
+        let root_id = document.root_sheet().expect("root").id;
+        let power = document
+            .create_sheet(
+                "Power",
+                Some("power.kicad_sch"),
+                Point::new(50.0, 50.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("power sheet");
+        let control = document
+            .create_sheet(
+                "Control",
+                Some("control.kicad_sch"),
+                Point::new(90.0, 50.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("control sheet");
+        assert!(document.set_active_sheet(power));
+        let stage = document
+            .create_sheet(
+                "Stage",
+                Some("stage.kicad_sch"),
+                Point::new(60.0, 80.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("nested sheet");
+
+        assert_eq!(
+            document.rename_sheet(root_id, "Renamed Root"),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        assert_eq!(document.rename_sheet(power, "   "), Err(SchematicEditError::InvalidSheet));
+        assert_eq!(document.rename_sheet(power, "Control"), Err(SchematicEditError::InvalidSheet));
+        assert_eq!(document.rename_sheet(power, "Supply"), Ok(true));
+        assert_eq!(document.rename_sheet(power, "Supply"), Ok(false));
+        assert_eq!(
+            document.data().sheets.iter().find(|sheet| sheet.id == power).expect("supply").name,
+            "Supply"
+        );
+        assert!(document.undo());
+        assert_eq!(
+            document.data().sheets.iter().find(|sheet| sheet.id == power).expect("power").name,
+            "Power"
+        );
+        assert!(document.redo());
+
+        assert_eq!(document.move_sheet(control, -1), Ok(true));
+        assert_eq!(document.root_sheet().expect("root").children, vec![control, power]);
+        assert_eq!(document.move_sheet(control, -1), Ok(false));
+        assert_eq!(document.move_sheet(power, 1), Ok(false));
+        assert_eq!(document.move_sheet(control, 1), Ok(true));
+        assert_eq!(document.root_sheet().expect("root").children, vec![power, control]);
+        assert_eq!(document.move_sheet(control, -1), Ok(true));
+        assert_eq!(document.root_sheet().expect("root").children, vec![control, power]);
+        assert_eq!(document.move_sheet(root_id, 1), Err(SchematicEditError::InvalidSheet));
+        assert_eq!(document.move_sheet(stage, 1), Ok(false));
+
+        let undo_before = document.undo_len();
+        assert!(document.set_active_sheet(stage));
+        let deleted = document.delete_sheet(power).expect("delete subtree");
+        assert_eq!(deleted, 2);
+        assert_eq!(document.data().sheets.len(), 2);
+        assert!(document.data().sheets.iter().all(|sheet| sheet.id != power && sheet.id != stage));
+        assert_eq!(document.active_sheet_id(), Some(root_id));
+        assert_eq!(document.root_sheet().expect("root").children, vec![control]);
+        assert_eq!(document.delete_sheet(root_id), Err(SchematicEditError::InvalidSheet));
+        assert!(document.undo());
+        assert_eq!(document.data().sheets.len(), 4);
+        assert_eq!(document.undo_len(), undo_before);
+        assert!(document.data().sheets.iter().any(|sheet| sheet.id == stage));
+
+        document.save_path(&root_path).expect("save hierarchy");
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&root_path).expect("reopen hierarchy");
+        let reopened_root = reopened.root_sheet().expect("root");
+        assert_eq!(reopened_root.children, vec![control, power]);
+        let reopened_supply =
+            reopened.data().sheets.iter().find(|sheet| sheet.id == power).expect("supply sheet");
+        assert_eq!(reopened_supply.name, "Supply");
+        assert_eq!(reopened_supply.children, vec![stage]);
+        assert!(
+            reopened
+                .data()
+                .sheets
+                .iter()
+                .any(|sheet| sheet.id == control && sheet.name == "Control")
+        );
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn sheet_properties_update_validates_undoes_and_round_trips() {
+        let directory = std::env::temp_dir().join(format!("kaicad-sheet-props-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let root_path = directory.join("root.kicad_sch");
+        let mut document = SchematicDocument::empty();
+        let root_id = document.root_sheet().expect("root").id;
+        let power = document
+            .create_sheet(
+                "Power",
+                Some("power.kicad_sch"),
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0),
+            )
+            .expect("power sheet");
+        let other = document
+            .create_sheet(
+                "Aux",
+                Some("aux.kicad_sch"),
+                Point::new(101.6, 50.8),
+                Point::new(30.0, 20.0),
+            )
+            .expect("aux sheet");
+
+        assert_eq!(
+            document.update_sheet_properties(
+                root_id,
+                "Root",
+                "root.kicad_sch",
+                Point::new(0.0, 0.0),
+                Point::new(30.0, 20.0)
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "",
+                "power.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0)
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "Aux",
+                "power.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0)
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "Power",
+                "aux.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0)
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "Power",
+                "../escape.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0)
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "Power",
+                "power.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(0.0, 20.0)
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        let original =
+            document.data().sheets.iter().find(|sheet| sheet.id == power).expect("power").clone();
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "Supply",
+                "supply.kicad_sch",
+                Point::new(63.5, 38.1),
+                Point::new(45.0, 30.0)
+            ),
+            Ok(true)
+        );
+        let updated =
+            document.data().sheets.iter().find(|sheet| sheet.id == power).expect("updated").clone();
+        assert_eq!(updated.name, "Supply");
+        assert_eq!(updated.file_name, "supply.kicad_sch");
+        assert_eq!(updated.position, Point::new(63.5, 38.1));
+        assert_eq!(updated.size, Point::new(45.0, 30.0));
+        assert_eq!(
+            document.update_sheet_properties(
+                power,
+                "Supply",
+                "supply.kicad_sch",
+                Point::new(63.5, 38.1),
+                Point::new(45.0, 30.0)
+            ),
+            Ok(false)
+        );
+        assert!(document.undo());
+        let reverted = document
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == power)
+            .expect("reverted")
+            .clone();
+        assert_eq!(reverted.name, original.name);
+        assert_eq!(reverted.file_name, original.file_name);
+        assert_eq!(reverted.position, original.position);
+        assert_eq!(reverted.size, original.size);
+        assert!(document.redo());
+
+        assert!(document.set_active_sheet(power));
+        let top_level = document
+            .create_sheet_under(
+                root_id,
+                "Top Level",
+                None,
+                Point::new(50.8, 101.6),
+                Point::new(35.0, 20.0),
+            )
+            .expect("top-level child");
+        assert_eq!(document.root_sheet().expect("root").children, vec![power, other, top_level]);
+        assert_eq!(
+            document.data().sheets.iter().find(|sheet| sheet.id == power).expect("power").children,
+            Vec::<Uuid>::new()
+        );
+
+        document.save_path(&root_path).expect("save updated hierarchy");
+        assert!(directory.join("supply.kicad_sch").is_file());
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&root_path).expect("reopen updated hierarchy");
+        let reopened_supply =
+            reopened.data().sheets.iter().find(|sheet| sheet.id == power).expect("reopened supply");
+        assert_eq!(reopened_supply.name, "Supply");
+        assert_eq!(reopened_supply.file_name, "supply.kicad_sch");
+        assert_eq!(reopened_supply.position, Point::new(63.5, 38.1));
+        assert_eq!(reopened_supply.size, Point::new(45.0, 30.0));
+        assert!(reopened.data().sheets.iter().any(|sheet| {
+            sheet.id == top_level && sheet.parent == Some(root_id) && sheet.name == "Top Level"
+        }));
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
     fn replace_text_and_field_table_edit_fields_atomically() {
         let mut document = SchematicDocument::demo();
         let component_id = document.data().components[0].id;
@@ -6736,6 +7592,66 @@ mod tests {
             "R3"
         );
         assert!(document.increment_annotations("invalid", 1, true).is_err());
+    }
+
+    #[test]
+    fn bus_tool_and_sheet_graphics_are_undoable_and_round_trip() {
+        let mut document = SchematicDocument::empty();
+        assert_eq!(document.begin_bus(Point::new(0.0, 0.0)), Ok(WireClick::Started));
+        assert_eq!(document.bus_click(Point::new(10.0, 0.0), true), Ok(WireClick::Continued));
+        assert_eq!(document.bus_click(Point::new(10.0, 10.0), true), Ok(WireClick::Continued));
+        assert_eq!(document.finish_bus().expect("finish bus"), 2);
+        assert_eq!(document.root_sheet().expect("root").buses.len(), 2);
+        assert_eq!(document.root_sheet().expect("root").buses[0].points[0], Point::new(0.0, 0.0));
+        assert_eq!(document.root_sheet().expect("root").buses[0].points[1], Point::new(10.16, 0.0));
+        let undo_before = document.undo_len();
+
+        document.place_bus_entry(Point::new(0.0, 0.0), Point::new(2.54, -2.54)).expect("bus entry");
+        document.place_sheet_text("Hello", Point::new(5.08, 5.08)).expect("text");
+        document
+            .place_sheet_polyline(&[
+                Point::new(0.0, 0.0),
+                Point::new(5.08, 0.0),
+                Point::new(5.08, 5.08),
+            ])
+            .expect("polyline");
+        document
+            .place_sheet_rectangle(Point::new(0.0, 0.0), Point::new(10.16, 5.08))
+            .expect("rectangle");
+        document.place_sheet_circle(Point::new(15.24, 15.24), 2.54).expect("circle");
+        document
+            .place_sheet_arc(Point::new(0.0, 0.0), Point::new(2.54, 2.54), Point::new(5.08, 0.0))
+            .expect("arc");
+        assert_eq!(document.root_sheet().expect("root").bus_entries.len(), 1);
+        assert_eq!(document.root_sheet().expect("root").graphics.len(), 5);
+        assert_eq!(document.undo_len(), undo_before + 6);
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").graphics.len(), 4);
+        assert!(document.redo());
+        assert_eq!(document.root_sheet().expect("root").graphics.len(), 5);
+
+        assert!(document.place_sheet_text("  ", Point::new(0.0, 0.0)).is_err());
+        assert!(document.place_sheet_circle(Point::new(0.0, 0.0), 0.0).is_err());
+        assert!(
+            document.place_sheet_rectangle(Point::new(0.0, 0.0), Point::new(0.0, 0.0)).is_err()
+        );
+        assert!(document.place_sheet_polyline(&[Point::new(0.0, 0.0)]).is_err());
+        assert_eq!(document.root_sheet().expect("root").graphics.len(), 5);
+
+        let directory = std::env::temp_dir().join(format!("kaicad-graphics-{}", Uuid::new_v4()));
+        let path = directory.join("graphics.kicad_sch");
+        document.save_path(&path).expect("save graphical schematic");
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&path).expect("reopen schematic");
+        let root = reopened.root_sheet().expect("root").clone();
+        assert_eq!(root.buses.len(), 2);
+        assert_eq!(root.bus_entries.len(), 1);
+        assert_eq!(root.graphics.len(), 5);
+        assert!(matches!(
+            &root.graphics[0],
+            core::sheet::SheetGraphic::Text { text, .. } if text == "Hello"
+        ));
+        assert!(reopened.pending_points().is_empty());
     }
 
     #[test]
