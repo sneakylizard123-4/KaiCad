@@ -3098,6 +3098,10 @@ impl StudioApp {
                 self.schematic_interactive_delete = false;
                 self.schematic_notice = Notice::info("Interactive Delete Tool cancelled.");
                 ctx.request_repaint();
+            } else if self.symbol_chooser.is_some() {
+                self.symbol_chooser = None;
+                self.schematic_notice = Notice::info("Symbol chooser cancelled.");
+                ctx.request_repaint();
             } else if self.mode == StudioMode::Schematic
                 && self.schematic.as_ref().is_some_and(|doc| doc.pending_start().is_some())
             {
@@ -3109,6 +3113,18 @@ impl StudioApp {
                     .is_some_and(|document| document.tool() == SchematicTool::Wire)
             {
                 self.set_schematic_tool(SchematicTool::Select);
+            } else if self.mode == StudioMode::Schematic
+                && self.schematic.as_ref().is_some_and(|document| {
+                    matches!(
+                        document.tool(),
+                        SchematicTool::PlaceSymbol | SchematicTool::PlacePower
+                    )
+                })
+            {
+                self.pending_symbol = None;
+                self.set_schematic_tool(SchematicTool::Select);
+                self.schematic_notice = Notice::info("Symbol placement cancelled.");
+                ctx.request_repaint();
             } else if self.mode == StudioMode::Schematic
                 && self.schematic.as_ref().is_some_and(|document| document.selection_count() > 0)
             {
@@ -3552,6 +3568,9 @@ impl StudioApp {
     fn set_schematic_tool(&mut self, tool: SchematicTool) {
         self.schematic_interactive_delete = false;
         self.schematic_drag = None;
+        if !matches!(tool, SchematicTool::PlaceSymbol | SchematicTool::PlacePower) {
+            self.pending_symbol = None;
+        }
         let changed = self.schematic.as_ref().is_some_and(|document| document.tool() != tool);
         if let Some(document) = self.schematic.as_mut() {
             document.set_tool(tool);
@@ -4985,6 +5004,7 @@ impl StudioApp {
                     .as_ref()
                     .is_some_and(|document| document.tool() != SchematicTool::Select);
                 if switched_tool {
+                    self.pending_symbol = None;
                     if let Some(document) = self.schematic.as_mut() {
                         document.set_tool(SchematicTool::Select);
                     }
@@ -5124,6 +5144,7 @@ impl StudioApp {
                     self.schematic_move_from = None;
                     self.schematic_drag = None;
                     self.schematic_box_select = None;
+                    self.pending_symbol = None;
                     if let Some(document) = self.schematic.as_mut() {
                         document.set_tool(SchematicTool::Select);
                     }
@@ -13527,6 +13548,10 @@ mod tests {
         assert!(app.schematic_catalog.find("Parts:GND").is_some());
 
         app.open_symbol_chooser(false);
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.symbol_chooser.is_none());
+        assert_eq!(app.schematic_notice.text, "Symbol chooser cancelled.");
+        app.open_symbol_chooser(false);
         let chooser = app.symbol_chooser.clone().expect("chooser");
         assert!(!chooser.power_only);
         let _ = context.run(egui::RawInput::default(), |ctx| {
@@ -13553,6 +13578,12 @@ mod tests {
             app.schematic.as_ref().expect("schematic").data().components[2].reference_designator,
             "R3"
         );
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Select);
+        assert!(app.pending_symbol.is_none());
+        assert_eq!(app.schematic_notice.text, "Symbol placement cancelled.");
+        app.place_schematic_at(Point::new(127.0, 50.8));
+        assert_eq!(app.schematic.as_ref().expect("schematic").data().components.len(), 3);
 
         app.open_symbol_chooser(true);
         assert!(app.symbol_chooser.as_ref().is_some_and(|chooser| chooser.power_only));
@@ -13569,6 +13600,10 @@ mod tests {
             .expect("power component");
         assert_eq!(power.library_id, "Parts:GND");
         assert_eq!(power.reference_designator, "#PWR01");
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::Select);
+        assert!(app.pending_symbol.is_none());
+        assert_eq!(app.schematic_notice.text, "Symbol placement cancelled.");
         let _ = std::fs::remove_dir_all(directory);
     }
 
