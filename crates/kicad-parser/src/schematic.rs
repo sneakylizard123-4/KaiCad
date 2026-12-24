@@ -2,10 +2,11 @@
 //!
 //! KaiCad's schematic model covers placed components, wires, buses, bus
 //! entries, labels, junctions, no-connects, sheet symbols and basic sheet
-//! graphics. Constructs with no model field — text boxes, tables, images,
-//! rule areas and instance paths — are retained as opaque source data and
-//! re-emitted on export. Bus aliases, buses and bus entries are parsed into
-//! typed data for expansion, unfolding and electrical rule checks.
+//! graphics. Constructs with no model field — text boxes, tables, images and
+//! instance paths — are retained as opaque source data and re-emitted on
+//! export. Bus aliases, buses, bus entries, directive labels and rule areas
+//! are parsed into typed data for expansion, unfolding, class assignment and
+//! electrical rule checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,8 +17,8 @@ use core::component::{
     ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::sheet::{
-    Bus, BusAlias, BusEntry, BusPoint, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet,
-    SheetGraphic, SheetPin, Wire, WirePoint,
+    Bus, BusAlias, BusEntry, BusPoint, DirectiveField, DirectiveLabel, Junction, Label,
+    LabelPosition, LabelType, NoConnect, RuleArea, Sheet, SheetGraphic, SheetPin, Wire, WirePoint,
 };
 use core::{Point, PreservedNode, SourceDocument, Symbol};
 use uuid::Uuid;
@@ -76,6 +77,10 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
             Some("bus") => root_sheet.buses.push(parse_bus(item, &mut warnings)?),
             Some("bus_alias") => root_sheet.bus_aliases.push(parse_bus_alias(item)?),
             Some("bus_entry") => root_sheet.bus_entries.push(parse_bus_entry(item)?),
+            Some("directive_label" | "netclass_flag") => {
+                root_sheet.directive_labels.push(parse_directive_label(item)?);
+            }
+            Some("rule_area") => root_sheet.rule_areas.push(parse_rule_area(item)?),
             Some(head @ ("polyline" | "rectangle" | "circle" | "arc" | "text")) => {
                 root_sheet.graphics.push(parse_sheet_graphic(item, head)?);
             }
@@ -165,6 +170,12 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
     }
     for entry in &root.bus_entries {
         write_bus_entry(&mut output, entry);
+    }
+    for directive in &root.directive_labels {
+        write_directive_label(&mut output, directive);
+    }
+    for area in &root.rule_areas {
+        write_rule_area(&mut output, area);
     }
     for graphic in &root.graphics {
         write_sheet_graphic(&mut output, graphic);
@@ -650,6 +661,27 @@ impl ProjectFile {
         rules
     }
 
+    /// Net-class names declared in the project's `net_settings.classes` list.
+    ///
+    /// Names are trimmed and sorted without duplicates. Missing or malformed
+    /// entries are ignored so ERC can still run on incomplete project files.
+    pub fn netclass_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .value
+            .pointer("/net_settings/classes")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Save the project, creating parent directories as needed.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ParseError> {
         let path = path.as_ref();
@@ -985,6 +1017,105 @@ fn parse_bus_entry(node: &SExpr) -> Result<BusEntry, ParseError> {
         position,
         size,
         preserved: preserved_children(node, &["at", "size", "uuid"]),
+    })
+}
+
+fn parse_directive_label(node: &SExpr) -> Result<DirectiveLabel, ParseError> {
+    let items = node.items().unwrap_or_default();
+    let text = items.get(1).and_then(SExpr::atom).unwrap_or_default().to_string();
+    let (position, rotation) = parse_at(node)?;
+    let length = child_atom(node, "length")
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(2.54);
+    let shape = child_atom(node, "shape").unwrap_or_else(|| "round".to_string());
+    let font_size =
+        node.child("effects").map(parse_text_effects).map(|(size, _)| size).unwrap_or(1.27);
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        let seed = format!(
+            "kicad-schematic-directive-label|{text}|{}|{}|{rotation}",
+            position.x, position.y
+        );
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes())
+    });
+    let mut fields = Vec::new();
+    for property in items.iter().filter(|item| item.head() == Some("property")) {
+        let values = property.items().unwrap_or_default();
+        let Some(name) = values.get(1).and_then(SExpr::atom) else {
+            continue;
+        };
+        let value = values.get(2).and_then(SExpr::atom).unwrap_or_default();
+        fields.push(DirectiveField {
+            name: name.to_string(),
+            value: value.to_string(),
+            preserved: preserved_children(property, &[]),
+        });
+    }
+    Ok(DirectiveLabel {
+        id,
+        text,
+        position,
+        rotation,
+        length,
+        shape,
+        font_size,
+        fields,
+        preserved: preserved_children(node, &["length", "shape", "at", "uuid", "property"]),
+    })
+}
+
+fn parse_rule_bool(node: &SExpr, name: &str, default: bool) -> bool {
+    node.child(name)
+        .and_then(|child| child.get(1))
+        .and_then(SExpr::atom)
+        .map(|value| matches!(value, "yes" | "true" | "1"))
+        .unwrap_or(default)
+}
+
+fn parse_rule_area(node: &SExpr) -> Result<RuleArea, ParseError> {
+    let shape = node
+        .items()
+        .unwrap_or_default()
+        .iter()
+        .find(|item| matches!(item.head(), Some("polyline" | "rectangle")))
+        .ok_or_else(|| ParseError::Syntax("rule_area is missing its shape".to_string()))?;
+    let (width, fill) = parse_graphic_style(shape);
+    let stroke_type = shape
+        .child("stroke")
+        .and_then(|stroke| stroke.iter().skip(1).find(|item| item.head() == Some("type")))
+        .and_then(SExpr::items)
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .unwrap_or("dash")
+        .to_string();
+    let points = if shape.head() == Some("rectangle") {
+        let start = parse_graphic_point(shape, "start")?;
+        let end = parse_graphic_point(shape, "end")?;
+        vec![start, Point::new(end.x, start.y), end, Point::new(start.x, end.y)]
+    } else {
+        parse_graphic_points(shape, "pts")?
+    };
+    if points.len() < 3 {
+        return Err(ParseError::Unsupported("rule_area has fewer than three points".to_string()));
+    }
+    let id = parse_uuid(shape).or_else(|| parse_uuid(node)).unwrap_or_else(|| {
+        let seed = format!("kicad-schematic-rule-area|{}", node.to_source());
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes())
+    });
+    Ok(RuleArea {
+        id,
+        points,
+        width,
+        stroke_type,
+        fill,
+        exclude_from_sim: parse_rule_bool(node, "exclude_from_sim", false),
+        in_bom: parse_rule_bool(node, "in_bom", true),
+        on_board: parse_rule_bool(node, "on_board", true),
+        dnp: parse_rule_bool(node, "dnp", false),
+        preserved: preserved_children(
+            node,
+            &["exclude_from_sim", "in_bom", "on_board", "dnp", "polyline", "rectangle"],
+        ),
     })
 }
 
@@ -1691,6 +1822,85 @@ fn write_bus_entry(output: &mut String, entry: &BusEntry) {
     output.push_str(")\n");
 }
 
+fn write_directive_label(output: &mut String, label: &DirectiveLabel) {
+    let _ = write!(
+        output,
+        "  (directive_label {} (length {}) (shape {}) (at {} {} {})",
+        quote(&label.text),
+        number(label.length.max(0.0)),
+        label.shape,
+        number(label.position.x),
+        number(label.position.y),
+        number(label.rotation)
+    );
+    write_preserved_children(
+        output,
+        &label.preserved,
+        &["length", "shape", "at", "uuid", "property"],
+    );
+    if !has_head(&label.preserved, "effects") {
+        let _ = write!(
+            output,
+            " (effects (font (size {0} {0})) (justify left bottom))",
+            number(label.font_size.max(0.1))
+        );
+    }
+    let _ = write!(output, " (uuid {})", quote(&label.id.to_string()));
+    for field in &label.fields {
+        let _ = write!(output, " (property {} {}", quote(&field.name), quote(&field.value));
+        if field.preserved.is_empty() {
+            let _ = write!(
+                output,
+                " (at {0} {1} {2}) (effects (font (size {3} {3}))) (justify left)",
+                number(label.position.x),
+                number(label.position.y),
+                number(label.rotation),
+                number(label.font_size.max(0.1))
+            );
+        } else {
+            for node in &field.preserved {
+                output.push(' ');
+                output.push_str(&node.source);
+            }
+        }
+        output.push(')');
+    }
+    output.push_str(")\n");
+}
+
+fn write_rule_area(output: &mut String, area: &RuleArea) {
+    let bool_token = |value: bool| if value { "yes" } else { "no" };
+    let _ = writeln!(
+        output,
+        "  (rule_area (exclude_from_sim {}) (in_bom {}) (on_board {}) (dnp {})",
+        bool_token(area.exclude_from_sim),
+        bool_token(area.in_bom),
+        bool_token(area.on_board),
+        bool_token(area.dnp)
+    );
+    output.push_str("    (polyline (pts");
+    for point in &area.points {
+        let _ = write!(output, " (xy {} {})", number(point.x), number(point.y));
+    }
+    let _ = writeln!(
+        output,
+        ")\n      (stroke (width {}) (type {}))",
+        number(area.width.max(0.0)),
+        area.stroke_type
+    );
+    let _ = writeln!(
+        output,
+        "      (fill (type {}))\n      (uuid {})\n    )\n  )",
+        if area.fill { "outline" } else { "none" },
+        quote(&area.id.to_string())
+    );
+    for node in &area.preserved {
+        output.push_str("  ");
+        output.push_str(&node.source);
+        output.push('\n');
+    }
+}
+
 fn write_graphic_style(output: &mut String, width: f64, fill: bool, preserved: &[PreservedNode]) {
     if !has_head(preserved, "stroke") {
         let _ = write!(output, " (stroke (width {}) (type default))", number(width.max(0.0)));
@@ -2176,6 +2386,7 @@ fn number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{load_schematic, parse_schematic, save_schematic, write_schematic};
+    use crate::ProjectFile;
 
     const FIXTURE: &str = r#"(kicad_sch (version 20231120) (generator eeschema)
   (uuid "00000000-0000-0000-0000-000000000001")
@@ -2456,6 +2667,109 @@ mod tests {
         assert!(!document.contains("(reference \"R1\")"), "{document}");
         let restored = parse_schematic(&document).expect("rewritten schematic parses").data;
         assert_eq!(restored.components[0].reference_designator, "R5");
+    }
+
+    #[test]
+    fn directive_labels_rule_areas_and_legacy_flags_round_trip() {
+        let fixture = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (lib_symbols)
+  (netclass_flag "" (length 2.54) (shape round) (at 10 10 0)
+    (effects (font (size 1.27 1.27)) (justify left bottom))
+    (uuid "00000000-0000-0000-0000-000000000010")
+    (property "Net Class" "HV" (at 10 10 0) (effects (font (size 1.27 1.27))) (justify left)))
+  (directive_label "" (length 3.0) (shape rectangle) (at 20 30 90)
+    (fields_autoplaced yes)
+    (effects (font (size 1.5 1.5)) (justify left bottom))
+    (uuid "00000000-0000-0000-0000-000000000011")
+    (property "Net Class" "LV" (at 20 30 90) (effects (font (size 1.27 1.27))) (justify left))
+    (property "Component Class" "POWER" (at 20 30 90) (effects (font (size 1.27 1.27))) (justify left))
+    (property "Custom" "keep" (at 20 30 90) (effects (font (size 1.27 1.27))) (justify left)))
+  (rule_area (exclude_from_sim yes) (in_bom no) (on_board yes) (dnp yes)
+    (polyline (pts (xy 0 0) (xy 10 0) (xy 10 10))
+      (stroke (width 0.3) (type dash)) (fill (type none))
+      (uuid "00000000-0000-0000-0000-000000000012")))
+  (rule_area (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)
+    (rectangle (start 20 20) (end 30 30)
+      (stroke (width 0.15) (type dash)) (fill (type none))
+      (uuid "00000000-0000-0000-0000-000000000013")))
+  (sheet_instances (path "/" (page "1")))
+)"#;
+        let imported = parse_schematic(fixture).expect("directive fixture parses");
+        let sheet = &imported.data.sheets[0];
+        assert_eq!(sheet.directive_labels.len(), 2);
+        let legacy = &sheet.directive_labels[0];
+        assert_eq!(legacy.net_class(), "HV");
+        assert_eq!(legacy.component_class(), "");
+        assert_eq!(legacy.position, core::Point::new(10.0, 10.0));
+        let directive = &sheet.directive_labels[1];
+        assert_eq!(directive.length, 3.0);
+        assert_eq!(directive.shape, "rectangle");
+        assert_eq!(directive.rotation, 90.0);
+        assert_eq!(directive.font_size, 1.5);
+        assert_eq!(directive.net_class(), "LV");
+        assert_eq!(directive.component_class(), "POWER");
+        assert!(
+            directive.fields.iter().any(|field| field.name == "Custom" && field.value == "keep")
+        );
+        assert!(directive.preserved.iter().any(|node| node.head == "fields_autoplaced"));
+        assert_eq!(sheet.rule_areas.len(), 2);
+        let area = &sheet.rule_areas[0];
+        assert_eq!(area.points.len(), 3);
+        assert_eq!(area.width, 0.3);
+        assert_eq!(area.stroke_type, "dash");
+        assert!(area.exclude_from_sim);
+        assert!(!area.in_bom);
+        assert!(area.on_board);
+        assert!(area.dnp);
+        let rectangle = &sheet.rule_areas[1];
+        assert_eq!(rectangle.points.len(), 4);
+        assert_eq!(rectangle.width, 0.15);
+        assert!(!rectangle.exclude_from_sim);
+        assert!(rectangle.in_bom);
+        assert!(!rectangle.dnp);
+
+        let exported = write_schematic(&imported.data).expect("export");
+        assert!(exported.contains("(directive_label"), "{exported}");
+        assert!(exported.contains("(fields_autoplaced yes)"), "{exported}");
+        assert!(exported.contains("(property \"Component Class\" \"POWER\""), "{exported}");
+        assert!(
+            exported
+                .contains("(rule_area (exclude_from_sim yes) (in_bom no) (on_board yes) (dnp yes)"),
+            "{exported}"
+        );
+        let reopened = parse_schematic(&exported).expect("reopen");
+        let reopened_sheet = &reopened.data.sheets[0];
+        assert_eq!(reopened_sheet.directive_labels.len(), 2);
+        assert_eq!(reopened_sheet.rule_areas.len(), 2);
+        assert_eq!(reopened_sheet.directive_labels[1].net_class(), "LV");
+        assert_eq!(reopened_sheet.directive_labels[1].component_class(), "POWER");
+        assert_eq!(reopened_sheet.rule_areas[0].points, sheet.rule_areas[0].points);
+        assert_eq!(reopened_sheet.rule_areas[1].points, sheet.rule_areas[1].points);
+        assert!(reopened_sheet.rule_areas[0].exclude_from_sim);
+        assert!(!reopened_sheet.rule_areas[0].in_bom);
+        assert!(reopened_sheet.rule_areas[0].dnp);
+
+        let mut edited = reopened.data;
+        let label = &mut edited.sheets[0].directive_labels[1];
+        label.set_net_class("SAFE");
+        label.set_component_class("");
+        let exported = write_schematic(&edited).expect("export edited");
+        assert!(!exported.contains("\"Component Class\" \"POWER\""), "{exported}");
+        let reopened = parse_schematic(&exported).expect("reopen edited");
+        assert_eq!(reopened.data.sheets[0].directive_labels[1].net_class(), "SAFE");
+        assert_eq!(reopened.data.sheets[0].directive_labels[1].component_class(), "");
+    }
+
+    #[test]
+    fn project_file_lists_sorted_unique_netclass_names() {
+        let project = ProjectFile::parse(
+            r#"{"net_settings":{"classes":[{"name":"Default"},{"name":" HV "},{"name":"HV"},{"name":""},{"track_width":1}]}}"#,
+        )
+        .expect("project parses");
+        assert_eq!(project.netclass_names(), vec!["Default".to_string(), "HV".to_string()]);
+        let empty = ProjectFile::parse(r#"{"board":{}}"#).expect("empty project parses");
+        assert!(empty.netclass_names().is_empty());
     }
 
     #[test]

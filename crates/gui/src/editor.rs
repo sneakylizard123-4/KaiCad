@@ -8,10 +8,17 @@
 
 use std::fmt;
 
+use std::collections::HashSet;
+
 use core::Point;
-use pcb::footprint::{Footprint, OutlineShape, rotate_board_xy};
-use pcb::routing::{RouteError, RouteRequest, RouterConfig, route_multilayer};
-use pcb::{PcbDesign, run_drc};
+use pcb::edit::{FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
+use pcb::footprint::Footprint;
+use pcb::geometry::{self, Bounds, bounds_center, bounds_inside_rect, bounds_union};
+use pcb::routing::{
+    RouteCornerStyle, RouteError, RouteRequest, RouteResult, RouterConfig, delete_and_reroute,
+    route_multilayer,
+};
+use pcb::{PcbDesign, Track, Via, run_drc};
 use uuid::Uuid;
 
 /// Distance within which a click snaps to a pad centre, in millimetres.
@@ -45,7 +52,7 @@ impl BoardSelection {
 }
 
 /// Why a selection edit could not change the board.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionEditError {
     /// Nothing is selected.
     NoSelection,
@@ -57,6 +64,14 @@ pub enum SelectionEditError {
     NotFlippable,
     /// The requested translation is not finite.
     InvalidDelta,
+    /// The object would leave the board outline.
+    OutsideBoard,
+    /// Too few objects are selected for this operation.
+    TooFewSelected { required: usize },
+    /// A semantic board property edit was rejected.
+    BoardEdit(pcb::BoardEditError),
+    /// The edit would introduce new DRC findings.
+    DrcRejected { violations: usize },
 }
 
 impl fmt::Display for SelectionEditError {
@@ -69,6 +84,17 @@ impl fmt::Display for SelectionEditError {
             Self::NotRotatable => write!(formatter, "only footprints can be rotated here"),
             Self::NotFlippable => write!(formatter, "only footprints can be flipped"),
             Self::InvalidDelta => write!(formatter, "the move distance must be finite"),
+            Self::OutsideBoard => write!(formatter, "place the object inside the board outline"),
+            Self::TooFewSelected { required } => {
+                write!(formatter, "select at least {required} objects for this operation")
+            }
+            Self::BoardEdit(error) => write!(formatter, "{error}"),
+            Self::DrcRejected { violations } => {
+                write!(
+                    formatter,
+                    "the edit was rejected because it introduces {violations} DRC violation(s)"
+                )
+            }
         }
     }
 }
@@ -101,6 +127,12 @@ pub enum RouteEditError {
     Route(RouteError),
     /// The candidate route would introduce new DRC findings.
     DrcRejected { violations: usize },
+    /// A live route has no preview to commit or switch layers from.
+    NoPreview,
+    /// The selected object is not a track that can be rerouted.
+    NotTrack,
+    /// The requested layer is not another copper layer on the board.
+    InvalidLayer,
 }
 
 impl fmt::Display for RouteEditError {
@@ -120,6 +152,9 @@ impl fmt::Display for RouteEditError {
                     "the route was rejected because it introduces {violations} DRC violation(s)"
                 )
             }
+            Self::NoPreview => write!(formatter, "move the pointer to preview a route first"),
+            Self::NotTrack => write!(formatter, "select a track to reroute"),
+            Self::InvalidLayer => write!(formatter, "choose another copper layer on the board"),
         }
     }
 }
@@ -224,7 +259,94 @@ struct PadHit {
     net_id: Option<Uuid>,
 }
 
-/// Headless track-routing editor with snapshot undo and redo.
+/// Which object types selection clicks and rectangles can hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardSelectionFilter {
+    pub footprints: bool,
+    pub tracks: bool,
+    pub vias: bool,
+}
+
+impl Default for BoardSelectionFilter {
+    fn default() -> Self {
+        Self { footprints: true, tracks: true, vias: true }
+    }
+}
+
+impl BoardSelectionFilter {
+    /// Whether this filter allows the given selection kind.
+    pub fn allows(self, selection: BoardSelection) -> bool {
+        match selection {
+            BoardSelection::Footprint(_) => self.footprints,
+            BoardSelection::Track(_) => self.tracks,
+            BoardSelection::Via(_) => self.vias,
+        }
+    }
+}
+
+/// Edge or centre used by [`TrackEditor::align_selected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardAlign {
+    Left,
+    HorizontalCenter,
+    Right,
+    Top,
+    VerticalCenter,
+    Bottom,
+}
+
+/// Axis used by [`TrackEditor::distribute_selected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardDistribute {
+    Horizontal,
+    Vertical,
+}
+
+/// Board objects copied from a selection for paste or duplicate.
+#[derive(Debug, Clone, Default)]
+pub struct BoardClipboard {
+    footprints: Vec<Footprint>,
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+}
+
+impl BoardClipboard {
+    /// True when no objects are stored.
+    pub fn is_empty(&self) -> bool {
+        self.footprints.is_empty() && self.tracks.is_empty() && self.vias.is_empty()
+    }
+
+    /// Number of stored objects.
+    pub fn len(&self) -> usize {
+        self.footprints.len() + self.tracks.len() + self.vias.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BoardDrag {
+    origin: Point,
+    delta: Point,
+    selections: Vec<BoardSelection>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveRoute {
+    start: Point,
+    current_layer: u16,
+    pending: RouteResult,
+    cursor: Option<Point>,
+    preview: Option<RouteResult>,
+}
+
+fn empty_route() -> RouteResult {
+    RouteResult { tracks: Vec::new(), vias: Vec::new(), arcs: Vec::new() }
+}
+
+fn route_is_empty(route: &RouteResult) -> bool {
+    route.tracks.is_empty() && route.vias.is_empty() && route.arcs.is_empty()
+}
+
+/// Headless board editor with snapshot undo and redo.
 #[derive(Debug)]
 pub struct TrackEditor {
     layer: u16,
@@ -233,7 +355,11 @@ pub struct TrackEditor {
     config: RouterConfig,
     pending_start: Option<Point>,
     placement: Option<Footprint>,
-    selection: Option<BoardSelection>,
+    selections: Vec<BoardSelection>,
+    selection_filter: BoardSelectionFilter,
+    drag: Option<BoardDrag>,
+    live_route: Option<LiveRoute>,
+    clipboard: BoardClipboard,
     undo_stack: Vec<PcbDesign>,
     redo_stack: Vec<PcbDesign>,
 }
@@ -254,7 +380,11 @@ impl TrackEditor {
             config,
             pending_start: None,
             placement: None,
-            selection: None,
+            selections: Vec::new(),
+            selection_filter: BoardSelectionFilter::default(),
+            drag: None,
+            live_route: None,
+            clipboard: BoardClipboard::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -269,7 +399,9 @@ impl TrackEditor {
         self.width = design.rules.min_track_width.max(0.25);
         self.pending_start = None;
         self.placement = None;
-        self.selection = None;
+        self.selections.clear();
+        self.drag = None;
+        self.live_route = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -314,16 +446,28 @@ impl TrackEditor {
         self.undo_stack.len()
     }
 
+    /// Corner style used for new routes.
+    pub fn corner_style(&self) -> RouteCornerStyle {
+        self.config.corner_style
+    }
+
+    /// Corner radius or chamfer distance in millimetres.
+    pub fn corner_radius(&self) -> f64 {
+        self.config.corner_radius
+    }
+
     /// Select the route layer. A pending start is discarded.
     pub fn set_layer(&mut self, layer: u16) {
         self.layer = layer;
         self.pending_start = None;
+        self.live_route = None;
     }
 
     /// Select the route net. A pending start is discarded.
     pub fn set_net(&mut self, net_id: Uuid) {
         self.net_id = net_id;
         self.pending_start = None;
+        self.live_route = None;
     }
 
     /// Set the route width. Invalid widths are ignored.
@@ -333,6 +477,7 @@ impl TrackEditor {
         }
         self.width = width;
         self.pending_start = None;
+        self.live_route = None;
         true
     }
 
@@ -343,6 +488,23 @@ impl TrackEditor {
         }
         self.config.grid = pitch_mm;
         self.pending_start = None;
+        self.live_route = None;
+        true
+    }
+
+    /// Set the corner style for new routes.
+    pub fn set_corner_style(&mut self, style: RouteCornerStyle) {
+        self.config.corner_style = style;
+        self.live_route = None;
+    }
+
+    /// Set the corner radius for new routes. Invalid values are ignored.
+    pub fn set_corner_radius(&mut self, radius: f64) -> bool {
+        if !radius.is_finite() || radius < 0.0 {
+            return false;
+        }
+        self.config.corner_radius = radius;
+        self.live_route = None;
         true
     }
 
@@ -385,6 +547,7 @@ impl TrackEditor {
             return Err(RouteEditError::MissingNet);
         }
         self.pending_start = Some(snap_point(point, self.config.grid));
+        self.live_route = None;
         Ok(RouteClick::Started)
     }
 
@@ -430,6 +593,7 @@ impl TrackEditor {
         let mut candidate = design.clone();
         candidate.tracks.extend(route.tracks.iter().cloned());
         candidate.vias.extend(route.vias.iter().cloned());
+        candidate.arcs.extend(route.arcs.iter().cloned());
         let before = run_drc(design, &design.rules).violations.len();
         let after = run_drc(&candidate, &candidate.rules).violations.len();
         if after > before {
@@ -440,12 +604,230 @@ impl TrackEditor {
         self.redo_stack.clear();
         *design = candidate;
         self.pending_start = None;
+        self.live_route = None;
         Ok(RouteClick::Routed { tracks: route.tracks.len(), vias: route.vias.len() })
     }
 
-    /// Discard a pending start point.
+    /// Begin a live-route session at `point`. The board is not changed.
+    ///
+    /// The first click anchors the route. Later pointer movement calls
+    /// [`Self::preview_route_at`]; the second click commits with
+    /// [`Self::commit_live_route`].
+    pub fn begin_live_route(
+        &mut self,
+        design: &PcbDesign,
+        point: Point,
+    ) -> Result<RouteClick, RouteEditError> {
+        self.begin_route(design, point)?;
+        let start = self.pending_start.expect("begin_route set a start");
+        self.live_route = Some(LiveRoute {
+            start,
+            current_layer: self.layer,
+            pending: empty_route(),
+            cursor: None,
+            preview: None,
+        });
+        Ok(RouteClick::Started)
+    }
+
+    /// Route a preview from the live-route start to `point` without changing
+    /// the board. Each call replaces the previous preview.
+    pub fn preview_route_at(
+        &mut self,
+        design: &PcbDesign,
+        point: Point,
+    ) -> Result<&RouteResult, RouteEditError> {
+        let live = self.live_route.as_ref().cloned().ok_or(RouteEditError::NotStarted)?;
+        let result = (|| -> Result<(Point, RouteResult), RouteEditError> {
+            if !design.outline.contains_point(&point) {
+                return Err(RouteEditError::OutsideBoard);
+            }
+            let (point, pad_net) = match nearest_pad(design, point) {
+                Some(pad) => (pad.center, pad.net_id),
+                None => (point, None),
+            };
+            if let Some(net_id) = pad_net {
+                if self.net_id.is_nil() {
+                    self.net_id = net_id;
+                } else if self.net_id != net_id {
+                    return Err(RouteEditError::PadNetMismatch);
+                }
+            }
+            if self.net_id.is_nil() {
+                return Err(RouteEditError::MissingNet);
+            }
+            let end = snap_point(point, self.config.grid);
+            if end == live.start {
+                return Err(RouteEditError::SamePoint);
+            }
+            let request = RouteRequest {
+                net_id: self.net_id,
+                start: live.start,
+                end,
+                layer: live.current_layer,
+                width: self.width,
+            };
+            let leg = route_multilayer(&request, design, &self.config)?;
+            let mut preview = live.pending.clone();
+            preview.tracks.extend(leg.tracks);
+            preview.vias.extend(leg.vias);
+            preview.arcs.extend(leg.arcs);
+            Ok((end, preview))
+        })();
+        match result {
+            Ok((end, preview)) => {
+                let live = self.live_route.as_mut().expect("live route was checked");
+                live.cursor = Some(end);
+                live.preview = Some(preview);
+                Ok(live.preview.as_ref().expect("preview was assigned"))
+            }
+            Err(error) => {
+                if let Some(live) = self.live_route.as_mut() {
+                    live.cursor = None;
+                    live.preview = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Copper layer of the active live-route session.
+    pub fn live_route_layer(&self) -> Option<u16> {
+        self.live_route.as_ref().map(|live| live.current_layer)
+    }
+
+    /// Current route preview, including copper from earlier layer switches.
+    pub fn route_preview(&self) -> Option<&RouteResult> {
+        let live = self.live_route.as_ref()?;
+        if let Some(preview) = &live.preview {
+            return Some(preview);
+        }
+        (!route_is_empty(&live.pending)).then_some(&live.pending)
+    }
+
+    /// Switch the live route to another copper layer at the preview endpoint.
+    ///
+    /// The copper routed so far and a connecting via become pending copper.
+    /// The next preview continues from that via on the new layer. The board is
+    /// not changed until [`Self::commit_live_route`].
+    pub fn switch_live_layer(
+        &mut self,
+        design: &PcbDesign,
+        target_layer: u16,
+    ) -> Result<bool, RouteEditError> {
+        let live = self.live_route.as_ref().cloned().ok_or(RouteEditError::NotStarted)?;
+        if target_layer == live.current_layer || !design.copper_layer_ids().contains(&target_layer)
+        {
+            return Err(RouteEditError::InvalidLayer);
+        }
+        let Some(mut copper) = live.preview.clone() else {
+            return Err(RouteEditError::NoPreview);
+        };
+        let Some(cursor) = live.cursor else {
+            return Err(RouteEditError::NoPreview);
+        };
+        let copper_layers = design.copper_layer_ids();
+        let (layer_start, layer_end) = if self.config.allow_blind_buried {
+            (live.current_layer, target_layer)
+        } else {
+            (
+                copper_layers.first().copied().unwrap_or(live.current_layer),
+                copper_layers.last().copied().unwrap_or(target_layer),
+            )
+        };
+        let via_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!(
+                "route-layer-switch|{}|{}|{}|{}|{}|{}",
+                design.id,
+                self.net_id,
+                cursor.x.to_bits(),
+                cursor.y.to_bits(),
+                layer_start,
+                layer_end
+            )
+            .as_bytes(),
+        );
+        copper.vias.push(Via {
+            id: via_id,
+            net_id: Some(self.net_id),
+            position: cursor,
+            layer_start,
+            layer_end,
+            diameter: self.config.via_diameter,
+            drill: self.config.via_drill,
+        });
+        let live = self.live_route.as_mut().expect("live route was checked");
+        live.pending = copper;
+        live.start = cursor;
+        live.current_layer = target_layer;
+        live.cursor = None;
+        live.preview = None;
+        self.layer = target_layer;
+        self.pending_start = Some(cursor);
+        Ok(true)
+    }
+
+    /// Commit the live-route preview as one undoable edit after DRC preflight.
+    pub fn commit_live_route(
+        &mut self,
+        design: &mut PcbDesign,
+    ) -> Result<RouteClick, RouteEditError> {
+        let live = self.live_route.as_ref().cloned().ok_or(RouteEditError::NotStarted)?;
+        let route = live
+            .preview
+            .or_else(|| (!route_is_empty(&live.pending)).then(|| live.pending.clone()))
+            .ok_or(RouteEditError::NoPreview)?;
+        let mut candidate = design.clone();
+        candidate.tracks.extend(route.tracks.iter().cloned());
+        candidate.vias.extend(route.vias.iter().cloned());
+        candidate.arcs.extend(route.arcs.iter().cloned());
+        let before = run_drc(design, &design.rules).violations.len();
+        let after = run_drc(&candidate, &candidate.rules).violations.len();
+        if after > before {
+            return Err(RouteEditError::DrcRejected { violations: after - before });
+        }
+        self.record_edit(design.clone());
+        *design = candidate;
+        self.pending_start = None;
+        self.live_route = None;
+        Ok(RouteClick::Routed { tracks: route.tracks.len(), vias: route.vias.len() })
+    }
+
+    /// Delete the selected track and route its net between the same endpoints.
+    ///
+    /// The replacement route and all partial changes commit as one undo step.
+    pub fn reroute_selected_track(
+        &mut self,
+        design: &mut PcbDesign,
+    ) -> Result<RouteClick, RouteEditError> {
+        let Some(BoardSelection::Track(id)) = self.selection() else {
+            return Err(RouteEditError::NotTrack);
+        };
+        let result = delete_and_reroute(id, design, &self.config)?;
+        let mut candidate = design.clone();
+        result.apply_to(&mut candidate);
+        let before = run_drc(design, &design.rules).violations.len();
+        let after = run_drc(&candidate, &candidate.rules).violations.len();
+        if after > before {
+            return Err(RouteEditError::DrcRejected { violations: after - before });
+        }
+        self.record_edit(design.clone());
+        *design = candidate;
+        self.pending_start = None;
+        self.live_route = None;
+        if let Some(first) = result.route.tracks.first() {
+            self.selections = vec![BoardSelection::Track(first.id)];
+        } else {
+            self.selections.clear();
+        }
+        Ok(RouteClick::Routed { tracks: result.route.tracks.len(), vias: result.route.vias.len() })
+    }
+
+    /// Discard a pending start point and any live-route preview.
     pub fn cancel_route(&mut self) {
         self.pending_start = None;
+        self.live_route = None;
     }
 
     /// Restore the board before the most recent committed edit.
@@ -454,9 +836,11 @@ impl TrackEditor {
             return false;
         };
         self.pending_start = None;
+        self.live_route = None;
+        self.drag = None;
         let current = std::mem::replace(design, previous);
         self.redo_stack.push(current);
-        self.selection = self.selection.filter(|selection| selection_exists(design, *selection));
+        self.prune_selection(design);
         true
     }
 
@@ -466,25 +850,90 @@ impl TrackEditor {
             return false;
         };
         self.pending_start = None;
+        self.live_route = None;
+        self.drag = None;
         let current = std::mem::replace(design, next);
         push_bounded(&mut self.undo_stack, current);
-        self.selection = self.selection.filter(|selection| selection_exists(design, *selection));
+        self.prune_selection(design);
         true
     }
 
-    /// The currently selected board object.
+    /// The primary (most recently selected) board object.
     pub fn selection(&self) -> Option<BoardSelection> {
-        self.selection
+        self.selections.last().copied()
     }
 
-    /// Select a footprint by its stable id.
+    /// Every selected object in selection order.
+    pub fn selections(&self) -> &[BoardSelection] {
+        &self.selections
+    }
+
+    /// Number of selected objects.
+    pub fn selection_count(&self) -> usize {
+        self.selections.len()
+    }
+
+    /// Whether `selection` is part of the current selection.
+    pub fn is_selected(&self, selection: BoardSelection) -> bool {
+        self.selections.contains(&selection)
+    }
+
+    /// Select a footprint by its stable id, replacing the current selection.
     pub fn select_footprint(&mut self, id: Uuid) {
-        self.selection = Some(BoardSelection::Footprint(id));
+        self.selections = vec![BoardSelection::Footprint(id)];
+    }
+
+    /// Select one object, replacing the current selection.
+    pub fn select_object(&mut self, selection: BoardSelection) {
+        self.selections = vec![selection];
     }
 
     /// Clear the current selection.
     pub fn clear_selection(&mut self) {
-        self.selection = None;
+        self.selections.clear();
+    }
+
+    /// Selection filter for clicks and rectangles.
+    pub fn selection_filter(&self) -> BoardSelectionFilter {
+        self.selection_filter
+    }
+
+    /// Replace the selection filter and prune selections that no longer pass.
+    pub fn set_selection_filter(&mut self, filter: BoardSelectionFilter) {
+        self.selection_filter = filter;
+        self.selections.retain(|selection| filter.allows(*selection));
+    }
+
+    fn hit_at(&self, design: &PcbDesign, point: Point, tolerance: f64) -> Option<BoardSelection> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
+        if self.selection_filter.vias
+            && let Some(via) =
+                design.vias.iter().rev().find(|via| geometry::via_hit(via, &point, tolerance))
+        {
+            return Some(BoardSelection::Via(via.id));
+        }
+        if self.selection_filter.footprints
+            && let Some(footprint) = design
+                .footprints
+                .iter()
+                .rev()
+                .find(|footprint| geometry::footprint_hit(footprint, &point, tolerance))
+        {
+            return Some(BoardSelection::Footprint(footprint.id));
+        }
+        if self.selection_filter.tracks
+            && let Some(track) = design
+                .tracks
+                .iter()
+                .rev()
+                .find(|track| geometry::track_hit(track, &point, tolerance))
+        {
+            return Some(BoardSelection::Track(track.id));
+        }
+        None
     }
 
     /// Select the object nearest `point`, within `tolerance` millimetres.
@@ -497,39 +946,143 @@ impl TrackEditor {
         point: Point,
         tolerance: f64,
     ) -> Option<BoardSelection> {
-        if !point.x.is_finite() || !point.y.is_finite() {
-            self.selection = None;
-            return None;
-        }
-        let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
-
-        let via = design
-            .vias
-            .iter()
-            .rev()
-            .find(|via| via_hit(via, &point, tolerance))
-            .map(|via| BoardSelection::Via(via.id));
-        let footprint = design
-            .footprints
-            .iter()
-            .rev()
-            .find(|footprint| footprint_hit(footprint, &point, tolerance))
-            .map(|footprint| BoardSelection::Footprint(footprint.id));
-        let track = design
-            .tracks
-            .iter()
-            .rev()
-            .find(|track| track_hit(track, &point, tolerance))
-            .map(|track| BoardSelection::Track(track.id));
-
-        self.selection = via.or(footprint).or(track);
-        self.selection
+        let hit = self.hit_at(design, point, tolerance);
+        self.selections = hit.into_iter().collect();
+        hit
     }
 
-    /// Move the selected object by a board-space delta.
+    /// Add or toggle the object under `point` when `additive` is true; replace
+    /// the selection otherwise. Returns the hit object, if any.
+    pub fn select_at_additive(
+        &mut self,
+        design: &PcbDesign,
+        point: Point,
+        tolerance: f64,
+        additive: bool,
+    ) -> Option<BoardSelection> {
+        let hit = self.hit_at(design, point, tolerance)?;
+        if additive {
+            if let Some(index) = self.selections.iter().position(|item| *item == hit) {
+                self.selections.remove(index);
+                return None;
+            }
+            self.selections.push(hit);
+        } else {
+            self.selections = vec![hit];
+        }
+        Some(hit)
+    }
+
+    /// Select all filtered objects fully enclosed by a rectangle.
     ///
-    /// The move is one undoable edit. A zero delta is accepted without
-    /// recording history.
+    /// `first` and `second` are opposite corners in board millimetres. The
+    /// rectangle also selects a single object hit exactly when its bounds are
+    /// degenerate. Returns the total selection count after the operation.
+    pub fn select_in_rect(
+        &mut self,
+        design: &PcbDesign,
+        first: Point,
+        second: Point,
+        additive: bool,
+    ) -> usize {
+        if !additive {
+            self.selections.clear();
+        }
+        for selection in self.objects_in_rect(design, first, second) {
+            if !self.selections.contains(&selection) {
+                self.selections.push(selection);
+            }
+        }
+        self.selections.len()
+    }
+
+    /// Filtered objects fully enclosed by a board-space rectangle.
+    pub fn objects_in_rect(
+        &self,
+        design: &PcbDesign,
+        first: Point,
+        second: Point,
+    ) -> Vec<BoardSelection> {
+        let mut selected = Vec::new();
+        if self.selection_filter.footprints {
+            for footprint in &design.footprints {
+                let bounds = geometry::footprint_bounds(footprint);
+                if bounds_inside_rect(bounds, first, second) {
+                    selected.push(BoardSelection::Footprint(footprint.id));
+                }
+            }
+        }
+        if self.selection_filter.tracks {
+            for track in &design.tracks {
+                if let Some(bounds) = geometry::track_bounds(track)
+                    && bounds_inside_rect(bounds, first, second)
+                {
+                    selected.push(BoardSelection::Track(track.id));
+                }
+            }
+        }
+        if self.selection_filter.vias {
+            for via in &design.vias {
+                if let Some(bounds) = geometry::via_bounds(via)
+                    && bounds_inside_rect(bounds, first, second)
+                {
+                    selected.push(BoardSelection::Via(via.id));
+                }
+            }
+        }
+        selected
+    }
+
+    /// Select every filtered object on the board.
+    pub fn select_all(&mut self, design: &PcbDesign) -> usize {
+        self.selections.clear();
+        if self.selection_filter.footprints {
+            self.selections.extend(
+                design.footprints.iter().map(|footprint| BoardSelection::Footprint(footprint.id)),
+            );
+        }
+        if self.selection_filter.tracks {
+            self.selections
+                .extend(design.tracks.iter().map(|track| BoardSelection::Track(track.id)));
+        }
+        if self.selection_filter.vias {
+            self.selections.extend(design.vias.iter().map(|via| BoardSelection::Via(via.id)));
+        }
+        self.selections.len()
+    }
+
+    /// Select every track and via assigned to `net_id`.
+    pub fn select_net(&mut self, design: &PcbDesign, net_id: Uuid) -> usize {
+        self.selections.clear();
+        if self.selection_filter.tracks {
+            self.selections.extend(
+                design
+                    .tracks
+                    .iter()
+                    .filter(|track| track.net_id == net_id)
+                    .map(|track| BoardSelection::Track(track.id)),
+            );
+        }
+        if self.selection_filter.vias {
+            self.selections.extend(
+                design
+                    .vias
+                    .iter()
+                    .filter(|via| via.net_id == Some(net_id))
+                    .map(|via| BoardSelection::Via(via.id)),
+            );
+        }
+        self.selections.len()
+    }
+
+    fn prune_selection(&mut self, design: &PcbDesign) {
+        self.selections.retain(|selection| selection_exists(design, *selection));
+    }
+
+    /// Move every selected object by a board-space delta.
+    ///
+    /// The move is one undoable edit with DRC preflight. A zero delta is
+    /// accepted without recording history.
     pub fn move_selected(
         &mut self,
         design: &mut PcbDesign,
@@ -539,117 +1092,472 @@ impl TrackEditor {
         if !dx.is_finite() || !dy.is_finite() {
             return Err(SelectionEditError::InvalidDelta);
         }
-        let selection = self.selection.ok_or(SelectionEditError::NoSelection)?;
+        let selection = self.selection().ok_or(SelectionEditError::NoSelection)?;
         if dx == 0.0 && dy == 0.0 {
             return Ok(selection);
         }
-        let before = design.clone();
-
-        match selection {
-            BoardSelection::Footprint(id) => {
-                let index = design.footprint_index(id).ok_or(SelectionEditError::MissingObject)?;
-                let footprint = &mut design.footprints[index];
-                let before = footprint.position;
-                footprint.position = Point::new(before.x + dx, before.y + dy);
-                if !footprint.position.x.is_finite() || !footprint.position.y.is_finite() {
-                    footprint.position = before;
-                    return Err(SelectionEditError::InvalidDelta);
-                }
-            }
-            BoardSelection::Track(id) => {
-                let track = design
-                    .tracks
-                    .iter_mut()
-                    .find(|track| track.id == id)
-                    .ok_or(SelectionEditError::MissingObject)?;
-                for point in &mut track.path {
-                    *point = Point::new(point.x + dx, point.y + dy);
-                }
-            }
-            BoardSelection::Via(id) => {
-                let via = design
-                    .vias
-                    .iter_mut()
-                    .find(|via| via.id == id)
-                    .ok_or(SelectionEditError::MissingObject)?;
-                via.position = Point::new(via.position.x + dx, via.position.y + dy);
-            }
-        }
-
-        self.record_edit(before);
+        let selections = self.selections.clone();
+        let mut candidate = design.clone();
+        translate_selections(&mut candidate, &selections, dx, dy)?;
+        self.apply_candidate(design, candidate)?;
         Ok(selection)
     }
 
-    /// Rotate the selected footprint in 90-degree steps.
+    /// Start a drag preview if `point` hits a selectable object.
     ///
-    /// Returns the normalized rotation in degrees. Tracks and vias report
+    /// The hit object becomes the selection when it was not already selected.
+    /// The board is not changed until [`Self::commit_drag`].
+    pub fn begin_drag_at(&mut self, design: &PcbDesign, point: Point, tolerance: f64) -> bool {
+        let Some(hit) = self.hit_at(design, point, tolerance) else {
+            self.drag = None;
+            return false;
+        };
+        if !self.selections.contains(&hit) {
+            self.selections = vec![hit];
+        }
+        self.drag = Some(BoardDrag {
+            origin: point,
+            delta: Point::default(),
+            selections: self.selections.clone(),
+        });
+        true
+    }
+
+    /// Update the drag preview delta without changing the board.
+    ///
+    /// When `snap` is true the delta is rounded to `grid` millimetres.
+    pub fn preview_drag(&mut self, point: Point, snap: bool, grid: f64) -> bool {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return false;
+        }
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        let mut dx = point.x - drag.origin.x;
+        let mut dy = point.y - drag.origin.y;
+        if snap {
+            if !grid.is_finite() || grid <= 0.0 {
+                return false;
+            }
+            dx = (dx / grid).round() * grid;
+            dy = (dy / grid).round() * grid;
+        }
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        drag.delta = Point::new(dx, dy);
+        true
+    }
+
+    /// Current drag preview delta, or zero when not dragging.
+    pub fn drag_delta(&self) -> Point {
+        self.drag.as_ref().map(|drag| drag.delta).unwrap_or_default()
+    }
+
+    /// Whether a drag preview is active.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Commit the active drag preview as one undoable edit.
+    pub fn commit_drag(&mut self, design: &mut PcbDesign) -> Result<usize, SelectionEditError> {
+        let drag = self.drag.take().ok_or(SelectionEditError::NoSelection)?;
+        if drag.delta.x == 0.0 && drag.delta.y == 0.0 {
+            return Ok(0);
+        }
+        let mut candidate = design.clone();
+        translate_selections(&mut candidate, &drag.selections, drag.delta.x, drag.delta.y)?;
+        self.apply_candidate(design, candidate)?;
+        Ok(drag.selections.len())
+    }
+
+    /// Cancel the drag preview without changing the board.
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
+    /// Rotate every selected footprint in 90-degree steps.
+    ///
+    /// Returns the primary footprint's normalized rotation in degrees. A
+    /// selection containing a track or via reports
     /// [`SelectionEditError::NotRotatable`].
     pub fn rotate_selected(
         &mut self,
         design: &mut PcbDesign,
         quarter_turns: i32,
     ) -> Result<f64, SelectionEditError> {
-        let selection = self.selection.ok_or(SelectionEditError::NoSelection)?;
-        let BoardSelection::Footprint(id) = selection else {
+        let primary = self.selection().ok_or(SelectionEditError::NoSelection)?;
+        if self
+            .selections
+            .iter()
+            .any(|selection| !matches!(selection, BoardSelection::Footprint(_)))
+        {
             return Err(SelectionEditError::NotRotatable);
-        };
-        let index = design.footprint_index(id).ok_or(SelectionEditError::MissingObject)?;
-        let before = design.clone();
-        let footprint = &mut design.footprints[index];
-        footprint.rotate_by(90.0 * quarter_turns as f64);
-        let rotation = footprint.rotation;
-        self.record_edit(before);
+        }
+        let mut candidate = design.clone();
+        let mut rotation = 0.0;
+        for selection in self.selections.clone() {
+            let BoardSelection::Footprint(id) = selection else {
+                return Err(SelectionEditError::NotRotatable);
+            };
+            let index = candidate.footprint_index(id).ok_or(SelectionEditError::MissingObject)?;
+            candidate.footprints[index].rotate_by(90.0 * quarter_turns as f64);
+            if selection == primary {
+                rotation = candidate.footprints[index].rotation;
+            }
+        }
+        self.record_edit(design.clone());
+        *design = candidate;
         Ok(rotation)
     }
 
-    /// Move the selected footprint to the other board side.
+    /// Move every selected footprint to the other board side.
     ///
-    /// Returns the new layer name. Only footprints have a board side.
+    /// Returns the primary footprint's new layer name. A selection containing
+    /// a track or via reports [`SelectionEditError::NotFlippable`].
     pub fn flip_selected(&mut self, design: &mut PcbDesign) -> Result<String, SelectionEditError> {
-        let selection = self.selection.ok_or(SelectionEditError::NoSelection)?;
-        let BoardSelection::Footprint(id) = selection else {
+        let primary = self.selection().ok_or(SelectionEditError::NoSelection)?;
+        if self
+            .selections
+            .iter()
+            .any(|selection| !matches!(selection, BoardSelection::Footprint(_)))
+        {
             return Err(SelectionEditError::NotFlippable);
-        };
-        let index = design.footprint_index(id).ok_or(SelectionEditError::MissingObject)?;
-        let before = design.clone();
-        let footprint = &mut design.footprints[index];
-        footprint.flip();
-        let layer = footprint.layer.clone();
-        self.record_edit(before);
+        }
+        let mut candidate = design.clone();
+        let mut layer = String::new();
+        for selection in self.selections.clone() {
+            let BoardSelection::Footprint(id) = selection else {
+                return Err(SelectionEditError::NotFlippable);
+            };
+            let index = candidate.footprint_index(id).ok_or(SelectionEditError::MissingObject)?;
+            candidate.footprints[index].flip();
+            if selection == primary {
+                layer = candidate.footprints[index].layer.clone();
+            }
+        }
+        self.record_edit(design.clone());
+        *design = candidate;
         Ok(layer)
     }
 
-    /// Delete the selected object and clear the selection.
+    /// Delete every selected object and clear the selection.
     pub fn delete_selected(
         &mut self,
         design: &mut PcbDesign,
     ) -> Result<BoardSelection, SelectionEditError> {
-        let selection = self.selection.ok_or(SelectionEditError::NoSelection)?;
-        if !selection_exists(design, selection) {
-            self.selection = None;
-            return Err(SelectionEditError::MissingObject);
+        let primary = self.selection().ok_or(SelectionEditError::NoSelection)?;
+        for selection in &self.selections {
+            if !selection_exists(design, *selection) {
+                self.prune_selection(design);
+                return Err(SelectionEditError::MissingObject);
+            }
         }
         let before = design.clone();
-        match selection {
-            BoardSelection::Footprint(id) => {
-                if let Some(index) = design.footprint_index(id) {
-                    design.footprints.remove(index);
+        for selection in self.selections.clone() {
+            match selection {
+                BoardSelection::Footprint(id) => {
+                    if let Some(index) = design.footprint_index(id) {
+                        design.footprints.remove(index);
+                    }
                 }
-            }
-            BoardSelection::Track(id) => {
-                if let Some(position) = design.tracks.iter().position(|track| track.id == id) {
-                    design.tracks.remove(position);
+                BoardSelection::Track(id) => {
+                    if let Some(position) = design.tracks.iter().position(|track| track.id == id) {
+                        design.tracks.remove(position);
+                    }
                 }
-            }
-            BoardSelection::Via(id) => {
-                if let Some(position) = design.vias.iter().position(|via| via.id == id) {
-                    design.vias.remove(position);
+                BoardSelection::Via(id) => {
+                    if let Some(position) = design.vias.iter().position(|via| via.id == id) {
+                        design.vias.remove(position);
+                    }
                 }
             }
         }
         self.record_edit(before);
-        self.selection = None;
-        Ok(selection)
+        self.selections.clear();
+        Ok(primary)
+    }
+
+    /// Update a footprint's reference, value, position and/or rotation.
+    pub fn update_footprint_properties(
+        &mut self,
+        design: &mut PcbDesign,
+        id: Uuid,
+        update: FootprintUpdate,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_footprint(id, &update).map_err(SelectionEditError::BoardEdit)?;
+        if update.position.is_some() {
+            let footprint =
+                candidate.footprint_by_id(id).ok_or(SelectionEditError::MissingObject)?;
+            if !geometry::footprint_inside_board(&candidate, footprint) {
+                return Err(SelectionEditError::OutsideBoard);
+            }
+        }
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Update one pad's number, position, size, rotation, type or net.
+    pub fn update_pad_properties(
+        &mut self,
+        design: &mut PcbDesign,
+        footprint_id: Uuid,
+        pad_index: usize,
+        update: PadUpdate,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate
+            .update_pad(footprint_id, pad_index, &update)
+            .map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Update a track's net, layer, width and/or path.
+    pub fn update_track_properties(
+        &mut self,
+        design: &mut PcbDesign,
+        id: Uuid,
+        update: TrackUpdate,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_track(id, &update).map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Update a via's net, position, span, diameter and/or drill.
+    pub fn update_via_properties(
+        &mut self,
+        design: &mut PcbDesign,
+        id: Uuid,
+        update: ViaUpdate,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_via(id, &update).map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Copy the selected objects into the editor clipboard.
+    pub fn copy_selection(&mut self, design: &PcbDesign) -> usize {
+        let snapshot = snapshot_selection(design, &self.selections);
+        let count = snapshot.len();
+        if count > 0 {
+            self.clipboard = snapshot;
+        }
+        count
+    }
+
+    /// Copy the selected objects and delete them as one undoable edit.
+    pub fn cut_selection(&mut self, design: &mut PcbDesign) -> Result<usize, SelectionEditError> {
+        let snapshot = snapshot_selection(design, &self.selections);
+        let count = snapshot.len();
+        if count == 0 {
+            return Err(SelectionEditError::NoSelection);
+        }
+        self.delete_selected(design)?;
+        self.clipboard = snapshot;
+        Ok(count)
+    }
+
+    /// Paste clipboard objects at an offset as one undoable edit.
+    ///
+    /// Pasted footprints get fresh stable ids and unique references. The pasted
+    /// objects become the selection.
+    pub fn paste_clipboard(
+        &mut self,
+        design: &mut PcbDesign,
+        offset: Point,
+    ) -> Result<Vec<BoardSelection>, SelectionEditError> {
+        let clipboard = self.clipboard.clone();
+        self.paste_snapshot(design, &clipboard, offset)
+    }
+
+    /// Duplicate the selected objects at an offset without changing the clipboard.
+    pub fn duplicate_selection(
+        &mut self,
+        design: &mut PcbDesign,
+        offset: Point,
+    ) -> Result<Vec<BoardSelection>, SelectionEditError> {
+        if self.selections.is_empty() {
+            return Err(SelectionEditError::NoSelection);
+        }
+        let snapshot = snapshot_selection(design, &self.selections);
+        self.paste_snapshot(design, &snapshot, offset)
+    }
+
+    /// Whether the editor clipboard holds objects.
+    pub fn clipboard(&self) -> &BoardClipboard {
+        &self.clipboard
+    }
+
+    /// Align at least two selected objects to the selection bounds.
+    ///
+    /// Returns the number of moved objects and commits one undoable edit.
+    pub fn align_selected(
+        &mut self,
+        design: &mut PcbDesign,
+        alignment: BoardAlign,
+    ) -> Result<usize, SelectionEditError> {
+        if self.selections.len() < 2 {
+            return Err(SelectionEditError::TooFewSelected { required: 2 });
+        }
+        let selections = self.selections.clone();
+        let bounds = selection_bounds(design, &selections)?;
+        let union = union_bounds(&bounds);
+        let union_center = bounds_center(union);
+        let mut candidate = design.clone();
+        let mut moved = 0usize;
+        for (selection, item_bounds) in selections.iter().zip(bounds.iter()) {
+            let center = bounds_center(*item_bounds);
+            let (dx, dy) = match alignment {
+                BoardAlign::Left => (union[0] - item_bounds[0], 0.0),
+                BoardAlign::HorizontalCenter => (union_center.x - center.x, 0.0),
+                BoardAlign::Right => (union[2] - item_bounds[2], 0.0),
+                BoardAlign::Top => (0.0, union[1] - item_bounds[1]),
+                BoardAlign::VerticalCenter => (0.0, union_center.y - center.y),
+                BoardAlign::Bottom => (0.0, union[3] - item_bounds[3]),
+            };
+            if dx.abs() <= 1e-12 && dy.abs() <= 1e-12 {
+                continue;
+            }
+            translate_object(&mut candidate, *selection, dx, dy)?;
+            moved += 1;
+        }
+        if moved == 0 {
+            return Ok(0);
+        }
+        self.apply_candidate(design, candidate)?;
+        Ok(moved)
+    }
+
+    /// Distribute at least three selected objects by centre along one axis.
+    ///
+    /// The outer two objects stay fixed and interior centres are spaced evenly.
+    pub fn distribute_selected(
+        &mut self,
+        design: &mut PcbDesign,
+        axis: BoardDistribute,
+    ) -> Result<usize, SelectionEditError> {
+        if self.selections.len() < 3 {
+            return Err(SelectionEditError::TooFewSelected { required: 3 });
+        }
+        let selections = self.selections.clone();
+        let bounds = selection_bounds(design, &selections)?;
+        let centers: Vec<Point> = bounds.iter().map(|bounds| bounds_center(*bounds)).collect();
+        let mut order: Vec<usize> = (0..selections.len()).collect();
+        order.sort_by(|left, right| {
+            let (a, b) = match axis {
+                BoardDistribute::Horizontal => (centers[*left].x, centers[*right].x),
+                BoardDistribute::Vertical => (centers[*left].y, centers[*right].y),
+            };
+            a.total_cmp(&b).then_with(|| left.cmp(right))
+        });
+        let first = match axis {
+            BoardDistribute::Horizontal => centers[order[0]].x,
+            BoardDistribute::Vertical => centers[order[0]].y,
+        };
+        let last = match axis {
+            BoardDistribute::Horizontal => centers[*order.last().unwrap()].x,
+            BoardDistribute::Vertical => centers[*order.last().unwrap()].y,
+        };
+        let steps = (order.len() - 1) as f64;
+        let mut candidate = design.clone();
+        let mut moved = 0usize;
+        for (position, index) in order.iter().enumerate().skip(1).take(order.len() - 2) {
+            let target = first + (last - first) * position as f64 / steps;
+            let (dx, dy) = match axis {
+                BoardDistribute::Horizontal => (target - centers[*index].x, 0.0),
+                BoardDistribute::Vertical => (0.0, target - centers[*index].y),
+            };
+            if dx.abs() <= 1e-12 && dy.abs() <= 1e-12 {
+                continue;
+            }
+            translate_object(&mut candidate, selections[*index], dx, dy)?;
+            moved += 1;
+        }
+        if moved == 0 {
+            return Ok(0);
+        }
+        self.apply_candidate(design, candidate)?;
+        Ok(moved)
+    }
+
+    fn paste_snapshot(
+        &mut self,
+        design: &mut PcbDesign,
+        clipboard: &BoardClipboard,
+        offset: Point,
+    ) -> Result<Vec<BoardSelection>, SelectionEditError> {
+        if clipboard.is_empty() {
+            return Err(SelectionEditError::NoSelection);
+        }
+        if !offset.x.is_finite() || !offset.y.is_finite() {
+            return Err(SelectionEditError::InvalidDelta);
+        }
+        let mut candidate = design.clone();
+        let mut ids: HashSet<Uuid> = all_ids(&candidate);
+        let mut pasted = Vec::new();
+
+        for footprint in &clipboard.footprints {
+            let mut copy = footprint.clone();
+            copy.id = fresh_id(&candidate.id, footprint.id, "footprint", &mut ids);
+            copy.reference_designator = next_free_reference(
+                &candidate,
+                &reference_prefix_of(&footprint.reference_designator),
+            );
+            copy.position = Point::new(copy.position.x + offset.x, copy.position.y + offset.y);
+            if !copy.position.x.is_finite() || !copy.position.y.is_finite() {
+                return Err(SelectionEditError::InvalidDelta);
+            }
+            for pad in &copy.pad_positions {
+                if let Some(net_id) = pad.net_id {
+                    if net_id.is_nil() || !candidate.nets.iter().any(|net| net.id == net_id) {
+                        return Err(SelectionEditError::BoardEdit(
+                            pcb::BoardEditError::UnknownNet(net_id),
+                        ));
+                    }
+                }
+            }
+            let id = copy.id;
+            candidate.footprints.push(copy);
+            pasted.push(BoardSelection::Footprint(id));
+        }
+        for track in &clipboard.tracks {
+            let mut copy = track.clone();
+            copy.id = fresh_id(&candidate.id, track.id, "track", &mut ids);
+            for point in &mut copy.path {
+                *point = Point::new(point.x + offset.x, point.y + offset.y);
+            }
+            let id = copy.id;
+            candidate.tracks.push(copy);
+            pasted.push(BoardSelection::Track(id));
+        }
+        for via in &clipboard.vias {
+            let mut copy = via.clone();
+            copy.id = fresh_id(&candidate.id, via.id, "via", &mut ids);
+            copy.position = Point::new(copy.position.x + offset.x, copy.position.y + offset.y);
+            let id = copy.id;
+            candidate.vias.push(copy);
+            pasted.push(BoardSelection::Via(id));
+        }
+
+        self.apply_candidate(design, candidate)?;
+        self.selections = pasted.clone();
+        Ok(pasted)
+    }
+
+    fn apply_candidate(
+        &mut self,
+        design: &mut PcbDesign,
+        candidate: PcbDesign,
+    ) -> Result<(), SelectionEditError> {
+        let before = run_drc(design, &design.rules).violations.len();
+        let after = run_drc(&candidate, &candidate.rules).violations.len();
+        if after > before {
+            return Err(SelectionEditError::DrcRejected { violations: after - before });
+        }
+        self.record_edit(design.clone());
+        *design = candidate;
+        Ok(())
     }
 
     /// Assign a declared net, or no net, to a footprint pad as one undoable edit.
@@ -831,7 +1739,7 @@ impl TrackEditor {
         self.record_edit(design.clone());
         self.placement = None;
         *design = candidate;
-        self.selection = Some(BoardSelection::Footprint(id));
+        self.selections = vec![BoardSelection::Footprint(id)];
         Ok(id)
     }
 
@@ -852,7 +1760,156 @@ impl TrackEditor {
     fn record_edit(&mut self, before: PcbDesign) {
         push_bounded(&mut self.undo_stack, before);
         self.redo_stack.clear();
+        self.pending_start = None;
+        self.live_route = None;
+        self.drag = None;
     }
+}
+
+fn selection_bounds(
+    design: &PcbDesign,
+    selections: &[BoardSelection],
+) -> Result<Vec<Bounds>, SelectionEditError> {
+    selections
+        .iter()
+        .map(|selection| match selection {
+            BoardSelection::Footprint(id) => design
+                .footprint_by_id(*id)
+                .map(geometry::footprint_bounds)
+                .ok_or(SelectionEditError::MissingObject),
+            BoardSelection::Track(id) => design
+                .tracks
+                .iter()
+                .find(|track| track.id == *id)
+                .and_then(geometry::track_bounds)
+                .ok_or(SelectionEditError::MissingObject),
+            BoardSelection::Via(id) => design
+                .vias
+                .iter()
+                .find(|via| via.id == *id)
+                .and_then(geometry::via_bounds)
+                .ok_or(SelectionEditError::MissingObject),
+        })
+        .collect()
+}
+
+fn union_bounds(bounds: &[Bounds]) -> Bounds {
+    bounds.iter().copied().reduce(bounds_union).unwrap_or([0.0, 0.0, 0.0, 0.0])
+}
+
+fn translate_selections(
+    design: &mut PcbDesign,
+    selections: &[BoardSelection],
+    dx: f64,
+    dy: f64,
+) -> Result<(), SelectionEditError> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return Err(SelectionEditError::InvalidDelta);
+    }
+    for selection in selections {
+        translate_object(design, *selection, dx, dy)?;
+    }
+    Ok(())
+}
+
+fn translate_object(
+    design: &mut PcbDesign,
+    selection: BoardSelection,
+    dx: f64,
+    dy: f64,
+) -> Result<(), SelectionEditError> {
+    match selection {
+        BoardSelection::Footprint(id) => {
+            let index = design.footprint_index(id).ok_or(SelectionEditError::MissingObject)?;
+            let position = design.footprints[index].position;
+            let next = Point::new(position.x + dx, position.y + dy);
+            if !next.x.is_finite() || !next.y.is_finite() {
+                return Err(SelectionEditError::InvalidDelta);
+            }
+            design.footprints[index].position = next;
+        }
+        BoardSelection::Track(id) => {
+            let track = design
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == id)
+                .ok_or(SelectionEditError::MissingObject)?;
+            let mut moved = Vec::with_capacity(track.path.len());
+            for point in &track.path {
+                let next = Point::new(point.x + dx, point.y + dy);
+                if !next.x.is_finite() || !next.y.is_finite() {
+                    return Err(SelectionEditError::InvalidDelta);
+                }
+                moved.push(next);
+            }
+            track.path = moved;
+        }
+        BoardSelection::Via(id) => {
+            let via = design
+                .vias
+                .iter_mut()
+                .find(|via| via.id == id)
+                .ok_or(SelectionEditError::MissingObject)?;
+            let next = Point::new(via.position.x + dx, via.position.y + dy);
+            if !next.x.is_finite() || !next.y.is_finite() {
+                return Err(SelectionEditError::InvalidDelta);
+            }
+            via.position = next;
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_selection(design: &PcbDesign, selections: &[BoardSelection]) -> BoardClipboard {
+    let mut clipboard = BoardClipboard::default();
+    for selection in selections {
+        match selection {
+            BoardSelection::Footprint(id) => {
+                if let Some(footprint) = design.footprint_by_id(*id) {
+                    clipboard.footprints.push(footprint.clone());
+                }
+            }
+            BoardSelection::Track(id) => {
+                if let Some(track) = design.tracks.iter().find(|track| track.id == *id) {
+                    clipboard.tracks.push(track.clone());
+                }
+            }
+            BoardSelection::Via(id) => {
+                if let Some(via) = design.vias.iter().find(|via| via.id == *id) {
+                    clipboard.vias.push(via.clone());
+                }
+            }
+        }
+    }
+    clipboard
+}
+
+fn all_ids(design: &PcbDesign) -> HashSet<Uuid> {
+    let mut ids = HashSet::new();
+    ids.extend(design.footprints.iter().map(|footprint| footprint.id));
+    ids.extend(design.tracks.iter().map(|track| track.id));
+    ids.extend(design.vias.iter().map(|via| via.id));
+    ids
+}
+
+fn fresh_id(design_id: &Uuid, source: Uuid, kind: &str, ids: &mut HashSet<Uuid>) -> Uuid {
+    let mut salt = 0u32;
+    loop {
+        let candidate = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("board-paste|{design_id}|{kind}|{source}|{salt}").as_bytes(),
+        );
+        if ids.insert(candidate) {
+            return candidate;
+        }
+        salt = salt.saturating_add(1);
+    }
+}
+
+fn reference_prefix_of(reference: &str) -> String {
+    let prefix: String =
+        reference.chars().take_while(|character| character.is_ascii_alphabetic()).collect();
+    if prefix.is_empty() { "REF".to_string() } else { prefix }
 }
 
 fn selection_exists(design: &PcbDesign, selection: BoardSelection) -> bool {
@@ -863,106 +1920,12 @@ fn selection_exists(design: &PcbDesign, selection: BoardSelection) -> bool {
     }
 }
 
-fn via_hit(via: &pcb::Via, point: &Point, tolerance: f64) -> bool {
-    via.diameter.is_finite()
-        && via.diameter > 0.0
-        && via.position.distance_to(point) <= via.diameter / 2.0 + tolerance
-}
-
-fn footprint_hit(footprint: &Footprint, point: &Point, tolerance: f64) -> bool {
-    let local = footprint_local_point(footprint, point);
-    let Some(local) = local else {
-        return false;
-    };
-    let bounds = footprint_local_bounds(footprint);
-    if local.x >= bounds[0] - tolerance
-        && local.x <= bounds[2] + tolerance
-        && local.y >= bounds[1] - tolerance
-        && local.y <= bounds[3] + tolerance
-    {
-        return true;
-    }
-    footprint.placed_pads().iter().any(|pad| {
-        if !pad.width.is_finite() || !pad.height.is_finite() {
-            return false;
-        }
-        let dx = point.x - pad.center.x;
-        let dy = point.y - pad.center.y;
-        let (local_x, local_y) = rotate_board_xy(dx, dy, -pad.rotation);
-        local_x.abs() <= pad.width.max(0.0) / 2.0 + tolerance
-            && local_y.abs() <= pad.height.max(0.0) / 2.0 + tolerance
-    })
-}
-
-fn track_hit(track: &pcb::Track, point: &Point, tolerance: f64) -> bool {
-    let reach = track.width.max(0.0) / 2.0 + tolerance;
-    match track.path.as_slice() {
-        [] => false,
-        [only] => only.distance_to(point) <= reach,
-        path => path
-            .windows(2)
-            .any(|segment| point.distance_to_segment(&segment[0], &segment[1]) <= reach),
-    }
-}
-
 /// Axis-aligned bounds of a placed footprint in board millimetres.
 ///
 /// The bounds cover the footprint outline and every pad, rotated with the
 /// footprint by the shared placed-pad transform.
 pub fn footprint_board_bounds(footprint: &Footprint) -> [f64; 4] {
-    let local = footprint_local_bounds(footprint);
-    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for (x, y) in
-        [(local[0], local[1]), (local[2], local[1]), (local[2], local[3]), (local[0], local[3])]
-    {
-        let (offset_x, offset_y) = rotate_board_xy(x, y, footprint.rotation);
-        let placed_x = footprint.position.x + offset_x;
-        let placed_y = footprint.position.y + offset_y;
-        bounds[0] = bounds[0].min(placed_x);
-        bounds[1] = bounds[1].min(placed_y);
-        bounds[2] = bounds[2].max(placed_x);
-        bounds[3] = bounds[3].max(placed_y);
-    }
-    for pad in footprint.placed_pads() {
-        for point in &pad.outline {
-            bounds[0] = bounds[0].min(point.x);
-            bounds[1] = bounds[1].min(point.y);
-            bounds[2] = bounds[2].max(point.x);
-            bounds[3] = bounds[3].max(point.y);
-        }
-    }
-    bounds
-}
-
-fn footprint_local_point(footprint: &Footprint, point: &Point) -> Option<Point> {
-    if !point.x.is_finite()
-        || !point.y.is_finite()
-        || !footprint.rotation.is_finite()
-        || !footprint.position.x.is_finite()
-        || !footprint.position.y.is_finite()
-    {
-        return None;
-    }
-    let dx = point.x - footprint.position.x;
-    let dy = point.y - footprint.position.y;
-    let (x, y) = rotate_board_xy(dx, dy, -footprint.rotation);
-    Some(Point::new(x, y))
-}
-
-fn footprint_local_bounds(footprint: &Footprint) -> [f64; 4] {
-    let (x, y, width, height) = match footprint.outline.shape {
-        OutlineShape::Rectangle { x, y, width, height }
-        | OutlineShape::RoundedRectangle { x, y, width, height, .. } => (x, y, width, height),
-    };
-    let mut bounds = [x, y, x + width, y + height];
-    for pad in &footprint.pad_positions {
-        let half = pad.width.abs().max(pad.height.abs()) / 2.0;
-        bounds[0] = bounds[0].min(pad.x - half);
-        bounds[1] = bounds[1].min(pad.y - half);
-        bounds[2] = bounds[2].max(pad.x + half);
-        bounds[3] = bounds[3].max(pad.y + half);
-    }
-    bounds
+    geometry::footprint_bounds(footprint)
 }
 
 fn push_bounded(stack: &mut Vec<PcbDesign>, design: PcbDesign) {
@@ -1080,13 +2043,19 @@ fn allocated_reference(
 #[cfg(test)]
 mod tests {
     use super::{
-        BoardSelection, MOVE_GRID, PadNetEditError, PlacementError, RouteClick, RouteEditError,
+        BoardAlign, BoardDistribute, BoardSelection, BoardSelectionFilter, MOVE_GRID,
+        PadNetEditError, PlacementError, RouteClick, RouteCornerStyle, RouteEditError,
         SelectionEditError, TrackEditor, footprint_board_bounds,
     };
     use core::{LayerKind, PcbLayer, PcbOutline, Point, Stackup};
+    use pcb::edit::{FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
     use pcb::footprint::{Footprint, PadPosition, PadType};
     use pcb::{DrcRules, PcbDesign, run_drc};
     use uuid::Uuid;
+
+    fn snapshot(design: &PcbDesign) -> String {
+        serde_json::to_string(design).expect("serialize")
+    }
 
     fn design() -> PcbDesign {
         PcbDesign {
@@ -1654,5 +2623,402 @@ mod tests {
         let second_ids: Vec<Uuid> =
             second.footprints.iter().map(|footprint| footprint.id).collect();
         assert_eq!(ids, second_ids);
+    }
+
+    #[test]
+    fn numeric_property_edits_are_validated_atomic_and_undoable() {
+        let (mut design, _) = with_nets();
+        let footprint_id = design.footprints[0].id;
+        let declared = design.create_net("SIG").expect("net");
+        design.tracks.push(pcb::Track {
+            id: Uuid::from_u128(70),
+            net_id: declared,
+            layer: 0,
+            width: 0.25,
+            path: vec![Point::new(4.0, 10.0), Point::new(12.0, 10.0)],
+        });
+        design.vias.push(pcb::Via {
+            id: Uuid::from_u128(71),
+            net_id: Some(declared),
+            position: Point::new(15.0, 15.0),
+            layer_start: 0,
+            layer_end: 1,
+            diameter: 0.6,
+            drill: 0.3,
+        });
+        let mut editor = TrackEditor::new(&design);
+        let before = design.clone();
+
+        editor
+            .update_footprint_properties(
+                &mut design,
+                footprint_id,
+                FootprintUpdate {
+                    reference: Some("R2".into()),
+                    value: Some("22k".into()),
+                    position: Some(Point::new(3.0, 3.0)),
+                    rotation: Some(90.0),
+                },
+            )
+            .expect("footprint update");
+        let footprint = design.footprint_by_id(footprint_id).expect("footprint");
+        assert_eq!(footprint.reference_designator, "R2");
+        assert_eq!(footprint.value, "22k");
+        assert_eq!(footprint.position, Point::new(3.0, 3.0));
+        assert_eq!(footprint.rotation, 90.0);
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.footprints[0].reference_designator, "R1");
+        assert_eq!(design.footprints[0].value, "");
+        assert_eq!(design.footprints[0].position, Point::new(2.0, 2.0));
+        assert!(editor.redo(&mut design));
+        assert_eq!(design.footprints[0].reference_designator, "R2");
+
+        design.footprints.push(Footprint {
+            id: Uuid::from_u128(880),
+            name: "R_0603".into(),
+            reference_designator: "R9".into(),
+            position: Point::new(10.0, 10.0),
+            ..Footprint::default()
+        });
+        let history = editor.undo_len();
+        let error = editor
+            .update_footprint_properties(
+                &mut design,
+                footprint_id,
+                FootprintUpdate { reference: Some("R9".into()), ..Default::default() },
+            )
+            .expect_err("duplicate reference");
+        assert!(matches!(
+            error,
+            SelectionEditError::BoardEdit(pcb::BoardEditError::DuplicateReference(ref name)) if name == "R9"
+        ));
+        assert_eq!(editor.undo_len(), history);
+        assert_eq!(design.footprints[0].reference_designator, "R2");
+
+        editor
+            .update_pad_properties(
+                &mut design,
+                footprint_id,
+                0,
+                PadUpdate {
+                    x: Some(0.5),
+                    width: Some(1.0),
+                    height: Some(0.6),
+                    rotation: Some(45.0),
+                    ..Default::default()
+                },
+            )
+            .expect("pad update");
+        let pad = &design.footprint_by_id(footprint_id).expect("footprint").pad_positions[0];
+        assert_eq!(pad.x, 0.5);
+        assert_eq!(pad.width, 1.0);
+        assert_eq!(pad.height, 0.6);
+        assert_eq!(pad.rotation, 45.0);
+        let before_failed_pad = design.clone();
+        assert!(matches!(
+            editor.update_pad_properties(
+                &mut design,
+                footprint_id,
+                0,
+                PadUpdate { width: Some(0.0), ..Default::default() }
+            ),
+            Err(SelectionEditError::BoardEdit(pcb::BoardEditError::InvalidNumber("pad width")))
+        ));
+        assert_eq!(snapshot(&design), snapshot(&before_failed_pad));
+
+        editor
+            .update_track_properties(
+                &mut design,
+                Uuid::from_u128(70),
+                TrackUpdate { width: Some(0.5), layer: Some(1), ..Default::default() },
+            )
+            .expect("track update");
+        let track =
+            design.tracks.iter().find(|track| track.id == Uuid::from_u128(70)).expect("track");
+        assert_eq!(track.width, 0.5);
+        assert_eq!(track.layer, 1);
+        assert!(editor.undo(&mut design));
+        let track =
+            design.tracks.iter().find(|track| track.id == Uuid::from_u128(70)).expect("track");
+        assert_eq!(track.width, 0.25);
+        assert_eq!(track.layer, 0);
+
+        editor
+            .update_via_properties(
+                &mut design,
+                Uuid::from_u128(71),
+                ViaUpdate {
+                    position: Some(Point::new(16.0, 16.0)),
+                    diameter: Some(0.8),
+                    drill: Some(0.4),
+                    ..Default::default()
+                },
+            )
+            .expect("via update");
+        let via = design.vias.iter().find(|via| via.id == Uuid::from_u128(71)).expect("via");
+        assert_eq!(via.position, Point::new(16.0, 16.0));
+        assert_eq!(via.diameter, 0.8);
+        assert_eq!(via.drill, 0.4);
+        let before_failed_via = design.clone();
+        assert!(matches!(
+            editor.update_via_properties(
+                &mut design,
+                Uuid::from_u128(71),
+                ViaUpdate { drill: Some(0.6), diameter: Some(0.6), ..Default::default() }
+            ),
+            Err(SelectionEditError::BoardEdit(pcb::BoardEditError::InvalidNumber("via drill")))
+        ));
+        assert_eq!(snapshot(&design), snapshot(&before_failed_via));
+        assert_ne!(snapshot(&design), snapshot(&before));
+    }
+
+    #[test]
+    fn multi_selection_filters_rectangles_and_clipboard_edits() {
+        let mut design = design();
+        let net = design.create_net("SIG").expect("net");
+        let first_id = Uuid::from_u128(111);
+        let second_id = Uuid::from_u128(222);
+        for (id, reference, position) in
+            [(first_id, "R1", Point::new(2.0, 2.0)), (second_id, "R2", Point::new(8.0, 8.0))]
+        {
+            design.footprints.push(Footprint {
+                id,
+                name: "R_0603".into(),
+                reference_designator: reference.into(),
+                position,
+                pad_positions: vec![PadPosition {
+                    number: "1".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    pad_type: PadType::SurfaceMount,
+                    width: 1.0,
+                    height: 0.5,
+                    net_id: Some(net),
+                    ..PadPosition::default()
+                }],
+                ..Footprint::default()
+            });
+        }
+        design.tracks.push(pcb::Track {
+            id: Uuid::from_u128(333),
+            net_id: Uuid::nil(),
+            layer: 0,
+            width: 0.25,
+            path: vec![Point::new(14.0, 14.0), Point::new(17.0, 14.0)],
+        });
+        design.vias.push(pcb::Via {
+            id: Uuid::from_u128(444),
+            net_id: Some(net),
+            position: Point::new(17.0, 17.0),
+            layer_start: 0,
+            layer_end: 1,
+            diameter: 0.6,
+            drill: 0.3,
+        });
+        let mut editor = TrackEditor::new(&design);
+
+        assert_eq!(editor.select_all(&design), 4);
+        let filter = BoardSelectionFilter { tracks: false, ..BoardSelectionFilter::default() };
+        editor.set_selection_filter(filter);
+        assert_eq!(editor.select_all(&design), 3);
+        assert_eq!(
+            editor.select_in_rect(&design, Point::new(0.0, 0.0), Point::new(10.0, 10.0), false),
+            2
+        );
+        editor.set_selection_filter(BoardSelectionFilter::default());
+        assert_eq!(editor.select_all(&design), 4);
+        assert_eq!(
+            editor.select_in_rect(&design, Point::new(13.0, 13.0), Point::new(18.0, 18.0), false),
+            2
+        );
+
+        assert_eq!(
+            editor.select_at(&design, Point::new(2.0, 2.0), 0.5),
+            Some(BoardSelection::Footprint(first_id))
+        );
+        assert_eq!(
+            editor.select_at_additive(&design, Point::new(8.0, 8.0), 0.5, true),
+            Some(BoardSelection::Footprint(second_id))
+        );
+        assert_eq!(editor.selection_count(), 2);
+        assert_eq!(
+            editor.select_at_additive(&design, Point::new(8.0, 8.0), 0.5, true),
+            None,
+            "additive click toggles an existing selection off"
+        );
+        assert_eq!(editor.selection_count(), 1);
+        assert_eq!(editor.selection(), Some(BoardSelection::Footprint(first_id)));
+        assert!(
+            editor.select_in_rect(&design, Point::new(0.0, 0.0), Point::new(10.0, 10.0), false)
+                == 2
+        );
+
+        assert_eq!(editor.copy_selection(&design), 2);
+        let before_paste = design.clone();
+        let pasted = editor.paste_clipboard(&mut design, Point::new(5.0, 5.0)).expect("paste");
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(design.footprints.len(), 4);
+        let pasted_footprint = design
+            .footprints
+            .iter()
+            .find(|footprint| pasted.contains(&BoardSelection::Footprint(footprint.id)))
+            .expect("pasted footprint");
+        assert_ne!(pasted_footprint.id, first_id);
+        assert_ne!(pasted_footprint.reference_designator, "R1");
+        assert_ne!(pasted_footprint.reference_designator, "R2");
+        assert_eq!(pasted_footprint.position, Point::new(7.0, 7.0));
+
+        let doubled =
+            editor.duplicate_selection(&mut design, Point::new(0.0, 5.0)).expect("duplicate");
+        assert_eq!(doubled.len(), 2);
+        assert_eq!(design.footprints.len(), 6);
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.footprints.len(), 4);
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.footprints.len(), 2);
+        assert!(editor.redo(&mut design));
+        assert_eq!(design.footprints.len(), 4);
+
+        editor.select_at(&design, Point::new(2.0, 2.0), 0.5);
+        assert!(editor.cut_selection(&mut design).is_ok());
+        assert_eq!(design.footprints.len(), 3);
+        assert!(!design.footprints.iter().any(|footprint| footprint.id == first_id));
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.footprints.len(), 4);
+        assert!(design.footprints.iter().any(|footprint| footprint.id == first_id));
+        assert_eq!(design.tracks.len(), before_paste.tracks.len());
+    }
+
+    #[test]
+    fn align_distribute_drag_and_live_route_are_previewed_and_undoable() {
+        let mut design = design();
+        for (id, y, start_x, end_x) in [
+            (Uuid::from_u128(1), 1.0, 1.0, 2.0),
+            (Uuid::from_u128(2), 3.0, 4.0, 5.0),
+            (Uuid::from_u128(3), 7.0, 9.0, 10.0),
+        ] {
+            design.tracks.push(pcb::Track {
+                id,
+                net_id: Uuid::nil(),
+                layer: 0,
+                width: 0.25,
+                path: vec![Point::new(start_x, y), Point::new(end_x, y)],
+            });
+        }
+        let mut editor = TrackEditor::new(&design);
+        assert!(matches!(
+            editor.align_selected(&mut design, BoardAlign::Left),
+            Err(SelectionEditError::TooFewSelected { required: 2 })
+        ));
+        assert_eq!(editor.select_all(&design), 3);
+        assert_eq!(editor.align_selected(&mut design, BoardAlign::Left).expect("align"), 2);
+        let bounds: Vec<[f64; 4]> = design
+            .tracks
+            .iter()
+            .map(|track| pcb::geometry::track_bounds(track).expect("bounds"))
+            .collect();
+        assert!((bounds[0][0] - bounds[1][0]).abs() < 1e-9);
+        assert!((bounds[0][0] - bounds[2][0]).abs() < 1e-9);
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.tracks[1].path[0], Point::new(4.0, 3.0));
+        assert!(editor.redo(&mut design));
+        assert!(!editor.redo(&mut design));
+
+        assert!(editor.undo(&mut design));
+        assert_eq!(editor.select_all(&design), 3);
+        assert_eq!(
+            editor
+                .distribute_selected(&mut design, BoardDistribute::Horizontal)
+                .expect("distribute"),
+            1
+        );
+        assert_eq!(design.tracks[1].path[0], Point::new(5.0, 3.0));
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.tracks[1].path[0], Point::new(4.0, 3.0));
+
+        let (mut routed_design, _) = with_nets();
+        let before = routed_design.clone();
+        let mut editor = TrackEditor::new(&routed_design);
+        editor.set_corner_style(RouteCornerStyle::Arc);
+        editor.set_corner_radius(1.0);
+        assert_eq!(editor.corner_style(), RouteCornerStyle::Arc);
+        assert_eq!(editor.corner_radius(), 1.0);
+        assert_eq!(
+            editor.begin_live_route(&routed_design, Point::new(2.0, 2.0)).expect("start"),
+            RouteClick::Started
+        );
+        assert!(editor.route_preview().is_none());
+        let preview_tracks = editor
+            .preview_route_at(&routed_design, Point::new(8.0, 2.0))
+            .expect("preview")
+            .tracks
+            .len();
+        assert!(preview_tracks > 0);
+        assert_eq!(
+            snapshot(&routed_design),
+            snapshot(&before),
+            "preview must not mutate the board"
+        );
+        assert!(editor.switch_live_layer(&routed_design, 1).expect("switch"));
+        assert_eq!(editor.live_route_layer(), Some(1));
+        assert!(!editor.route_preview().expect("preview after switch").vias.is_empty());
+        assert_eq!(snapshot(&routed_design), snapshot(&before));
+        editor.preview_route_at(&routed_design, Point::new(8.0, 6.0)).expect("second leg");
+        assert_eq!(snapshot(&routed_design), snapshot(&before));
+        let click = editor.commit_live_route(&mut routed_design).expect("commit");
+        assert!(
+            matches!(click, RouteClick::Routed { tracks, vias } if tracks > 0 && vias >= 1),
+            "{click:?}"
+        );
+        assert!(!routed_design.tracks.is_empty());
+        assert!(!routed_design.vias.is_empty());
+        assert!(editor.undo(&mut routed_design));
+        assert_eq!(snapshot(&routed_design), snapshot(&before));
+        assert!(editor.redo(&mut routed_design));
+        assert!(!routed_design.tracks.is_empty());
+
+        let (mut drag_design, _) = with_nets();
+        let before_drag = drag_design.clone();
+        let mut drag_editor = TrackEditor::new(&drag_design);
+        assert!(drag_editor.begin_drag_at(&drag_design, Point::new(2.0, 2.0), 0.5));
+        assert!(drag_editor.is_dragging());
+        assert!(drag_editor.preview_drag(Point::new(4.26, 4.26), true, 0.5));
+        assert_eq!(drag_editor.drag_delta(), Point::new(2.5, 2.5));
+        assert_eq!(
+            snapshot(&drag_design),
+            snapshot(&before_drag),
+            "drag preview must not mutate the board"
+        );
+        assert_eq!(drag_editor.commit_drag(&mut drag_design).expect("drag commit"), 1);
+        assert_eq!(drag_design.footprints[0].position, Point::new(4.5, 4.5));
+        assert!(drag_editor.undo(&mut drag_design));
+        assert_eq!(drag_design.footprints[0].position, Point::new(2.0, 2.0));
+
+        assert!(drag_editor.begin_drag_at(&drag_design, Point::new(2.0, 2.0), 0.5));
+        drag_editor.preview_drag(Point::new(5.0, 5.0), false, MOVE_GRID);
+        drag_editor.cancel_drag();
+        assert!(!drag_editor.is_dragging());
+        assert_eq!(drag_design.footprints[0].position, Point::new(2.0, 2.0));
+
+        let (mut reroute_design, net) = with_nets();
+        reroute_design.tracks.push(pcb::Track {
+            id: Uuid::from_u128(77),
+            net_id: Uuid::from_u128(1),
+            layer: 0,
+            width: 0.25,
+            path: vec![Point::new(5.0, 5.0), Point::new(12.0, 5.0)],
+        });
+        let mut reroute_editor = TrackEditor::new(&reroute_design);
+        assert_eq!(
+            reroute_editor.select_at(&reroute_design, Point::new(8.0, 5.0), 0.2),
+            Some(BoardSelection::Track(Uuid::from_u128(77)))
+        );
+        let before_reroute = reroute_design.clone();
+        let result = reroute_editor.reroute_selected_track(&mut reroute_design).expect("reroute");
+        assert!(matches!(result, RouteClick::Routed { tracks, .. } if tracks > 0));
+        assert!(!reroute_design.tracks.iter().any(|track| track.id == Uuid::from_u128(77)));
+        assert!(reroute_editor.undo(&mut reroute_design));
+        assert_eq!(snapshot(&reroute_design), snapshot(&before_reroute));
+        let _ = net;
     }
 }

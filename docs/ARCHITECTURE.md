@@ -25,12 +25,13 @@
 > arcs/text and pin decorations, body/pin-aware selection, component pointer
 > drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint editing, source-aligned
 > KiCad schematic menus with Properties/Search/Schematic Hierarchy/Net Navigator/
-> automatic Selection Filter panes, wire/junction/no-connect/label placement,
+> automatic Selection Filter panes, connected drag with automatic junction
+> normalization, editable wire endpoints, wire/junction/no-connect/label placement,
 > project-library symbol and power placement, child-sheet hierarchy editing and
 > sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
 > persisted severities and exclusions, label orientation editing, find/replace,
 > Symbol Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 618 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 645 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -147,11 +148,14 @@ panes, plus typed bus/bus-entry/sheet-graphic rendering, continuous bus/line
 tools, text/rectangle/circle/arc and bus-entry tools, selection/move/copy/paste/
 delete and style/text editing for buses, entries and graphics, bus-label member
 expansion with aliases, bus unfolding into entry/wire/label placements,
-bus-net synthesis with bus-aware ERC, and reused child-sheet instances with
-deterministic cloned object ids. Footprint/pad editing, directive labels,
-remaining graphic tool dialogs and text boxes/tables/rule areas, lasso/pin
-selection, a full symbol library manager/editor, reused-sheet annotation tables
-and cross-probing remain unimplemented.
+bus-net synthesis with bus-aware ERC, directive labels and rule areas with
+net/component class resolution and `undefined_netclass` ERC, and reused
+child-sheet instances with deterministic cloned object ids. Footprint/pad
+editing, full class-assignment inspection and schematic-to-PCB rule transfer,
+complete rule-area semantics, remaining graphic tool dialogs and
+text boxes/tables/images, lasso/pin selection, a full symbol library
+manager/editor, reused-sheet annotation tables and cross-probing remain
+unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -282,9 +286,11 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
   and non-copper spans are errors.
 - `routing` — `Router`, `RoutingAlgorithm::{PushAndShove, LengthMatching,
   Hybrid}`, `RoutingOptimization`, `RouterConfig` (grid, bend cost, expansion
-  limit, `allow_vias`, via cost/limit/dimensions, `allow_blind_buried` and
-  `max_shoved_tracks`), `RouteRequest`, `RouteError`, `RouteResult`,
-  `route_multilayer`, `route_push_and_shove`, `PushAndShoveResult` and
+  limit, `allow_vias`, via cost/limit/dimensions, `allow_blind_buried`,
+  `max_shoved_tracks`, `corner_style` and `corner_radius`), `RouteRequest`,
+  `RouteError`, `RouteResult` (tracks, vias and `arcs`), `RouteCornerStyle`,
+  `route_multilayer`, `apply_corner_style`, `route_push_and_shove`,
+  `PushAndShoveResult`, `DeleteRerouteResult`, `delete_and_reroute` and
   `InteractiveRouter`. A* state is `(node, layer, direction)` plus the via
   count; in-layer moves avoid tracks, vias and pads with the design's
   clearance, and a via transition stays on the node, costs `via_cost` and
@@ -298,6 +304,15 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
   keeps a preview separate from the design until `commit`, with `cancel` and
   `preview_result` helpers. Same-net tracks and vias are traversable, so a
   route can start or T off existing copper; other nets remain obstacles.
+  `Sharp` leaves routes as polylines; `Mitre` replaces bends with chamfers;
+  `Arc` splits tracks around circular fillets stored as `BoardArc` copper.
+- `geometry` — bounds, hit testing and measurement predicates shared by the
+  GUI and engine: `Bounds`, `footprint_bounds`, `track_bounds`, `via_bounds`,
+  `footprint_hit`, `track_hit`, `via_hit`, `footprint_inside_board`,
+  `bounds_inside_rect`, `track_length` and `measure`.
+- `edit` — validated semantic property edits (`FootprintUpdate`, `PadUpdate`,
+  `TrackUpdate`, `ViaUpdate`, `BoardEditError`) and atomic `PcbDesign` methods
+  `update_footprint`, `update_pad`, `update_track` and `update_via`.
 - `lib.rs` — `PcbDesign` (`outline`, `layers`, `stackup`, `footprints`,
   `tracks`, `vias`, `zones`, `arcs`, `graphics`, `rules`) built on
   `core::PcbOutline`/`core::PcbLayer`/`core::Stackup`/`core::Point`, plus
@@ -305,8 +320,10 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
   `diameter`/`drill`, defaults `0.6`/`0.3` mm) and the semantic zone/arc/
   graphic types in `pcb::board`. Footprint ids are preserved or assigned
   deterministically by `ensure_footprint_ids`; `footprint_by_id`,
-  `placed_pads`, `create_net` and `assign_pad_net` provide PCB-1 board APIs.
-  Missing fields load with their defaults, so older documents still open.
+  `placed_pads`, `create_net` and `assign_pad_net` provide PCB-1 board APIs;
+  `Footprint.value` is semantic and KiCad export rewrites preserved Reference
+  and Value properties/`fp_text` nodes. Missing fields load with their
+  defaults, so older documents still open.
 
 `PcbDesign::copper_layer_count` is implemented and honours the stackup.
 `copper_layer_ids` exposes stackup order and `net_ids` returns sorted, unique
@@ -591,16 +608,20 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   24/48 px PNGs, decoded by `image` into egui textures. Asset provenance and the
   CC-BY-SA-4.0 license live in `crates/gui/assets/launcher/`; tests validate the
   exact eight-row order and DIP button sizing without a native window.
-- `editor` — `TrackEditor` owns route layer, net, width and router grid settings,
-  a pending start point, and bounded undo/redo snapshots of the board. Named
-  board-local nets are validated and created as one undoable edit, including
-  pad-net assignment through the shared placed-pad transform. Footprint
-  placement keeps a preview separate from the design with rotate/flip,
-  click commit, Escape cancel and unique references. A click near
-  a pad snaps to its centre and adopts its net. `route_to` runs the grid router
-  on a candidate clone, rejects any candidate with more DRC findings than the
-  current board, and only then commits it. `renderer::BoardTransform` converts
-  the viewport click back to board millimetres.
+- `editor` — `TrackEditor` owns route layer, net, width, grid, corner style and
+  radius, a pending start point, live-route preview state, multi-selection and
+  filters, drag preview, an in-memory board clipboard, and bounded undo/redo
+  snapshots of the board. Named board-local nets are validated and created as
+  one undoable edit, including pad-net assignment through the shared placed-pad
+  transform. Footprint placement keeps a preview separate from the design with
+  rotate/flip, click commit, Escape cancel and unique references. A click near
+  a pad snaps to its centre and adopts its net. `begin_live_route`,
+  `preview_route_at`, `switch_live_layer` and `commit_live_route` keep preview
+  copper separate from the design until one DRC-preflighted commit; `route_to`
+  retains the single-shot path. Numeric property updates, clipboard edits,
+  align/distribute, delete/reroute and drag commits use the same candidate
+  DRC preflight and history. `renderer::BoardTransform` converts the viewport
+  click back to board millimetres.
 - `demo` — deterministic blank two-layer board and a demo with five footprints,
   front and back tracks, and two through vias. The demo is DRC-clean under the
   default rules and renders in both views.
@@ -688,9 +709,13 @@ orientation editing, Symbol Fields Table, find/replace, right-click context
 menus, geometry-derived connectivity and ERC markers with persisted rule
 severities and exclusions, continuous bus and text tools, typed
 bus/bus-entry/sheet-graphic rendering, Bus Alias Definitions editing, bus
-unfolding from `C`/the context menu, and bus-net member synthesis. Footprint/pad/via
-placement, directive labels, rule areas, full graphic tool dialogs, a
-full library manager/editor, reused-sheet annotation tables, general
+unfolding from `C`/the context menu, bus-net member synthesis, directive
+labels/rule areas with class assignments, connected pointer/`G` drag that keeps
+attached wire ends and markers, Properties wire start/end editing and automatic
+junction normalization. Footprint/pad/via placement, wire segment drag/split
+and T-interior connection handling, full class-assignment inspection and
+schematic-to-PCB rule transfer, complete rule-area semantics, full graphic tool
+dialogs, a full library manager/editor, reused-sheet annotation tables, general
 preferences and cross-probing remain unimplemented. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
@@ -924,16 +949,18 @@ ERC, board-outline geometry, layer-stack validation, JSON footprint
 libraries, distance primitives, track/via dimensions, rotated pad copper,
 track/via/pad DRC with validated limits, deterministic single-layer and
 multi-layer grid routing with through, blind and buried vias, push-and-shove
-rip-up/reroute, interactive routing previews, atomic core edit transactions
-with validated kAI suggestion application and undo/redo, permission-checked
-collaborative sessions with versioned project digests and staged transactions,
-bounded multi-step undo/redo history with branch clearing, validated plugin
-manifests with deterministic registry ordering, local discovery, SQLite
-persistence, activation state, capability filters and CLI management, a
-deterministic software 2D/3D renderer, the `kai-cad` self-check binary, a
-post-Phase-2 Studio shell (`gui`) for board viewing, 2D zoom/pan, inspection,
-DRC, undoable track routing and selection/nudge/rotate/flip/delete of board
-objects, and a schematic workspace for `.kicad_sch` with selection, existing
+rip-up/reroute, corner mitre/arc styling, delete-and-reroute, interactive
+routing previews, atomic core edit transactions with validated kAI suggestion
+application and undo/redo, permission-checked collaborative sessions with
+versioned project digests and staged transactions, bounded multi-step undo/redo
+history with branch clearing, validated plugin manifests with deterministic
+registry ordering, local discovery, SQLite persistence, activation state,
+capability filters and CLI management, a deterministic software 2D/3D renderer
+(including copper arcs), the `kai-cad` self-check binary, a post-Phase-2 Studio
+shell (`gui`) for board viewing, 2D zoom/pan, numeric object properties,
+multi-selection/filters/drag preview, clipboard/align/distribute, live routing
+with layer switching, measurement, filterable DRC navigation and
+selection/nudge/rotate/flip/delete of board objects, and a schematic workspace for `.kicad_sch` with selection, existing
 Reference/Value/Footprint editing, component pointer drag-to-move,
 nudge/rotate/mirror/delete,
 parsed symbol arcs/text and pin decorations with body/pin hit testing,
@@ -943,7 +970,7 @@ semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
 bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading and
 opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
-coverage job), and documentation. The workspace has **618 passing tests**.
+coverage job), and documentation. The workspace has **645 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 

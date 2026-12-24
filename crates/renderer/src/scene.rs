@@ -105,6 +105,24 @@ fn render_2d(
                 );
             }
         }
+        for arc in design.arcs.iter().filter(|arc| {
+            arc.layer == *layer && layer_visible(&board_view.visible_layers, arc.layer)
+        }) {
+            if !arc.width.is_finite() || arc.width <= 0.0 {
+                continue;
+            }
+            let line_width = (arc.width * scale).max(1.0);
+            let points = pcb::sample_arc(arc.start, arc.mid, arc.end, 64);
+            for segment in points.windows(2) {
+                draw_thick_line(
+                    framebuffer,
+                    map((segment[0].x, segment[0].y)),
+                    map((segment[1].x, segment[1].y)),
+                    line_width,
+                    colour,
+                );
+            }
+        }
     }
 
     // Pads have no layer in `PadPosition`, so they stay visible regardless of
@@ -180,6 +198,26 @@ fn render_3d(
                 (segment[0].x, segment[0].y),
                 (segment[1].x, segment[1].y),
                 track.width,
+                BOARD_THICKNESS + 0.02,
+            ) {
+                add_quad(&mut faces, quad, colour);
+            }
+        }
+    }
+    for arc in &design.arcs {
+        if !layer_visible(&board_view.visible_layers, arc.layer) {
+            continue;
+        }
+        if !arc.width.is_finite() || arc.width <= 0.0 {
+            continue;
+        }
+        let colour = copper_colour(design, arc.layer);
+        let points = pcb::sample_arc(arc.start, arc.mid, arc.end, 48);
+        for segment in points.windows(2) {
+            if let Some(quad) = segment_quad(
+                (segment[0].x, segment[0].y),
+                (segment[1].x, segment[1].y),
+                arc.width,
                 BOARD_THICKNESS + 0.02,
             ) {
                 add_quad(&mut faces, quad, colour);

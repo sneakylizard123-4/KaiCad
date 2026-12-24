@@ -187,11 +187,14 @@ worksheet with resolved symbol bodies/pins with arcs/text and pin decorations,
 placed visible Reference/Value fields, child-sheet boxes/pins and zoom-scaled
 text, selects components by parsed geometry and active-sheet objects by UUID,
 drag-moves selected objects with 1.27 mm grid snap (Shift bypasses) and one
-undoable commit, nudges/rotates/mirrors/deletes components while preserving
+undoable commit, uses connected drag to keep attached wire ends and markers
+with one undo step, edits wire start/end points in Properties, normalizes
+automatic junctions after edits, nudges/rotates/mirrors/deletes components while preserving
 instance records, edits Reference/Value/Footprint/custom fields atomically with
 field visibility/style/position controls, and places wires, junctions,
-no-connects, local/global/hierarchical labels, library symbols and power symbols
-through shared undo/redo. Continuous wire chains commit as one edit, Backspace
+no-connects, local/global/hierarchical labels, directive labels, rule areas,
+library symbols and power symbols through shared undo/redo; directive/rule-area
+class assignments resolve into net and component classes for ERC. Continuous wire chains commit as one edit, Backspace
 removes preview vertices, Shift bypasses the grid for wire entry and dragging,
 and the No-Connect tool toggles markers. The schematic menu bar exposes
 implemented commands, while the Search bottom pane (Ctrl+G, find/replace),
@@ -200,8 +203,11 @@ creation and sheet-pin sync), Net Navigator, Symbol Fields Table, Electrical
 Rules Checker window/markers and automatic Selection Filter cover editing,
 bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
 context menus expose common actions. Footprint placement, full library
-management/editing, lasso/pin selection, directive labels,
-remaining graphic tools and text boxes/tables/rule areas, remaining pin-conflict ERC configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
+management/editing, lasso/pin selection, wire segment drag/split and
+T-interior connection handling, a full class-assignment
+inspector and schematic-to-PCB rule transfer, remaining graphic tools and
+text boxes/tables/images, remaining rule-area semantics and pin-conflict ERC
+configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
 Simulator, Message), cross-probing, manufacturing outputs and full KiCad
 project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper

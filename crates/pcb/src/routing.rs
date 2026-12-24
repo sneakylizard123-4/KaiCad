@@ -17,7 +17,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::{PcbDesign, Track, Via, rect_distance_to_point, rect_distance_to_segment};
+use crate::{BoardArc, PcbDesign, Track, Via, rect_distance_to_point, rect_distance_to_segment};
 
 /// Router for generating copper traces.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -94,6 +94,22 @@ fn default_max_shoved_tracks() -> usize {
     8
 }
 
+fn default_corner_radius() -> f64 {
+    0.5
+}
+
+/// How [`route_multilayer`] finishes corners between straight segments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RouteCornerStyle {
+    /// Keep the orthogonal A* corners as sharp points.
+    #[default]
+    Sharp,
+    /// Chamfer each corner with a straight mitre segment.
+    Mitre,
+    /// Replace each corner with a copper arc using [`RouterConfig::corner_radius`].
+    Arc,
+}
+
 /// Costs and limits for the grid router.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RouterConfig {
@@ -130,6 +146,12 @@ pub struct RouterConfig {
     /// in one attempt. Zero disables rip-up.
     #[serde(default = "default_max_shoved_tracks")]
     pub max_shoved_tracks: usize,
+    /// Corner style applied to finished routes.
+    #[serde(default)]
+    pub corner_style: RouteCornerStyle,
+    /// Nominal corner radius or chamfer distance in millimetres.
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: f64,
 }
 
 impl Default for RouterConfig {
@@ -145,6 +167,8 @@ impl Default for RouterConfig {
             via_drill: default_via_drill(),
             allow_blind_buried: default_allow_blind_buried(),
             max_shoved_tracks: default_max_shoved_tracks(),
+            corner_style: RouteCornerStyle::Sharp,
+            corner_radius: default_corner_radius(),
         }
     }
 }
@@ -179,11 +203,14 @@ impl Default for RouteRequest {
     }
 }
 
-/// Tracks and vias produced by a multi-layer route.
+/// Tracks, vias and copper arcs produced by a route.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RouteResult {
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
+    /// Copper arcs produced by [`RouteCornerStyle::Arc`].
+    #[serde(default)]
+    pub arcs: Vec<BoardArc>,
 }
 
 /// Why a route could not be produced.
@@ -393,7 +420,53 @@ pub fn route_multilayer(
 
     let goal = goal.ok_or(RouteError::NoPath)?;
     let states = reconstruct(goal, &came);
-    Ok(build_result(request, config, &copper, &states))
+    let mut result = build_result(request, config, &copper, &states);
+    apply_corner_style(&mut result, config.corner_style, config.corner_radius);
+    Ok(result)
+}
+
+/// Apply a corner style to every polyline track in a route result.
+///
+/// `Mitre` replaces each non-straight corner with a chamfer between two points
+/// at the nominal radius along the adjacent legs. `Arc` replaces each such
+/// corner with a circular fillet represented by a [`BoardArc`] and splits the
+/// track into straight pieces around it. Supplies that are too short clamp the
+/// corner radius to half of the shorter leg. `Sharp` leaves the result intact.
+pub fn apply_corner_style(result: &mut RouteResult, style: RouteCornerStyle, radius: f64) {
+    if style == RouteCornerStyle::Sharp || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let original = std::mem::take(&mut result.tracks);
+    let mut tracks = Vec::new();
+    let mut arcs = Vec::new();
+    for track in original {
+        if track.path.len() < 3 {
+            tracks.push(track);
+            continue;
+        }
+        match style {
+            RouteCornerStyle::Sharp => tracks.push(track),
+            RouteCornerStyle::Mitre => {
+                let path = mitre_path(&track.path, radius);
+                if path.len() < 2 {
+                    tracks.push(track);
+                } else {
+                    tracks.push(Track { path, ..track });
+                }
+            }
+            RouteCornerStyle::Arc => {
+                let (straight_tracks, corner_arcs) = arc_corner_tracks(&track, radius);
+                if corner_arcs.is_empty() {
+                    tracks.push(track);
+                } else {
+                    tracks.extend(straight_tracks);
+                    arcs.extend(corner_arcs);
+                }
+            }
+        }
+    }
+    result.tracks = tracks;
+    result.arcs.extend(arcs);
 }
 
 /// Tracks removed and rerouted by [`route_push_and_shove`].
@@ -415,9 +488,55 @@ impl PushAndShoveResult {
         design.tracks.retain(|track| !removed.contains(&track.id));
         design.tracks.extend(self.route.tracks.iter().cloned());
         design.vias.extend(self.route.vias.iter().cloned());
+        design.arcs.extend(self.route.arcs.iter().cloned());
         design.tracks.extend(self.rerouted.tracks.iter().cloned());
         design.vias.extend(self.rerouted.vias.iter().cloned());
+        design.arcs.extend(self.rerouted.arcs.iter().cloned());
     }
+}
+
+/// Result of deleting one selected track and rerouting its endpoints.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeleteRerouteResult {
+    /// Removed track id.
+    pub removed_track_id: Uuid,
+    /// Replacement route, including any corner arcs.
+    pub route: RouteResult,
+}
+
+impl DeleteRerouteResult {
+    /// Apply this reroute to `design`.
+    pub fn apply_to(&self, design: &mut PcbDesign) {
+        design.tracks.retain(|track| track.id != self.removed_track_id);
+        design.tracks.extend(self.route.tracks.iter().cloned());
+        design.vias.extend(self.route.vias.iter().cloned());
+        design.arcs.extend(self.route.arcs.iter().cloned());
+    }
+}
+
+/// Delete one track and route its net between the same endpoints.
+///
+/// The existing track's layer and width are reused. Nothing is mutated until
+/// [`DeleteRerouteResult::apply_to`] is called.
+pub fn delete_and_reroute(
+    track_id: Uuid,
+    design: &PcbDesign,
+    config: &RouterConfig,
+) -> Result<DeleteRerouteResult, RouteError> {
+    let track = design
+        .tracks
+        .iter()
+        .find(|track| track.id == track_id)
+        .ok_or_else(|| invalid("track to reroute is not on the board"))?;
+    let (Some(start), Some(end)) = (track.path.first().copied(), track.path.last().copied()) else {
+        return Err(invalid("track to reroute needs at least two points"));
+    };
+    let request =
+        RouteRequest { net_id: track.net_id, start, end, layer: track.layer, width: track.width };
+    let mut trial = design.clone();
+    trial.tracks.retain(|track| track.id != track_id);
+    let route = route_multilayer(&request, &trial, config)?;
+    Ok(DeleteRerouteResult { removed_track_id: track_id, route })
 }
 
 /// Route one net, removing a bounded deterministic set of conflicting tracks
@@ -444,7 +563,7 @@ pub fn route_push_and_shove(
             return Ok(PushAndShoveResult {
                 route,
                 removed_track_ids: Vec::new(),
-                rerouted: RouteResult { tracks: Vec::new(), vias: Vec::new() },
+                rerouted: RouteResult { tracks: Vec::new(), vias: Vec::new(), arcs: Vec::new() },
             });
         }
         Err(RouteError::NoPath) => {}
@@ -478,7 +597,7 @@ pub fn route_push_and_shove(
         trial.tracks.extend(route.tracks.iter().cloned());
         trial.vias.extend(route.vias.iter().cloned());
 
-        let mut rerouted = RouteResult { tracks: Vec::new(), vias: Vec::new() };
+        let mut rerouted = RouteResult { tracks: Vec::new(), vias: Vec::new(), arcs: Vec::new() };
         for track in removed {
             let replacement = RouteRequest {
                 net_id: track.net_id,
@@ -492,8 +611,10 @@ pub fn route_push_and_shove(
             };
             trial.tracks.extend(replacement_route.tracks.iter().cloned());
             trial.vias.extend(replacement_route.vias.iter().cloned());
+            trial.arcs.extend(replacement_route.arcs.iter().cloned());
             rerouted.tracks.extend(replacement_route.tracks);
             rerouted.vias.extend(replacement_route.vias);
+            rerouted.arcs.extend(replacement_route.arcs);
         }
 
         return Ok(PushAndShoveResult {
@@ -569,6 +690,7 @@ impl InteractiveRouter {
         let result = self.preview.take().ok_or(RouteError::NoPath)?;
         design.tracks.extend(result.tracks.iter().cloned());
         design.vias.extend(result.vias.iter().cloned());
+        design.arcs.extend(result.arcs.iter().cloned());
         Ok(result)
     }
 
@@ -623,6 +745,9 @@ fn validate(
     }
     if config.via_drill >= config.via_diameter {
         return Err(invalid("via_drill must be smaller than via_diameter"));
+    }
+    if !config.corner_radius.is_finite() || config.corner_radius < 0.0 {
+        return Err(invalid("corner_radius must be finite and non-negative"));
     }
     if !request.width.is_finite() || request.width <= 0.0 {
         return Err(invalid("width must be finite and greater than zero"));
@@ -965,7 +1090,147 @@ fn build_result(
         })
         .collect();
 
-    RouteResult { tracks, vias }
+    RouteResult { tracks, vias, arcs: Vec::new() }
+}
+
+/// One corner fillet: tangent start, arc midpoint and tangent end.
+fn corner_fillet(
+    prev: core::Point,
+    corner: core::Point,
+    next: core::Point,
+    radius: f64,
+) -> Option<(core::Point, core::Point, core::Point)> {
+    let incoming = core::Point::new(corner.x - prev.x, corner.y - prev.y);
+    let outgoing = core::Point::new(next.x - corner.x, next.y - corner.y);
+    let len_in = (incoming.x * incoming.x + incoming.y * incoming.y).sqrt();
+    let len_out = (outgoing.x * outgoing.x + outgoing.y * outgoing.y).sqrt();
+    if !len_in.is_finite() || !len_out.is_finite() || len_in <= 1e-9 || len_out <= 1e-9 {
+        return None;
+    }
+    let unit_in = core::Point::new(incoming.x / len_in, incoming.y / len_in);
+    let unit_out = core::Point::new(outgoing.x / len_out, outgoing.y / len_out);
+    let dot_turn = -unit_in.x * unit_out.x - unit_in.y * unit_out.y;
+    let theta = dot_turn.clamp(-1.0, 1.0).acos();
+    let half = theta / 2.0;
+    let tan_half = half.tan();
+    if !tan_half.is_finite() || tan_half <= 1e-9 {
+        return None;
+    }
+    let nominal = radius / tan_half;
+    if !nominal.is_finite() || nominal <= 1e-9 {
+        return None;
+    }
+    let distance = nominal.min(len_in / 2.0).min(len_out / 2.0);
+    if distance <= 1e-9 {
+        return None;
+    }
+    let start = core::Point::new(corner.x - unit_in.x * distance, corner.y - unit_in.y * distance);
+    let end = core::Point::new(corner.x + unit_out.x * distance, corner.y + unit_out.y * distance);
+    let effective_radius = distance * tan_half;
+    let bisector = core::Point::new(unit_out.x - unit_in.x, unit_out.y - unit_in.y);
+    let bisector_len = (bisector.x * bisector.x + bisector.y * bisector.y).sqrt();
+    if !bisector_len.is_finite() || bisector_len <= 1e-9 {
+        return None;
+    }
+    let sin_half = half.sin();
+    if !sin_half.is_finite() || sin_half <= 1e-9 {
+        return None;
+    }
+    let center_distance = effective_radius / sin_half;
+    let center = core::Point::new(
+        corner.x + bisector.x / bisector_len * center_distance,
+        corner.y + bisector.y / bisector_len * center_distance,
+    );
+    let toward_corner = core::Point::new(corner.x - center.x, corner.y - center.y);
+    let toward_len = (toward_corner.x * toward_corner.x + toward_corner.y * toward_corner.y).sqrt();
+    if !toward_len.is_finite() || toward_len <= 1e-9 {
+        return None;
+    }
+    let mid = core::Point::new(
+        center.x + toward_corner.x / toward_len * effective_radius,
+        center.y + toward_corner.y / toward_len * effective_radius,
+    );
+    let finite = [start, mid, end].iter().all(|point| point.x.is_finite() && point.y.is_finite());
+    finite.then_some((start, mid, end))
+}
+
+fn mitre_path(path: &[core::Point], radius: f64) -> Vec<core::Point> {
+    let mut result = Vec::with_capacity(path.len() + 2);
+    result.push(path[0]);
+    for index in 1..path.len() - 1 {
+        if let Some((start, _, end)) =
+            corner_fillet(path[index - 1], path[index], path[index + 1], radius)
+        {
+            result.push(start);
+            result.push(end);
+        } else {
+            result.push(path[index]);
+        }
+    }
+    result.push(*path.last().unwrap());
+    result
+}
+
+fn corner_track_id(original: Uuid, index: usize) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("route-corner-track|{original}|{index}").as_bytes())
+}
+
+fn corner_arc_id(original: Uuid, index: usize) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("route-corner-arc|{original}|{index}").as_bytes())
+}
+
+fn arc_corner_tracks(track: &Track, radius: f64) -> (Vec<Track>, Vec<BoardArc>) {
+    let mut tracks = Vec::new();
+    let mut arcs = Vec::new();
+    let mut current: Vec<core::Point> = vec![track.path[0]];
+    let mut segment_index = 0usize;
+    for index in 1..track.path.len() - 1 {
+        let corner = track.path[index];
+        if let Some((start, mid, end)) =
+            corner_fillet(track.path[index - 1], corner, track.path[index + 1], radius)
+        {
+            if current.last() != Some(&start) {
+                current.push(start);
+            }
+            if current.len() >= 2 {
+                tracks.push(Track {
+                    id: corner_track_id(track.id, segment_index),
+                    net_id: track.net_id,
+                    layer: track.layer,
+                    width: track.width,
+                    path: std::mem::take(&mut current),
+                });
+                segment_index += 1;
+            }
+            arcs.push(BoardArc {
+                id: corner_arc_id(track.id, index),
+                net_id: track.net_id,
+                layer: track.layer,
+                width: track.width,
+                start,
+                mid,
+                end,
+                preserved: Vec::new(),
+            });
+            current = vec![end];
+        } else {
+            current.push(corner);
+        }
+    }
+    let last = *track.path.last().unwrap();
+    if current.last() != Some(&last) {
+        current.push(last);
+    }
+    if current.len() >= 2 {
+        tracks.push(Track {
+            id: corner_track_id(track.id, segment_index),
+            net_id: track.net_id,
+            layer: track.layer,
+            width: track.width,
+            path: current,
+        });
+    }
+    (tracks, arcs)
 }
 
 fn simplify(nodes: Vec<Node>) -> Vec<Node> {
@@ -1054,8 +1319,8 @@ fn via_id(
 #[cfg(test)]
 mod tests {
     use super::{
-        InteractiveRouter, RouteError, RouteRequest, RouteResult, Router, RouterConfig, route,
-        route_multilayer, route_push_and_shove,
+        InteractiveRouter, RouteCornerStyle, RouteError, RouteRequest, RouteResult, Router,
+        RouterConfig, route, route_multilayer, route_push_and_shove,
     };
     use crate::{PcbDesign, Track, Via, run_drc};
     use core::{LayerKind, PcbLayer, PcbOutline, Point, Stackup};
@@ -1148,6 +1413,120 @@ mod tests {
         let report = run_drc(&routed, &routed.rules);
         assert!(report.is_valid(), "route produced DRC errors: {:?}", report.violations);
         tracks
+    }
+
+    #[test]
+    fn corner_styles_mitre_and_arc_a_bent_track() {
+        let base = Track {
+            id: Uuid::from_u128(5),
+            net_id: Uuid::from_u128(7),
+            layer: 0,
+            width: 0.25,
+            path: vec![Point::new(0.0, 0.0), Point::new(5.0, 0.0), Point::new(5.0, 5.0)],
+        };
+        let sharp = RouteResult { tracks: vec![base.clone()], vias: Vec::new(), arcs: Vec::new() };
+        let mut mitre = sharp.clone();
+        super::apply_corner_style(&mut mitre, RouteCornerStyle::Mitre, 1.0);
+        assert!(mitre.arcs.is_empty());
+        assert_eq!(mitre.tracks.len(), 1);
+        let path = &mitre.tracks[0].path;
+        assert_eq!(path.first(), Some(&Point::new(0.0, 0.0)));
+        assert_eq!(path.last(), Some(&Point::new(5.0, 5.0)));
+        assert!(!path.contains(&Point::new(5.0, 0.0)));
+        assert!(
+            path.iter().any(|point| point.distance_to(&Point::new(4.0, 0.0)) < 1e-6),
+            "{path:?}"
+        );
+        assert!(
+            path.iter().any(|point| point.distance_to(&Point::new(5.0, 1.0)) < 1e-6),
+            "{path:?}"
+        );
+
+        let mut arc = sharp.clone();
+        super::apply_corner_style(&mut arc, RouteCornerStyle::Arc, 1.0);
+        assert_eq!(arc.arcs.len(), 1);
+        let corner = &arc.arcs[0];
+        assert_eq!(corner.net_id, base.net_id);
+        assert_eq!(corner.layer, base.layer);
+        assert_eq!(corner.width, base.width);
+        assert!(corner.start.distance_to(&Point::new(4.0, 0.0)) < 1e-6, "{:?}", corner.start);
+        assert!(corner.end.distance_to(&Point::new(5.0, 1.0)) < 1e-6, "{:?}", corner.end);
+        assert_eq!(arc.tracks.len(), 2);
+        let mut endpoints: Vec<Point> = arc
+            .tracks
+            .iter()
+            .flat_map(|track| [track.path[0], *track.path.last().unwrap()])
+            .collect();
+        endpoints.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        assert_eq!(endpoints.len(), 4);
+        assert!(endpoints.contains(&Point::new(0.0, 0.0)));
+        assert!(endpoints.contains(&Point::new(5.0, 5.0)));
+        assert!(!endpoints.contains(&Point::new(5.0, 0.0)));
+
+        let mut sharp_unchanged = sharp.clone();
+        super::apply_corner_style(&mut sharp_unchanged, RouteCornerStyle::Sharp, 1.0);
+        assert_eq!(sharp_unchanged, sharp);
+    }
+
+    #[test]
+    fn arc_corners_are_produced_by_multilayer_routing_around_a_wall() {
+        let mut design = design();
+        wall(&mut design, Point::new(0.0, 10.0), Point::new(15.0, 10.0));
+        design.tracks.push(Track {
+            id: Uuid::new_v4(),
+            net_id: Uuid::new_v4(),
+            layer: 1,
+            width: 0.25,
+            path: vec![Point::new(0.0, 10.0), Point::new(15.0, 10.0)],
+        });
+        let mut config = config();
+        config.corner_style = RouteCornerStyle::Arc;
+        config.corner_radius = 1.0;
+        config.allow_vias = false;
+        let result = route_multilayer(
+            &request(Point::new(5.0, 5.0), Point::new(5.0, 15.0)),
+            &design,
+            &config,
+        )
+        .expect("route around wall");
+        assert!(!result.arcs.is_empty(), "expected arc corners: {result:?}");
+        let mut routed = design.clone();
+        routed.tracks.extend(result.tracks.clone());
+        routed.vias.extend(result.vias.clone());
+        routed.arcs.extend(result.arcs.clone());
+        assert!(run_drc(&routed, &routed.rules).is_valid());
+    }
+
+    #[test]
+    fn delete_and_reroute_replaces_one_track_and_does_not_mutate_input() {
+        let mut design = design();
+        let net = Uuid::from_u128(7);
+        let track = Track {
+            id: Uuid::from_u128(9),
+            net_id: net,
+            layer: 0,
+            width: 0.25,
+            path: vec![Point::new(3.0, 3.0), Point::new(15.0, 3.0)],
+        };
+        design.tracks.push(track.clone());
+        let before = design.clone();
+        let result = super::delete_and_reroute(track.id, &design, &config()).expect("reroute");
+        assert_eq!(result.removed_track_id, track.id);
+        assert!(!result.route.tracks.is_empty());
+        assert_eq!(
+            serde_json::to_value(&design).expect("serialize design"),
+            serde_json::to_value(&before).expect("serialize before"),
+            "reroute must not mutate the input"
+        );
+        let mut routed = design.clone();
+        result.apply_to(&mut routed);
+        assert!(!routed.tracks.iter().any(|item| item.id == track.id));
+        assert!(!routed.tracks.is_empty());
+        assert!(run_drc(&routed, &routed.rules).is_valid());
+        assert!(matches!(
+            super::delete_and_reroute(Uuid::from_u128(404), &design, &config()),
+            Err(RouteError::InvalidRequest(_))
+        ));
     }
 
     #[test]

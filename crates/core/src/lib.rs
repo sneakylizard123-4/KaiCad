@@ -25,8 +25,8 @@ pub use pcb::{BoundingBox, LayerKind, PcbLayer, PcbOutline, Stackup};
 pub use project::{PcbData, Project, ProjectMetadata, SchematicData};
 pub use proposal::ChangeProposal;
 pub use sheet::{
-    BusAlias, Junction, Label, LabelPosition, LabelType, NoConnect, Sheet, SheetPin, Wire,
-    WirePoint,
+    BusAlias, DirectiveField, DirectiveLabel, Junction, Label, LabelPosition, LabelType, NoConnect,
+    RuleArea, Sheet, SheetPin, Wire, WirePoint,
 };
 pub use source::{PreservedNode, SourceDocument};
 pub use symbol::{Pin, PinDirection, PinPosition, PinType, Symbol};

@@ -6,13 +6,17 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// A PCB footprint representing a component's physical dimensions and properties.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Footprint {
     /// Stable footprint UUID, preserved from KiCad or assigned deterministically.
     #[serde(default)]
     pub id: Uuid,
     pub name: String,
     pub reference_designator: String,
+    /// Footprint value, for example a resistor value. Older documents load
+    /// with an empty value.
+    #[serde(default)]
+    pub value: String,
     /// Placement origin on the board in millimetres. Pad coordinates are
     /// relative to this origin.
     #[serde(default)]
@@ -40,6 +44,7 @@ impl Default for Footprint {
             id: Uuid::nil(),
             name: String::new(),
             reference_designator: String::new(),
+            value: String::new(),
             position: core::Point::default(),
             rotation: 0.0,
             layer: default_footprint_layer(),
@@ -184,7 +189,7 @@ fn default_pad_height() -> f64 {
 }
 
 /// A single pad position on a footprint.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PadPosition {
     /// Pad number or name from the footprint, for example `1` or `A1`.
     ///
@@ -410,14 +415,14 @@ pub enum PadType {
 }
 
 /// Outline definition for a footprint.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outline {
     pub shape: OutlineShape,
     pub copper: bool,
 }
 
 /// Shape of the footprint outline.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OutlineShape {
     Rectangle { x: f64, y: f64, width: f64, height: f64 },
     RoundedRectangle { x: f64, y: f64, width: f64, height: f64, radius: f64 },

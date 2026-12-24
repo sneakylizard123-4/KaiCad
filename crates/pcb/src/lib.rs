@@ -2,7 +2,9 @@
 
 pub mod board;
 pub mod drc;
+pub mod edit;
 pub mod footprint;
+pub mod geometry;
 pub mod layer;
 pub mod routing;
 
@@ -10,14 +12,20 @@ pub use board::{
     BoardArc, BoardGraphic, BoardGraphicKind, BoardZone, ZoneFill, ZoneKeepout, sample_arc,
 };
 pub use drc::{DrcReport, DrcRules, DrcRulesError, DrcSeverity, DrcViolation, run_drc};
+pub use edit::{BoardEditError, FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
 pub use footprint::{
     Footprint, FootprintLibrary, FootprintLibraryError, PadPosition, PadShape, PadType, PlacedPad,
     normalize_degrees, rotate_board_point, rotate_board_xy,
 };
+pub use geometry::{
+    Bounds, bounds_center, bounds_inside_rect, bounds_union, footprint_bounds, footprint_hit,
+    footprint_inside_board, measure, point_to_footprint_pad_distance, point_to_track_distance,
+    point_to_via_distance, track_bounds, track_hit, track_length, via_bounds, via_hit,
+};
 pub use layer::{LayerIssue, LayerIssueKind, LayerStack};
 
 /// A complete PCB design.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PcbDesign {
     pub id: uuid::Uuid,
     pub outline: core::PcbOutline,

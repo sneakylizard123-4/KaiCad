@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use core::Point;
 use core::component::Component;
 use core::project::SchematicData;
-use core::sheet::{Label, LabelType, Sheet};
+use core::sheet::{DirectiveLabel, Label, LabelType, RuleArea, Sheet};
 use core::symbol::{Pin, PinType, Symbol};
 use uuid::Uuid;
 
@@ -68,6 +68,30 @@ pub struct DerivedNet {
 pub struct Connectivity {
     /// Derived nets in deterministic name order.
     pub nets: Vec<DerivedNet>,
+}
+
+/// Design-class assignments resolved from directive labels, rule areas and
+/// component class fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClassAssignments {
+    /// Sorted class names keyed by derived-net ID.
+    #[serde(default)]
+    pub net_classes: BTreeMap<Uuid, Vec<String>>,
+    /// Sorted class names keyed by component ID.
+    #[serde(default)]
+    pub component_classes: BTreeMap<Uuid, Vec<String>>,
+}
+
+impl ClassAssignments {
+    /// Class names assigned to a derived net.
+    pub fn for_net(&self, net_id: Uuid) -> &[String] {
+        self.net_classes.get(&net_id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Class names assigned to a component.
+    pub fn for_component(&self, component_id: Uuid) -> &[String] {
+        self.component_classes.get(&component_id).map(Vec::as_slice).unwrap_or(&[])
+    }
 }
 
 impl Connectivity {
@@ -149,6 +173,7 @@ pub const CONNECTIVITY_ERC_RULES: &[(&str, ViolationSeverity)] = &[
     ("similar_label_and_power", ViolationSeverity::Warning),
     ("same_local_global_label", ViolationSeverity::Warning),
     ("same_local_global_power", ViolationSeverity::Warning),
+    ("undefined_netclass", ViolationSeverity::Error),
 ];
 
 /// Apply per-rule severity overrides to a connectivity ERC result.
@@ -1373,6 +1398,216 @@ pub fn derive_connectivity(data: &SchematicData) -> Connectivity {
     Builder::new(data).build()
 }
 
+/// Resolve net-class and component-class assignments from the schematic.
+///
+/// A directive label on a rule-area border applies to every wire, bus, label,
+/// pin or net point that crosses or lies inside that area. Component classes
+/// also apply to enclosed symbols. A directive label not attached to a rule
+/// area applies its net class to the net under its anchor. Symbol
+/// `Component Class` properties always apply to that symbol.
+pub fn derive_class_assignments(data: &SchematicData) -> ClassAssignments {
+    let connectivity = derive_connectivity(data);
+    let component_sheet = {
+        let root = data
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_none())
+            .or(data.sheets.first())
+            .map(|sheet| sheet.id);
+        let mut map = BTreeMap::new();
+        for sheet in &data.sheets {
+            for component in &sheet.components {
+                map.insert(*component, sheet.id);
+            }
+        }
+        if let Some(root) = root {
+            for component in &data.components {
+                map.entry(component.id).or_insert(root);
+            }
+        }
+        map
+    };
+    let mut net_classes: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+    let mut component_classes: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+    for sheet in &data.sheets {
+        for directive in &sheet.directive_labels {
+            let attached_areas: Vec<&RuleArea> = sheet
+                .rule_areas
+                .iter()
+                .filter(|area| point_on_polygon_border(directive.position, &area.points, 1e-4))
+                .collect();
+            let net_class = directive.net_class().trim();
+            if attached_areas.is_empty() && !net_class.is_empty() {
+                if let Some(net_id) = net_at_directive(&connectivity, sheet, directive.position) {
+                    net_classes.entry(net_id).or_default().insert(net_class.to_string());
+                }
+            }
+            for area in attached_areas {
+                let area_net_classes: Vec<&str> = sheet
+                    .directive_labels
+                    .iter()
+                    .filter(|label| point_on_polygon_border(label.position, &area.points, 1e-4))
+                    .map(|label| label.net_class().trim())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                let area_component_classes: Vec<&str> = sheet
+                    .directive_labels
+                    .iter()
+                    .filter(|label| point_on_polygon_border(label.position, &area.points, 1e-4))
+                    .map(|label| label.component_class().trim())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                if !area_net_classes.is_empty() {
+                    for net in &connectivity.nets {
+                        let covered = net.points.iter().any(|point| {
+                            point.sheet_id == sheet.id
+                                && point_covered_by_area(point.position, area)
+                        }) || net.wire_ids.iter().any(|wire_id| {
+                            sheet.wires.iter().any(|wire| {
+                                wire.id == *wire_id && polyline_covered_by_area(&wire.points, area)
+                            })
+                        }) || net.pins.iter().any(|pin| {
+                            component_sheet.get(&pin.component_id) == Some(&sheet.id)
+                                && point_covered_by_area(pin.position, area)
+                        });
+                        if covered {
+                            net_classes
+                                .entry(net.id)
+                                .or_default()
+                                .extend(area_net_classes.iter().map(|name| (*name).to_string()));
+                        }
+                    }
+                }
+                if !area_component_classes.is_empty() {
+                    for component in data
+                        .components
+                        .iter()
+                        .filter(|component| component_sheet.get(&component.id) == Some(&sheet.id))
+                    {
+                        let mut covered = point_covered_by_area(component.placement.position, area);
+                        if !covered && let Some(symbol) = resolve_symbol(data, component) {
+                            covered = symbol.pins.iter().any(|pin| {
+                                pin_applies(pin, component)
+                                    && component
+                                        .placement
+                                        .pin_connection(pin)
+                                        .is_some_and(|point| point_covered_by_area(point, area))
+                            });
+                        }
+                        if covered {
+                            component_classes.entry(component.id).or_default().extend(
+                                area_component_classes.iter().map(|name| (*name).to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for component in &data.components {
+        for property in &component.properties {
+            if DirectiveLabel::is_component_class_field(&property.name) {
+                let value = property.value.trim();
+                if !value.is_empty() {
+                    component_classes.entry(component.id).or_default().insert(value.to_string());
+                }
+            }
+        }
+    }
+    ClassAssignments {
+        net_classes: net_classes
+            .into_iter()
+            .map(|(id, values)| (id, values.into_iter().collect()))
+            .collect(),
+        component_classes: component_classes
+            .into_iter()
+            .map(|(id, values)| (id, values.into_iter().collect()))
+            .collect(),
+    }
+}
+
+fn net_at_directive(connectivity: &Connectivity, sheet: &Sheet, position: Point) -> Option<Uuid> {
+    if let Some(net) = connectivity.net_at_point(sheet.id, position) {
+        return Some(net.id);
+    }
+    for wire in &sheet.wires {
+        if point_on_polyline(position, &wire.points)
+            && let Some(net) = connectivity.nets.iter().find(|net| net.wire_ids.contains(&wire.id))
+        {
+            return Some(net.id);
+        }
+    }
+    None
+}
+
+fn point_on_polygon_border(point: Point, points: &[Point], tolerance: f64) -> bool {
+    if points.len() < 2 {
+        return false;
+    }
+    (0..points.len()).any(|index| {
+        let start = points[index];
+        let end = points[(index + 1) % points.len()];
+        point.distance_to_segment(&start, &end) <= tolerance
+    })
+}
+
+fn point_in_polygon(point: Point, points: &[Point]) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = points[points.len() - 1];
+    for &current in points {
+        let crosses = (current.y > point.y) != (previous.y > point.y)
+            && point.x
+                < (previous.x - current.x) * (point.y - current.y) / (previous.y - current.y)
+                    + current.x;
+        if crosses {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    inside
+}
+
+fn point_covered_by_area(point: Point, area: &RuleArea) -> bool {
+    point_on_polygon_border(point, &area.points, 1e-4) || point_in_polygon(point, &area.points)
+}
+
+fn segments_cross(
+    first_start: Point,
+    first_end: Point,
+    second_start: Point,
+    second_end: Point,
+) -> bool {
+    let orientation =
+        |a: Point, b: Point, c: Point| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let o1 = orientation(first_start, first_end, second_start);
+    let o2 = orientation(first_start, first_end, second_end);
+    let o3 = orientation(second_start, second_end, first_start);
+    let o4 = orientation(second_start, second_end, first_end);
+    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
+fn polyline_covered_by_area(points: &[Point], area: &RuleArea) -> bool {
+    if points.iter().any(|point| point_covered_by_area(*point, area)) {
+        return true;
+    }
+    if points.len() < 2 || area.points.len() < 3 {
+        return false;
+    }
+    points.windows(2).any(|segment| {
+        (0..area.points.len()).any(|index| {
+            segments_cross(
+                segment[0],
+                segment[1],
+                area.points[index],
+                area.points[(index + 1) % area.points.len()],
+            )
+        })
+    })
+}
+
 /// Convert derived connectivity into the existing pin/netlist adapter.
 ///
 /// Each resolved library pin receives a synthetic ID derived from its placed
@@ -2192,6 +2427,17 @@ fn component_value(component: &Component) -> &str {
 
 /// Run geometry-aware electrical rule checks.
 pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
+    run_connectivity_erc_with_netclasses(data, &[])
+}
+
+/// Run geometry-aware electrical rule checks with the project net-class table.
+///
+/// Net-class names are matched exactly and case-sensitively, as in KiCad. Pass
+/// an empty slice when no project net-class table is available.
+pub fn run_connectivity_erc_with_netclasses(
+    data: &SchematicData,
+    net_classes: &[String],
+) -> ConnectivityErcResult {
     let aliases = collect_bus_aliases(data);
     let connectivity = derive_connectivity(data);
     let component_sheet = {
@@ -2223,6 +2469,62 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
         .collect();
     let physical = build_physical_connectivity(data, &component_sheet);
     let mut violations = bus_alias_conflict_violations(data);
+    let known_classes: BTreeSet<&str> =
+        net_classes.iter().map(|name| name.trim()).filter(|name| !name.is_empty()).collect();
+    for sheet in &data.sheets {
+        for directive in &sheet.directive_labels {
+            let position = directive.position;
+            let on_rule_area = sheet
+                .rule_areas
+                .iter()
+                .any(|area| point_on_polygon_border(position, &area.points, 1e-4));
+            let attached = on_rule_area
+                || sheet.wires.iter().any(|wire| point_on_polyline(position, &wire.points))
+                || sheet.buses.iter().any(|bus| point_on_polyline(position, &bus.points))
+                || sheet.labels.iter().any(|label| {
+                    point_key(sheet.id, Point::new(label.position.x, label.position.y))
+                        == point_key(sheet.id, position)
+                })
+                || sheet.components.iter().any(|component_id| {
+                    data.components
+                        .iter()
+                        .find(|component| component.id == *component_id)
+                        .is_some_and(|component| {
+                            resolve_symbol(data, component).is_some_and(|symbol| {
+                                symbol.pins.iter().any(|pin| {
+                                    pin_applies(pin, component)
+                                        && component.placement.pin_connection(pin).is_some_and(
+                                            |point| {
+                                                point_key(sheet.id, point)
+                                                    == point_key(sheet.id, position)
+                                            },
+                                        )
+                                })
+                            })
+                        })
+                });
+            if !attached {
+                violations.push(ConnectivityViolation {
+                    rule_id: "label_dangling".to_string(),
+                    description: "Directive label is not connected".to_string(),
+                    severity: ViolationSeverity::Error,
+                    sheet_id: Some(sheet.id),
+                    position: Some(position),
+                });
+            }
+            let net_class = directive.net_class().trim();
+            if !net_class.is_empty() && net_class != "Default" && !known_classes.contains(net_class)
+            {
+                violations.push(ConnectivityViolation {
+                    rule_id: "undefined_netclass".to_string(),
+                    description: format!("Netclass {net_class} is not defined"),
+                    severity: ViolationSeverity::Error,
+                    sheet_id: Some(sheet.id),
+                    position: Some(position),
+                });
+            }
+        }
+    }
     for net in &connectivity.nets {
         for pin in &net.pins {
             let sheet_id = component_sheet.get(&pin.component_id).copied();
@@ -3026,7 +3328,8 @@ mod tests {
     use super::*;
     use core::component::{Component, ComponentPin, ComponentPlacement, ComponentProperty};
     use core::sheet::{
-        Bus, BusAlias, BusEntry, Label, LabelPosition, LabelType, NoConnect, Sheet, Wire,
+        Bus, BusAlias, BusEntry, DirectiveField, DirectiveLabel, Label, LabelPosition, LabelType,
+        NoConnect, RuleArea, Sheet, Wire,
     };
     use core::symbol::{PinAlternate, PinPosition, PinType};
     use uuid::Uuid;
@@ -3930,6 +4233,163 @@ mod tests {
         assert!(names.contains(&"/Sub/DATA1"), "{names:?}");
         assert_eq!(connectivity.nets.len(), 2, "{names:?}");
         assert!(connectivity.nets.iter().all(|net| net.label_ids.len() == 1));
+    }
+
+    fn directive_label(position: Point, net_class: &str, component_class: &str) -> DirectiveLabel {
+        let mut fields = Vec::new();
+        if !net_class.is_empty() {
+            fields.push(DirectiveField {
+                name: "Net Class".to_string(),
+                value: net_class.to_string(),
+                preserved: Vec::new(),
+            });
+        }
+        if !component_class.is_empty() {
+            fields.push(DirectiveField {
+                name: "Component Class".to_string(),
+                value: component_class.to_string(),
+                preserved: Vec::new(),
+            });
+        }
+        DirectiveLabel { id: Uuid::new_v4(), position, fields, ..DirectiveLabel::default() }
+    }
+
+    fn area_covering(points: Vec<Point>) -> RuleArea {
+        RuleArea { id: Uuid::new_v4(), points, ..RuleArea::default() }
+    }
+
+    #[test]
+    fn directive_on_wire_assigns_net_class_and_erc_checks_definition_and_dangling() {
+        let root_id = Uuid::new_v4();
+        let wire = Wire {
+            id: Uuid::new_v4(),
+            points: vec![Point::new(0.0, 0.0), Point::new(10.16, 0.0)],
+            ..Wire::default()
+        };
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            wires: vec![wire],
+            labels: vec![test_label("N1", LabelType::Local, 10.16, 0.0)],
+            directive_labels: vec![
+                directive_label(Point::new(5.08, 0.0), "HV", ""),
+                directive_label(Point::new(50.8, 50.8), "HV", ""),
+            ],
+            ..Sheet::default()
+        };
+        let data = SchematicData { sheets: vec![root], ..SchematicData::default() };
+        let connectivity = derive_connectivity(&data);
+        assert_eq!(connectivity.nets.len(), 1);
+        let assignments = derive_class_assignments(&data);
+        assert_eq!(assignments.for_net(connectivity.nets[0].id), ["HV".to_string()]);
+        assert!(assignments.component_classes.is_empty());
+
+        let undefined = run_connectivity_erc(&data);
+        let undefined_count = undefined
+            .violations
+            .iter()
+            .filter(|violation| violation.rule_id == "undefined_netclass")
+            .count();
+        assert_eq!(undefined_count, 2, "{:?}", undefined.violations);
+        assert!(undefined.violations.iter().all(|violation| {
+            !(violation.rule_id == "label_dangling"
+                && violation.position == Some(Point::new(5.08, 0.0)))
+        }));
+        assert!(undefined.violations.iter().any(|violation| {
+            violation.rule_id == "label_dangling"
+                && violation.position == Some(Point::new(50.8, 50.8))
+                && violation.description == "Directive label is not connected"
+        }));
+
+        let defined = run_connectivity_erc_with_netclasses(&data, &["HV".to_string()]);
+        let undefined_count = defined
+            .violations
+            .iter()
+            .filter(|violation| violation.rule_id == "undefined_netclass")
+            .count();
+        assert_eq!(undefined_count, 0, "{:?}", defined.violations);
+        assert!(defined.violations.iter().any(|violation| {
+            violation.rule_id == "label_dangling"
+                && violation.position == Some(Point::new(50.8, 50.8))
+        }));
+        assert!(CONNECTIVITY_ERC_RULES.iter().any(|(rule, severity)| {
+            *rule == "undefined_netclass" && *severity == ViolationSeverity::Error
+        }));
+        assert_eq!(CONNECTIVITY_ERC_RULES.len(), 30);
+    }
+
+    #[test]
+    fn rule_area_border_directives_apply_to_covered_nets_and_components() {
+        let wire = Wire {
+            id: Uuid::new_v4(),
+            points: vec![Point::new(0.0, 0.0), Point::new(10.16, 0.0)],
+            ..Wire::default()
+        };
+        let crossing = Wire {
+            id: Uuid::new_v4(),
+            points: vec![Point::new(-5.08, 5.08), Point::new(15.24, 5.08)],
+            ..Wire::default()
+        };
+        let inside = test_component("R1", "Device:R", 5.08, 0.0, Vec::new(), "10k");
+        let mut outside = test_component("R2", "Device:R", 30.48, 0.0, Vec::new(), "10k");
+        outside.properties.push(ComponentProperty {
+            name: "ComponentClass".to_string(),
+            value: "PROP_CLASS".to_string(),
+        });
+        let wire_id = wire.id;
+        let crossing_id = crossing.id;
+        let root_id = Uuid::new_v4();
+        let root = Sheet {
+            id: root_id,
+            name: "Root".to_string(),
+            components: vec![inside.id, outside.id],
+            wires: vec![wire, crossing],
+            rule_areas: vec![area_covering(vec![
+                Point::new(-2.54, -2.54),
+                Point::new(12.7, -2.54),
+                Point::new(12.7, 7.62),
+                Point::new(-2.54, 7.62),
+            ])],
+            directive_labels: vec![
+                directive_label(Point::new(5.08, 7.62), "HV", "CLASS_1"),
+                directive_label(Point::new(10.16, 7.62), "LV", ""),
+            ],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            components: vec![inside.clone(), outside.clone()],
+            ..SchematicData::default()
+        };
+        let connectivity = derive_connectivity(&data);
+        let n1 = connectivity
+            .nets
+            .iter()
+            .find(|net| net.wire_ids.contains(&wire_id))
+            .expect("first wire net");
+        let cross = connectivity
+            .nets
+            .iter()
+            .find(|net| net.wire_ids.contains(&crossing_id))
+            .expect("crossing wire net");
+        let assignments = derive_class_assignments(&data);
+        assert_eq!(assignments.for_net(n1.id), ["HV".to_string(), "LV".to_string()]);
+        assert_eq!(assignments.for_net(cross.id), ["HV".to_string(), "LV".to_string()]);
+        assert_eq!(assignments.for_component(inside.id), ["CLASS_1".to_string()]);
+        assert_eq!(assignments.for_component(outside.id), ["PROP_CLASS".to_string()]);
+
+        let result =
+            run_connectivity_erc_with_netclasses(&data, &["HV".to_string(), "LV".to_string()]);
+        assert!(
+            result.violations.iter().all(|violation| violation.rule_id != "undefined_netclass"),
+            "{:?}",
+            result.violations
+        );
+        assert!(
+            result.violations.iter().all(|violation| violation.rule_id != "label_dangling"),
+            "{:?}",
+            result.violations
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (618 tests, clippy/fmt/doc clean). Week 16 release
+> complete (645 tests, clippy/fmt/doc clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -151,19 +151,19 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **618 tests**, all passing:
+`cargo test --workspace` currently runs **645 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 193 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 65 |
-| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 96 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 208 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 68 |
+| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 103 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 24 |
-| `schematic` (`src/lib.rs` and modules) | 52 |
+| `schematic` (`src/lib.rs` and modules) | 54 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
 
@@ -329,10 +329,15 @@ schematic, keeps a hidden autosave snapshot while dirty and stores schematic
 display settings under the `.kicad_pro` `kaicad` key. Bus aliases parse and
 round-trip, and `C` or the bus context menu unfolds a member into a bus entry,
 wire and local label in one undo step and continues wiring; bus-net synthesis
-and 29 bus-aware ERC rules cover member and conflict checks. Lasso/pin
-selection, directive labels, rule areas, remaining graphic tool dialogs and
-text boxes/tables/rule areas, a full symbol library manager/editor,
-reused-sheet annotation/instance tables and cross-probing are not implemented.
+and 30 bus-aware ERC rules cover member and conflict checks, directive labels
+and rule areas resolve net/component classes, and project net settings drive
+`undefined_netclass` ERC. Connected drag keeps attached wire ends and markers,
+wire start/end points edit in Properties, and automatic junctions normalize
+after edits. Lasso/pin selection, wire segment drag/split and T-interior
+connection handling, full class-assignment inspection and schematic-to-PCB rule
+transfer, complete rule-area semantics, remaining graphic tool dialogs and
+text boxes/tables/images, a full symbol library manager/editor, reused-sheet
+annotation/instance tables and cross-probing are not implemented.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -393,10 +398,13 @@ inside schematics or project-wide file navigation yet.
 | Drop a file on the window | open that board |
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
-view auto-fits the board while the 2D views support zoom and pan; schematic directive labels, rule areas, remaining graphic tool dialogs and text boxes/tables/rule areas,
-lasso/pin selection, a full symbol library manager/editor, reused-sheet
-annotation/instance tables and full import/export workflows are not
-implemented; cross-probing is not implemented;
+view auto-fits the board while the 2D views support zoom and pan; schematic
+wire segment drag/split and T-interior connection handling, remaining graphic
+tool dialogs and text boxes/tables/images, full
+class-assignment inspection and schematic-to-PCB rule transfer, complete
+rule-area semantics, lasso/pin selection, a full symbol library manager/editor,
+reused-sheet annotation/instance tables and full import/export workflows are
+not implemented; cross-probing is not implemented;
 native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and

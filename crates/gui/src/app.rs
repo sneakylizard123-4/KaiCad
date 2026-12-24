@@ -9,6 +9,7 @@ use core::component::ComponentMirror;
 use core::sheet::{BusAlias, LabelType, SheetGraphic, SheetPin};
 use core::symbol::PinType;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
+use pcb::routing::RouteCornerStyle;
 use pcb::{DrcReport, DrcSeverity, PcbDesign, run_drc};
 use renderer::{
     BoardTransform, BoardView, Framebuffer, Renderer, RendererConfig, ViewMode, WindowConfig,
@@ -18,8 +19,9 @@ use uuid::Uuid;
 use crate::demo::{blank_design, demo_design};
 use crate::document::{DocumentError, save_design};
 use crate::editor::{
-    BoardSelection, MOVE_GRID, NetEditError, PadNetEditError, PlacementError, RouteClick,
-    RouteEditError, TrackEditor, footprint_board_bounds,
+    BoardAlign, BoardDistribute, BoardSelection, BoardSelectionFilter, MOVE_GRID, NetEditError,
+    PadNetEditError, PlacementError, RouteClick, RouteEditError, SelectionEditError, TrackEditor,
+    footprint_board_bounds,
 };
 use crate::file_picker::{FilePicker, FilePickerRequest};
 use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
@@ -103,7 +105,11 @@ impl Notice {
 pub enum StudioTool {
     Inspect,
     Route,
+    Measure,
 }
+
+/// Offset used by board Paste and Duplicate actions, in millimetres.
+pub const BOARD_PASTE_OFFSET: f64 = 2.54;
 
 /// Top-level document shown in Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +179,9 @@ pub struct StudioState {
     editor: TrackEditor,
     tool: StudioTool,
     dirty: bool,
+    measure_start: Option<Point>,
+    measure_end: Option<Point>,
+    selected_drc: Option<usize>,
 }
 
 impl StudioState {
@@ -193,6 +202,9 @@ impl StudioState {
             editor,
             tool: StudioTool::Inspect,
             dirty: false,
+            measure_start: None,
+            measure_end: None,
+            selected_drc: None,
         }
     }
 
@@ -213,6 +225,9 @@ impl StudioState {
             editor,
             tool: StudioTool::Inspect,
             dirty: false,
+            measure_start: None,
+            measure_end: None,
+            selected_drc: None,
         }
     }
 
@@ -234,6 +249,9 @@ impl StudioState {
             editor,
             tool: StudioTool::Inspect,
             dirty: false,
+            measure_start: None,
+            measure_end: None,
+            selected_drc: None,
         }
     }
 
@@ -248,6 +266,9 @@ impl StudioState {
         self.editor.reset(&self.design);
         self.tool = StudioTool::Inspect;
         self.dirty = false;
+        self.measure_start = None;
+        self.measure_end = None;
+        self.selected_drc = None;
         self.notice = Notice::info("Demo board loaded.");
     }
 
@@ -262,6 +283,9 @@ impl StudioState {
         self.editor.reset(&self.design);
         self.tool = StudioTool::Inspect;
         self.dirty = false;
+        self.measure_start = None;
+        self.measure_end = None;
+        self.selected_drc = None;
         self.notice = Notice::info("New board created. Use Save board as to choose a file.");
     }
 
@@ -280,6 +304,9 @@ impl StudioState {
                 self.editor.reset(&self.design);
                 self.tool = StudioTool::Inspect;
                 self.dirty = false;
+                self.measure_start = None;
+                self.measure_end = None;
+                self.selected_drc = None;
                 let mut notice = report_notice(&self.report, &format!("Opened {}", path.display()));
                 if preserved > 0 {
                     notice.text = format!(
@@ -317,6 +344,7 @@ impl StudioState {
     /// Run DRC again and update the report and status message.
     pub fn run_drc_checks(&mut self) {
         self.report = run_drc(&self.design, &self.design.rules);
+        self.selected_drc = None;
         self.notice = report_notice(&self.report, "DRC complete");
     }
 
@@ -331,14 +359,23 @@ impl StudioState {
 
     /// Select the active viewport tool.
     pub fn set_tool(&mut self, tool: StudioTool) {
+        self.editor.cancel_drag();
+        self.editor.cancel_route();
+        if tool != StudioTool::Measure {
+            self.measure_start = None;
+            self.measure_end = None;
+        }
         self.tool = tool;
         self.notice = match tool {
             StudioTool::Inspect => Notice::info(
-                "Select tool: click a footprint, track or via. Arrow keys move by 0.5 mm.",
+                "Select tool: click objects, Shift/Ctrl-click adds, drag moves. Arrow keys move by 0.5 mm.",
             ),
-            StudioTool::Route => {
-                Notice::info("Route tool: click a start point, then a destination.")
-            }
+            StudioTool::Route => Notice::info(
+                "Route tool: click a start point, move to preview, click to commit. V switches layer.",
+            ),
+            StudioTool::Measure => Notice::info(
+                "Measure tool: click two points to measure their distance. Esc clears.",
+            ),
         };
     }
 
@@ -355,6 +392,11 @@ impl StudioState {
     /// Headless routing state and history.
     pub fn editor(&self) -> &TrackEditor {
         &self.editor
+    }
+
+    /// Mutable headless routing state and history.
+    pub fn editor_mut(&mut self) -> &mut TrackEditor {
+        &mut self.editor
     }
 
     /// Select the copper layer for new routes.
@@ -509,6 +551,7 @@ impl StudioState {
             Ok(()) => {
                 self.revision = self.revision.wrapping_add(1);
                 self.report = run_drc(&self.design, &self.design.rules);
+                self.selected_drc = None;
                 self.dirty = true;
                 let net = net_id.and_then(|id| self.design.net_name(id).map(str::to_owned));
                 self.notice = Notice::info(match net {
@@ -526,55 +569,120 @@ impl StudioState {
 
     /// Handle a 2D viewport click at `point` in board millimetres.
     ///
-    /// The first click sets a start, the second routes and commits copper. A
-    /// failed attempt leaves the board and any pending start unchanged.
+    /// The first click starts a live route session, pointer movement previews
+    /// it, and the second click commits or starts over. Preview and routing
+    /// failures leave the board and pending start unchanged.
     pub fn route_at(&mut self, point: Point) -> Result<RouteClick, RouteEditError> {
-        let result = if self.editor.pending_start().is_some() {
-            self.editor.route_to(&mut self.design, point)
-        } else {
-            self.editor.begin_route(&self.design, point)
-        };
-
-        match result {
-            Ok(click) => {
-                match click {
-                    RouteClick::Started => {
-                        if let Some(start) = self.editor.pending_start() {
-                            self.notice = Notice::info(format!(
-                                "Start set at {:.2}, {:.2} mm. Click a destination.",
-                                start.x, start.y
-                            ));
-                        }
+        if self.editor.pending_start().is_none() {
+            let result = self.editor.begin_live_route(&self.design, point);
+            match result {
+                Ok(RouteClick::Started) => {
+                    if let Some(start) = self.editor.pending_start() {
+                        self.notice = Notice::info(format!(
+                            "Start set at {:.2}, {:.2} mm. Move to preview, click to commit, V switches layer.",
+                            start.x, start.y
+                        ));
                     }
-                    RouteClick::Routed { tracks, vias } => {
-                        self.revision = self.revision.wrapping_add(1);
-                        self.report = run_drc(&self.design, &self.design.rules);
-                        self.dirty = true;
-                        let errors = self.report.count(DrcSeverity::Error);
-                        self.notice = Notice {
-                            text: format!(
-                                "Routed {tracks} track(s) and {vias} via(s); {errors} DRC error(s)."
-                            ),
-                            kind: if errors == 0 { NoticeKind::Info } else { NoticeKind::Error },
-                        };
-                    }
+                    Ok(RouteClick::Started)
                 }
-                Ok(click)
+                Ok(click) => Ok(click),
+                Err(error) => {
+                    self.notice = Notice::error(error.to_string());
+                    Err(error)
+                }
             }
-            Err(error) => {
+        } else {
+            if let Err(error) = self.editor.preview_route_at(&self.design, point) {
                 self.notice = Notice::error(error.to_string());
-                Err(error)
+                return Err(error);
+            }
+            match self.editor.commit_live_route(&mut self.design) {
+                Ok(click) => {
+                    self.after_routed(click);
+                    Ok(click)
+                }
+                Err(error) => {
+                    self.notice = Notice::error(error.to_string());
+                    Err(error)
+                }
             }
         }
     }
 
-    /// Cancel a pending route start.
+    fn after_routed(&mut self, click: RouteClick) {
+        if let RouteClick::Routed { tracks, vias } = click {
+            self.revision = self.revision.wrapping_add(1);
+            self.report = run_drc(&self.design, &self.design.rules);
+            self.selected_drc = None;
+            self.dirty = true;
+            let errors = self.report.count(DrcSeverity::Error);
+            self.notice = Notice {
+                text: format!("Routed {tracks} track(s), {vias} via(s); {errors} DRC error(s)."),
+                kind: if errors == 0 { NoticeKind::Info } else { NoticeKind::Error },
+            };
+        }
+    }
+
+    /// Update the live route preview for the current pointer position.
+    pub fn preview_route_at(&mut self, point: Point) -> Result<(), RouteEditError> {
+        self.editor.preview_route_at(&self.design, point).map(|_| ())
+    }
+
+    /// Current live-route preview copper, if any.
+    pub fn route_preview(&self) -> Option<&pcb::routing::RouteResult> {
+        self.editor.route_preview()
+    }
+
+    /// Switch the live route to the next copper layer at the preview endpoint.
+    pub fn switch_route_layer(&mut self) -> bool {
+        let layers = self.design.copper_layer_ids();
+        if layers.len() < 2 {
+            self.notice = Notice::error("This board needs two copper layers to switch.");
+            return false;
+        }
+        let current = self.editor.live_route_layer().unwrap_or(self.editor.layer());
+        let Some(index) = layers.iter().position(|layer| *layer == current) else {
+            self.notice = Notice::error("The active route layer is not on this board.");
+            return false;
+        };
+        let target = layers[(index + 1) % layers.len()];
+        match self.editor.switch_live_layer(&self.design, target) {
+            Ok(true) => {
+                self.notice = Notice::info(format!(
+                    "Switched live route to {} with a via.",
+                    layer_label(&self.design, target)
+                ));
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Delete the selected track and reroute its endpoints.
+    pub fn reroute_selected_track(&mut self) -> bool {
+        match self.editor.reroute_selected_track(&mut self.design) {
+            Ok(click) => {
+                self.after_routed(click);
+                true
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Cancel a pending route start and discard any preview.
     pub fn cancel_route(&mut self) {
         self.editor.cancel_route();
         self.notice = Notice::info("Route cancelled.");
     }
 
-    /// Undo the most recent committed route.
+    /// Undo the most recent committed board edit.
     pub fn undo_edit(&mut self) -> bool {
         if !self.editor.undo(&mut self.design) {
             self.notice = Notice::info("Nothing to undo.");
@@ -582,6 +690,7 @@ impl StudioState {
         }
         self.revision = self.revision.wrapping_add(1);
         self.report = run_drc(&self.design, &self.design.rules);
+        self.selected_drc = None;
         self.dirty = true;
         self.notice = Notice::info("Undid the last board edit.");
         true
@@ -595,6 +704,7 @@ impl StudioState {
         }
         self.revision = self.revision.wrapping_add(1);
         self.report = run_drc(&self.design, &self.design.rules);
+        self.selected_drc = None;
         self.dirty = true;
         self.notice = Notice::info("Redid the last board edit.");
         true
@@ -603,6 +713,16 @@ impl StudioState {
     /// Currently selected board object.
     pub fn selection(&self) -> Option<BoardSelection> {
         self.editor.selection()
+    }
+
+    /// Every selected board object.
+    pub fn selections(&self) -> &[BoardSelection] {
+        self.editor.selections()
+    }
+
+    /// Number of selected board objects.
+    pub fn selection_count(&self) -> usize {
+        self.editor.selection_count()
     }
 
     /// Select the object nearest `point`, or clear the selection.
@@ -615,6 +735,401 @@ impl StudioState {
             None => Notice::info("Selection cleared."),
         };
         selection
+    }
+
+    /// Select, add or toggle the object nearest `point`.
+    pub fn select_at_additive(
+        &mut self,
+        point: Point,
+        tolerance: f64,
+        additive: bool,
+    ) -> Option<BoardSelection> {
+        let selection = self.editor.select_at_additive(&self.design, point, tolerance, additive);
+        self.notice = match selection {
+            Some(selection) => {
+                Notice::info(format!("Selected {}.", selection_summary(&self.design, selection).0))
+            }
+            None if additive && !self.editor.selections().is_empty() => {
+                Notice::info("Updated the selection.")
+            }
+            None => Notice::info("Selection cleared."),
+        };
+        selection
+    }
+
+    /// Select all filtered objects fully enclosed by a rectangle.
+    pub fn select_in_rect(&mut self, first: Point, second: Point, additive: bool) -> usize {
+        let count = self.editor.select_in_rect(&self.design, first, second, additive);
+        self.notice = Notice::info(format!("Selected {count} object(s) inside the rectangle."));
+        count
+    }
+
+    /// Select every filtered object on the board.
+    pub fn select_all(&mut self) -> usize {
+        let count = self.editor.select_all(&self.design);
+        self.notice = Notice::info(format!("Selected {count} object(s)."));
+        count
+    }
+
+    /// Select every track and via on `net_id`.
+    pub fn select_net(&mut self, net_id: Uuid) -> usize {
+        let count = self.editor.select_net(&self.design, net_id);
+        self.notice = Notice::info(format!("Selected {count} object(s) on the net."));
+        count
+    }
+
+    /// Selection filter for clicks and rectangles.
+    pub fn selection_filter(&self) -> BoardSelectionFilter {
+        self.editor.selection_filter()
+    }
+
+    /// Replace the selection filter.
+    pub fn set_selection_filter(&mut self, filter: BoardSelectionFilter) {
+        self.editor.set_selection_filter(filter);
+    }
+
+    /// Begin dragging the object under `point` when one is hit.
+    pub fn begin_drag_at(&mut self, point: Point, tolerance: f64) -> bool {
+        self.editor.begin_drag_at(&self.design, point, tolerance)
+    }
+
+    /// Update the drag preview delta without changing the board.
+    pub fn preview_drag(&mut self, point: Point, snap: bool, grid: f64) -> bool {
+        self.editor.preview_drag(point, snap, grid)
+    }
+
+    /// Whether a drag preview is active.
+    pub fn is_dragging(&self) -> bool {
+        self.editor.is_dragging()
+    }
+
+    /// Current drag preview delta.
+    pub fn drag_delta(&self) -> Point {
+        self.editor.drag_delta()
+    }
+
+    /// Commit the active drag preview as one undoable edit.
+    pub fn commit_drag(&mut self) -> bool {
+        match self.editor.commit_drag(&mut self.design) {
+            Ok(0) => true,
+            Ok(count) => {
+                self.after_selection_edit(format!("Moved {count} object(s)."));
+                true
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Cancel the drag preview without changing the board.
+    pub fn cancel_drag(&mut self) {
+        self.editor.cancel_drag();
+    }
+
+    /// Update a footprint's numeric and text properties.
+    pub fn update_footprint_properties(
+        &mut self,
+        id: Uuid,
+        update: pcb::FootprintUpdate,
+    ) -> Result<(), SelectionEditError> {
+        match self.editor.update_footprint_properties(&mut self.design, id, update) {
+            Ok(()) => {
+                self.after_selection_edit("Updated footprint properties.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Update one pad's numeric properties or net.
+    pub fn update_pad_properties(
+        &mut self,
+        footprint_id: Uuid,
+        pad_index: usize,
+        update: pcb::PadUpdate,
+    ) -> Result<(), SelectionEditError> {
+        match self.editor.update_pad_properties(&mut self.design, footprint_id, pad_index, update) {
+            Ok(()) => {
+                self.after_selection_edit("Updated pad properties.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Update a track's numeric properties, layer or net.
+    pub fn update_track_properties(
+        &mut self,
+        id: Uuid,
+        update: pcb::TrackUpdate,
+    ) -> Result<(), SelectionEditError> {
+        match self.editor.update_track_properties(&mut self.design, id, update) {
+            Ok(()) => {
+                self.after_selection_edit("Updated track properties.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Update a via's numeric properties, layer span or net.
+    pub fn update_via_properties(
+        &mut self,
+        id: Uuid,
+        update: pcb::ViaUpdate,
+    ) -> Result<(), SelectionEditError> {
+        match self.editor.update_via_properties(&mut self.design, id, update) {
+            Ok(()) => {
+                self.after_selection_edit("Updated via properties.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Copy the selection into the board clipboard.
+    pub fn copy_selection(&mut self) -> usize {
+        let count = self.editor.copy_selection(&self.design);
+        self.notice = Notice::info(if count == 0 {
+            "Nothing selected to copy.".to_string()
+        } else {
+            format!("Copied {count} object(s).")
+        });
+        count
+    }
+
+    /// Cut the selection as one undoable edit.
+    pub fn cut_selection(&mut self) -> bool {
+        match self.editor.cut_selection(&mut self.design) {
+            Ok(count) => {
+                self.after_selection_edit(format!("Cut {count} object(s)."));
+                true
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Paste clipboard objects at an offset.
+    pub fn paste_clipboard_at(
+        &mut self,
+        offset: Point,
+    ) -> Result<Vec<BoardSelection>, SelectionEditError> {
+        match self.editor.paste_clipboard(&mut self.design, offset) {
+            Ok(selections) => {
+                self.after_selection_edit(format!("Pasted {} object(s).", selections.len()));
+                Ok(selections)
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Paste clipboard objects at the default offset.
+    pub fn paste_clipboard(&mut self) -> bool {
+        self.paste_clipboard_at(Point::new(BOARD_PASTE_OFFSET, BOARD_PASTE_OFFSET)).is_ok()
+    }
+
+    /// Duplicate the selection at an offset.
+    pub fn duplicate_selection_at(
+        &mut self,
+        offset: Point,
+    ) -> Result<Vec<BoardSelection>, SelectionEditError> {
+        match self.editor.duplicate_selection(&mut self.design, offset) {
+            Ok(selections) => {
+                self.after_selection_edit(format!("Duplicated {} object(s).", selections.len()));
+                Ok(selections)
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Duplicate the selection at the default offset.
+    pub fn duplicate_selection(&mut self) -> bool {
+        self.duplicate_selection_at(Point::new(BOARD_PASTE_OFFSET, BOARD_PASTE_OFFSET)).is_ok()
+    }
+
+    /// Align selected objects to the selection bounds.
+    pub fn align_selection(&mut self, alignment: BoardAlign) -> bool {
+        match self.editor.align_selected(&mut self.design, alignment) {
+            Ok(0) => {
+                self.notice = Notice::info("Selection is already aligned.");
+                true
+            }
+            Ok(count) => {
+                self.after_selection_edit(format!("Aligned {count} object(s)."));
+                true
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Distribute selected objects along one axis.
+    pub fn distribute_selection(&mut self, axis: BoardDistribute) -> bool {
+        match self.editor.distribute_selected(&mut self.design, axis) {
+            Ok(0) => {
+                self.notice = Notice::info("Selection is already distributed.");
+                true
+            }
+            Ok(count) => {
+                self.after_selection_edit(format!("Distributed {count} object(s)."));
+                true
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Handle a measurement click at a board point.
+    pub fn measure_click(&mut self, point: Point) -> Option<f64> {
+        if self.measure_start.is_none() || self.measure_end.is_some() {
+            self.measure_start = Some(point);
+            self.measure_end = None;
+            self.notice = Notice::info(format!(
+                "Measure start {:.2}, {:.2} mm. Click the second point.",
+                point.x, point.y
+            ));
+            return None;
+        }
+        let start = self.measure_start?;
+        self.measure_end = Some(point);
+        let distance = pcb::measure(start, point);
+        self.notice = Notice::info(match distance {
+            Some(distance) => format!("Distance {distance:.3} mm."),
+            None => "Measurement needs finite points.".to_string(),
+        });
+        distance
+    }
+
+    /// Measurement start point, if set.
+    pub fn measurement_start(&self) -> Option<Point> {
+        self.measure_start
+    }
+
+    /// Measurement end point, if the second click was made.
+    pub fn measurement_end(&self) -> Option<Point> {
+        self.measure_end
+    }
+
+    /// Clear the active measurement.
+    pub fn clear_measurement(&mut self) {
+        self.measure_start = None;
+        self.measure_end = None;
+        self.notice = Notice::info("Measurement cleared.");
+    }
+
+    /// Index of the DRC violation selected for navigation.
+    pub fn selected_drc_violation(&self) -> Option<usize> {
+        self.selected_drc
+    }
+
+    /// Report indices matching a text query and optional errors-only filter.
+    pub fn matching_drc_violations(&self, query: &str, errors_only: bool) -> Vec<usize> {
+        let needle = query.trim().to_ascii_lowercase();
+        self.report
+            .violations
+            .iter()
+            .enumerate()
+            .filter(|(_, violation)| {
+                (!errors_only || violation.severity == DrcSeverity::Error)
+                    && (needle.is_empty()
+                        || violation.rule_id.to_ascii_lowercase().contains(&needle)
+                        || violation.message.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Board location of a DRC violation, falling back to an object position.
+    pub fn drc_violation_location(&self, index: usize) -> Option<Point> {
+        let violation = self.report.violations.get(index)?;
+        if let Some(location) = violation.location
+            && location.x.is_finite()
+            && location.y.is_finite()
+        {
+            return Some(location);
+        }
+        for id in &violation.objects {
+            if let Some(footprint) = self.design.footprint_by_id(*id) {
+                return Some(footprint.position);
+            }
+            if let Some(track) = self.design.tracks.iter().find(|track| track.id == *id)
+                && let Some(point) = track.path.first().copied()
+            {
+                return Some(point);
+            }
+            if let Some(via) = self.design.vias.iter().find(|via| via.id == *id) {
+                return Some(via.position);
+            }
+        }
+        None
+    }
+
+    /// Focus and select one DRC violation by report index.
+    pub fn focus_drc_violation(&mut self, index: usize) -> bool {
+        let Some(violation) = self.report.violations.get(index) else {
+            return false;
+        };
+        let label = format!("{}: {}", violation.rule_id, violation.message);
+        self.selected_drc = Some(index);
+        if let Some(location) = self.drc_violation_location(index) {
+            self.focus_board_point(location);
+            self.notice = Notice::info(format!("DRC marker {}: {label}", index + 1));
+            return true;
+        }
+        self.notice = Notice::info(format!("DRC marker {}: {label}", index + 1));
+        true
+    }
+
+    /// Move to the next or previous violation matching the DRC filter.
+    pub fn step_drc_violation(
+        &mut self,
+        forward: bool,
+        query: &str,
+        errors_only: bool,
+    ) -> Option<usize> {
+        let matches = self.matching_drc_violations(query, errors_only);
+        if matches.is_empty() {
+            self.notice = Notice::info("No matching DRC violations.");
+            return None;
+        }
+        let next = match self
+            .selected_drc
+            .and_then(|current| matches.iter().position(|index| *index == current))
+        {
+            Some(position) if forward => matches[(position + 1) % matches.len()],
+            Some(position) => matches[(position + matches.len() - 1) % matches.len()],
+            None if forward => matches[0],
+            None => *matches.last().expect("matches is non-empty"),
+        };
+        self.focus_drc_violation(next);
+        Some(next)
     }
 
     /// Select a footprint by its stable id.
@@ -713,6 +1228,7 @@ impl StudioState {
     fn after_selection_edit(&mut self, text: String) {
         self.revision = self.revision.wrapping_add(1);
         self.report = run_drc(&self.design, &self.design.rules);
+        self.selected_drc = None;
         self.dirty = true;
         let errors = self.report.count(DrcSeverity::Error);
         self.notice = Notice {
@@ -899,6 +1415,7 @@ fn short_id(id: Uuid) -> String {
     id.to_string().chars().take(8).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_selection_overlay(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -906,15 +1423,22 @@ fn draw_selection_overlay(
     image: [u32; 2],
     design: &PcbDesign,
     selection: BoardSelection,
+    offset: Point,
+    ghost: bool,
 ) {
     let scale_x = rect.width() as f64 / image[0].max(1) as f64;
     let scale_y = rect.height() as f64 / image[1].max(1) as f64;
     let to_screen = |point: Point| {
-        let [x, y] = transform.board_to_pixel(point.x, point.y);
+        let [x, y] = transform.board_to_pixel(point.x + offset.x, point.y + offset.y);
         rect.min + egui::vec2((x * scale_x) as f32, (y * scale_y) as f32)
     };
+    let color = if ghost {
+        Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 150)
+    } else {
+        ACCENT
+    };
     let painter = ui.painter();
-    let stroke = egui::Stroke::new(1.5_f32, ACCENT);
+    let stroke = egui::Stroke::new(if ghost { 1.0_f32 } else { 1.5_f32 }, color);
 
     match selection {
         BoardSelection::Footprint(id) => {
@@ -936,12 +1460,12 @@ fn draw_selection_overlay(
             let Some(track) = design.tracks.iter().find(|track| track.id == id) else {
                 return;
             };
-            let stroke = egui::Stroke::new(2.5_f32, ACCENT);
+            let stroke = egui::Stroke::new(if ghost { 2.0_f32 } else { 2.5_f32 }, color);
             for segment in track.path.windows(2) {
                 painter.line_segment([to_screen(segment[0]), to_screen(segment[1])], stroke);
             }
             for point in &track.path {
-                painter.circle_filled(to_screen(*point), 2.5, ACCENT);
+                painter.circle_filled(to_screen(*point), 2.5, color);
             }
         }
         BoardSelection::Via(id) => {
@@ -951,9 +1475,111 @@ fn draw_selection_overlay(
             let center = to_screen(via.position);
             let radius = (via.diameter.max(0.0) / 2.0 * transform.scale() * scale_x) as f32;
             painter.circle_stroke(center, radius.max(4.0), stroke);
-            painter.circle_filled(center, 2.0, ACCENT);
+            painter.circle_filled(center, 2.0, color);
         }
     }
+}
+
+fn draw_route_preview(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    transform: BoardTransform,
+    image: [u32; 2],
+    preview: &pcb::routing::RouteResult,
+) {
+    let scale_x = rect.width() as f64 / image[0].max(1) as f64;
+    let scale_y = rect.height() as f64 / image[1].max(1) as f64;
+    let to_screen = |point: Point| {
+        let [x, y] = transform.board_to_pixel(point.x, point.y);
+        rect.min + egui::vec2((x * scale_x) as f32, (y * scale_y) as f32)
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = Color32::from_rgb(255, 196, 64);
+    for track in &preview.tracks {
+        let stroke = egui::Stroke::new(2.5_f32, color);
+        for segment in track.path.windows(2) {
+            painter.line_segment([to_screen(segment[0]), to_screen(segment[1])], stroke);
+        }
+        for point in &track.path {
+            painter.circle_filled(to_screen(*point), 2.5, color);
+        }
+    }
+    for arc in &preview.arcs {
+        let points = pcb::sample_arc(arc.start, arc.mid, arc.end, 24);
+        let stroke = egui::Stroke::new(2.5_f32, color);
+        for segment in points.windows(2) {
+            painter.line_segment([to_screen(segment[0]), to_screen(segment[1])], stroke);
+        }
+    }
+    for via in &preview.vias {
+        let center = to_screen(via.position);
+        let radius = (via.diameter.max(0.0) / 2.0 * transform.scale() * scale_x) as f32;
+        painter.circle_stroke(center, radius.max(4.0), egui::Stroke::new(2.0_f32, color));
+        let drill = (via.drill.max(0.0) / 2.0 * transform.scale() * scale_x) as f32;
+        if drill > 0.5 {
+            painter.circle_stroke(center, drill, egui::Stroke::new(1.0_f32, color));
+        }
+    }
+}
+
+fn draw_measurement_overlay(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    transform: BoardTransform,
+    image: [u32; 2],
+    start: Point,
+    end: Point,
+) {
+    let scale_x = rect.width() as f64 / image[0].max(1) as f64;
+    let scale_y = rect.height() as f64 / image[1].max(1) as f64;
+    let to_screen = |point: Point| {
+        let [x, y] = transform.board_to_pixel(point.x, point.y);
+        rect.min + egui::vec2((x * scale_x) as f32, (y * scale_y) as f32)
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = Color32::from_rgb(255, 220, 100);
+    let stroke = egui::Stroke::new(1.8_f32, color);
+    let a = to_screen(start);
+    let b = to_screen(end);
+    painter.line_segment([a, b], stroke);
+    painter.circle_stroke(a, 4.0, stroke);
+    painter.circle_stroke(b, 4.0, stroke);
+    if let Some(distance) = pcb::measure(start, end) {
+        painter.text(
+            a.lerp(b, 0.5) + egui::vec2(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{distance:.3} mm"),
+            egui::FontId::proportional(13.0),
+            color,
+        );
+    }
+}
+
+fn draw_selection_box(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    transform: BoardTransform,
+    image: [u32; 2],
+    start: Point,
+    end: Point,
+) {
+    let scale_x = rect.width() as f64 / image[0].max(1) as f64;
+    let scale_y = rect.height() as f64 / image[1].max(1) as f64;
+    let to_screen = |point: Point| {
+        let [x, y] = transform.board_to_pixel(point.x, point.y);
+        rect.min + egui::vec2((x * scale_x) as f32, (y * scale_y) as f32)
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let a = to_screen(start);
+    let b = to_screen(end);
+    let box_rect = egui::Rect::from_two_pos(a, b);
+    painter.rect_filled(box_rect, 0.0, Color32::from_rgba_unmultiplied(66, 184, 235, 35));
+    painter.rect_stroke(
+        box_rect,
+        0.0,
+        egui::Stroke::new(1.2_f32, ACCENT),
+        egui::StrokeKind::Outside,
+    );
 }
 
 fn draw_placement_preview(
@@ -1421,6 +2047,7 @@ pub struct StudioApp {
     schematic_property_component: Option<Uuid>,
     schematic_property_label: Option<Uuid>,
     schematic_property_graphic: Option<Uuid>,
+    schematic_property_directive: Option<Uuid>,
     schematic_reference_input: String,
     schematic_value_input: String,
     schematic_footprint_input: String,
@@ -1429,6 +2056,8 @@ pub struct StudioApp {
     schematic_new_field_value: String,
     schematic_label_input: String,
     schematic_graphic_text_input: String,
+    schematic_directive_net_class_input: String,
+    schematic_directive_component_class_input: String,
     path_input: String,
     footprint_path_input: String,
     viewport: Viewport,
@@ -1456,6 +2085,13 @@ pub struct StudioApp {
     units: Units,
     #[allow(dead_code)]
     new_net_input: String,
+    board_rect_select: bool,
+    board_box_select: Option<(Point, Point)>,
+    board_reference_input: String,
+    board_value_input: String,
+    board_property_target: Option<BoardSelection>,
+    board_drc_query: String,
+    board_drc_errors_only: bool,
     show_properties: bool,
     schematic_filter_view: SchematicFilterView,
     override_locks: bool,
@@ -1476,6 +2112,7 @@ pub struct StudioApp {
     sheet_delete_target: Option<Uuid>,
     sheet_properties_dialog: Option<SheetPropertiesDialog>,
     schematic_move_from: Option<Point>,
+    schematic_move_connected: bool,
     find_index: usize,
     last_window_title: String,
     search_query: String,
@@ -1569,6 +2206,7 @@ impl StudioApp {
             schematic_property_component: None,
             schematic_property_label: None,
             schematic_property_graphic: None,
+            schematic_property_directive: None,
             schematic_reference_input: String::new(),
             schematic_value_input: String::new(),
             schematic_footprint_input: String::new(),
@@ -1577,6 +2215,8 @@ impl StudioApp {
             schematic_new_field_value: String::new(),
             schematic_label_input: "NET".to_string(),
             schematic_graphic_text_input: String::new(),
+            schematic_directive_net_class_input: String::new(),
+            schematic_directive_component_class_input: String::new(),
             path_input: String::new(),
             footprint_path_input: String::new(),
             viewport: Viewport::new(),
@@ -1603,6 +2243,13 @@ impl StudioApp {
             schematic_dock_width: SCHEMATIC_DOCK_DEFAULT_WIDTH,
             units: Units::Millimetres,
             new_net_input: String::new(),
+            board_rect_select: false,
+            board_box_select: None,
+            board_reference_input: String::new(),
+            board_value_input: String::new(),
+            board_property_target: None,
+            board_drc_query: String::new(),
+            board_drc_errors_only: false,
             show_properties: true,
             schematic_filter_view: SchematicFilterView::default(),
             override_locks: false,
@@ -1623,6 +2270,7 @@ impl StudioApp {
             sheet_delete_target: None,
             sheet_properties_dialog: None,
             schematic_move_from: None,
+            schematic_move_connected: false,
             find_index: 0,
             last_window_title: String::new(),
             search_query: String::new(),
@@ -2529,6 +3177,7 @@ impl StudioApp {
                 self.schematic_drag = None;
                 self.schematic_box_select = None;
                 self.schematic_move_from = None;
+                self.schematic_move_connected = false;
                 self.schematic_interactive_delete = false;
                 self.clear_bus_tool_state();
                 self.apply_schematic_grid();
@@ -3053,22 +3702,43 @@ impl StudioApp {
             let none = egui::Modifiers::NONE;
             let shift = egui::Modifiers::SHIFT;
             let command = egui::Modifiers::COMMAND;
-            let (delete, rotate, rotate_back, flip, left, right, up, down, fit) =
-                ctx.input_mut(|input| {
-                    (
-                        input.consume_key(none, egui::Key::Delete)
-                            || input.consume_key(none, egui::Key::Backspace),
-                        input.consume_key(none, egui::Key::R),
-                        input.consume_key(shift, egui::Key::R),
-                        input.consume_key(none, egui::Key::F),
-                        input.consume_key(none, egui::Key::ArrowLeft),
-                        input.consume_key(none, egui::Key::ArrowRight),
-                        input.consume_key(none, egui::Key::ArrowUp),
-                        input.consume_key(none, egui::Key::ArrowDown),
-                        input.consume_key(none, egui::Key::Num0)
-                            || input.consume_key(command, egui::Key::Home),
-                    )
-                });
+            let (
+                delete,
+                rotate,
+                rotate_back,
+                flip,
+                left,
+                right,
+                up,
+                down,
+                fit,
+                copy,
+                cut,
+                paste,
+                duplicate,
+                select_all,
+                switch_layer,
+            ) = ctx.input_mut(|input| {
+                (
+                    input.consume_key(none, egui::Key::Delete)
+                        || input.consume_key(none, egui::Key::Backspace),
+                    input.consume_key(none, egui::Key::R),
+                    input.consume_key(shift, egui::Key::R),
+                    input.consume_key(none, egui::Key::F),
+                    input.consume_key(none, egui::Key::ArrowLeft),
+                    input.consume_key(none, egui::Key::ArrowRight),
+                    input.consume_key(none, egui::Key::ArrowUp),
+                    input.consume_key(none, egui::Key::ArrowDown),
+                    input.consume_key(none, egui::Key::Num0)
+                        || input.consume_key(command, egui::Key::Home),
+                    input.consume_key(command, egui::Key::C),
+                    input.consume_key(command, egui::Key::X),
+                    input.consume_key(command, egui::Key::V),
+                    input.consume_key(command, egui::Key::D),
+                    input.consume_key(command, egui::Key::A),
+                    input.consume_key(none, egui::Key::V),
+                )
+            });
             if delete && self.state.selection().is_some() {
                 self.state.delete_selection();
             }
@@ -3088,6 +3758,24 @@ impl StudioApp {
             }
             if fit {
                 self.state.reset_board_view();
+            }
+            if copy {
+                self.state.copy_selection();
+            }
+            if cut {
+                self.state.cut_selection();
+            }
+            if paste {
+                self.state.paste_clipboard();
+            }
+            if duplicate {
+                self.state.duplicate_selection();
+            }
+            if select_all {
+                self.state.select_all();
+            }
+            if switch_layer && self.state.tool() == StudioTool::Route {
+                self.state.switch_route_layer();
             }
         }
 
@@ -3544,6 +4232,7 @@ impl StudioApp {
                 self.schematic_notice = Notice::info("Bus alias edits discarded.");
                 ctx.request_repaint();
             } else if self.schematic_move_from.take().is_some() {
+                self.schematic_move_connected = false;
                 self.schematic_notice = Notice::info("Move cancelled.");
                 ctx.request_repaint();
             } else if self.schematic_drag.take().is_some() {
@@ -3563,10 +4252,20 @@ impl StudioApp {
             } else if self.mode == StudioMode::Board && self.state.placement_preview().is_some() {
                 self.state.cancel_placement();
                 ctx.request_repaint();
+            } else if self.mode == StudioMode::Board && self.state.is_dragging() {
+                self.state.cancel_drag();
+                self.state.set_status("Drag cancelled.", NoticeKind::Info);
+                ctx.request_repaint();
+            } else if self.mode == StudioMode::Board && self.board_box_select.take().is_some() {
+                self.state.set_status("Rectangle selection cancelled.", NoticeKind::Info);
+                ctx.request_repaint();
             } else if self.mode == StudioMode::Board
                 && self.state.editor().pending_start().is_some()
             {
                 self.state.cancel_route();
+                ctx.request_repaint();
+            } else if self.mode == StudioMode::Board && self.state.measurement_start().is_some() {
+                self.state.clear_measurement();
                 ctx.request_repaint();
             } else if self.mode == StudioMode::Board && self.state.selection().is_some() {
                 self.state.clear_selection();
@@ -3582,6 +4281,8 @@ impl StudioApp {
                         SchematicTool::Wire
                             | SchematicTool::Bus
                             | SchematicTool::Line
+                            | SchematicTool::RuleArea
+                            | SchematicTool::DirectiveLabel
                             | SchematicTool::Rectangle
                             | SchematicTool::Circle
                             | SchematicTool::Arc
@@ -3783,8 +4484,9 @@ impl StudioApp {
             .or_else(|| document.selected_component().map(|c| c.placement.position))
             .unwrap_or_default();
         self.schematic_move_from = Some(origin);
+        self.schematic_move_connected = drag;
         self.schematic_notice = Notice::info(if drag {
-            "Drag: click the destination point to move the selection."
+            "Drag: click the destination point to move the selection and keep wires attached."
         } else {
             "Move: click the destination point to move the selection."
         });
@@ -3898,6 +4600,7 @@ impl StudioApp {
         self.schematic_property_component = None;
         self.schematic_property_label = None;
         self.schematic_property_graphic = None;
+        self.schematic_property_directive = None;
         self.schematic_reference_input.clear();
         self.schematic_value_input.clear();
         self.schematic_footprint_input.clear();
@@ -3905,6 +4608,8 @@ impl StudioApp {
         self.schematic_new_field_name.clear();
         self.schematic_new_field_value.clear();
         self.schematic_graphic_text_input.clear();
+        self.schematic_directive_net_class_input.clear();
+        self.schematic_directive_component_class_input.clear();
         self.schematic_add_field_active = false;
         self.schematic_field_style_target = None;
     }
@@ -3944,10 +4649,16 @@ impl StudioApp {
                 _ => None,
             })
         });
+        let selected_directive = self.schematic.as_ref().and_then(|document| {
+            document.selected_directive_label().map(|label| {
+                (label.id, label.net_class().to_string(), label.component_class().to_string())
+            })
+        });
         match fields {
             Some((id, reference, value, footprint, custom)) => {
                 self.schematic_property_label = None;
                 self.schematic_property_graphic = None;
+                self.schematic_property_directive = None;
                 if self.schematic_property_component != Some(id) {
                     self.schematic_property_component = Some(id);
                     self.schematic_reference_input = reference;
@@ -3974,7 +4685,10 @@ impl StudioApp {
                     }
                     self.schematic_property_label = Some(id);
                     self.schematic_property_graphic = None;
+                    self.schematic_property_directive = None;
                     self.schematic_graphic_text_input.clear();
+                    self.schematic_directive_net_class_input.clear();
+                    self.schematic_directive_component_class_input.clear();
                 }
                 None => match selected_graphic {
                     Some((id, text)) => {
@@ -3986,19 +4700,39 @@ impl StudioApp {
                             self.schematic_property_component = None;
                         }
                         self.schematic_property_label = None;
+                        self.schematic_property_directive = None;
                         if self.schematic_property_graphic != Some(id) {
                             self.schematic_graphic_text_input = text;
                         }
                         self.schematic_property_graphic = Some(id);
                     }
-                    None => {
-                        if self.schematic_property_component.is_some()
-                            || self.schematic_property_label.is_some()
-                            || self.schematic_property_graphic.is_some()
-                        {
-                            self.clear_schematic_property_editor();
+                    None => match selected_directive {
+                        Some((id, net_class, component_class)) => {
+                            if self.schematic_property_component.is_some() {
+                                self.schematic_reference_input.clear();
+                                self.schematic_value_input.clear();
+                                self.schematic_footprint_input.clear();
+                                self.schematic_custom_fields.clear();
+                                self.schematic_property_component = None;
+                            }
+                            self.schematic_property_label = None;
+                            self.schematic_property_graphic = None;
+                            if self.schematic_property_directive != Some(id) {
+                                self.schematic_directive_net_class_input = net_class;
+                                self.schematic_directive_component_class_input = component_class;
+                            }
+                            self.schematic_property_directive = Some(id);
                         }
-                    }
+                        None => {
+                            if self.schematic_property_component.is_some()
+                                || self.schematic_property_label.is_some()
+                                || self.schematic_property_graphic.is_some()
+                                || self.schematic_property_directive.is_some()
+                            {
+                                self.clear_schematic_property_editor();
+                            }
+                        }
+                    },
                 },
             },
         }
@@ -4120,6 +4854,12 @@ impl StudioApp {
             SchematicTool::Text => {
                 Notice::info("Text tool: edit the text in Properties, then click to place it.")
             }
+            SchematicTool::DirectiveLabel => Notice::info(
+                "Directive label tool: click a wire, rule-area border or pin; edit classes in Properties.",
+            ),
+            SchematicTool::RuleArea => Notice::info(
+                "Rule area tool: click at least three points; double-click or press Enter to close the area.",
+            ),
             SchematicTool::Junction => Notice::info("Junction tool: click to place a junction."),
             SchematicTool::NoConnect => Notice::info(
                 "No-connect tool: click to place a flag; click an existing flag to remove it.",
@@ -4143,21 +4883,32 @@ impl StudioApp {
         let (kind, label, result) = match tool {
             SchematicTool::Bus => ("bus", "Bus", document.finish_bus()),
             SchematicTool::Line => ("line", "Line", document.finish_line()),
+            SchematicTool::RuleArea => ("rule area", "Rule area", document.finish_rule_area()),
             _ => ("wire", "Wire", document.finish_wire()),
         };
         match result {
             Ok(0) => {
-                self.schematic_notice =
-                    Notice::info(format!("{label} start discarded; no object was added."))
-            }
-            Ok(segments) => {
-                self.clear_schematic_property_editor();
-                let message = if tool == SchematicTool::Line {
-                    "Added sheet line in one edit. Click to start another line.".to_string()
+                self.schematic_notice = Notice::info(if tool == SchematicTool::RuleArea {
+                    "Rule area discarded; at least three points are needed.".to_string()
                 } else {
-                    format!(
-                        "Added {segments} {kind} segment(s) in one edit. Click to start another {kind}."
-                    )
+                    format!("{label} start discarded; no object was added.")
+                })
+            }
+            Ok(count) => {
+                if tool == SchematicTool::RuleArea {
+                    self.schematic_erc = None;
+                }
+                self.clear_schematic_property_editor();
+                let message = match tool {
+                    SchematicTool::Line => {
+                        "Added sheet line in one edit. Click to start another line.".to_string()
+                    }
+                    SchematicTool::RuleArea => {
+                        "Added rule area in one edit. Click to draw another.".to_string()
+                    }
+                    _ => format!(
+                        "Added {count} {kind} segment(s) in one edit. Click to start another {kind}."
+                    ),
                 };
                 self.schematic_notice = Notice::info(message);
             }
@@ -4210,6 +4961,10 @@ impl StudioApp {
                 Ok(_) => Notice::info("Text note placed."),
                 Err(error) => Notice::error(error.to_string()),
             },
+            SchematicTool::DirectiveLabel => match document.place_directive_label(point) {
+                Ok(_) => Notice::info("Directive label placed. Edit its classes in Properties."),
+                Err(error) => Notice::error(error.to_string()),
+            },
             SchematicTool::BusEntry => match document
                 .place_bus_entry(point, Point::new(BUS_ENTRY_SIZE, BUS_ENTRY_SIZE))
             {
@@ -4240,7 +4995,8 @@ impl StudioApp {
             | SchematicTool::Line
             | SchematicTool::Rectangle
             | SchematicTool::Circle
-            | SchematicTool::Arc => return,
+            | SchematicTool::Arc
+            | SchematicTool::RuleArea => return,
         };
         self.schematic_erc = None;
         self.sync_schematic_property_editor();
@@ -4363,7 +5119,17 @@ impl StudioApp {
             self.schematic_notice = Notice::error("No schematic is open.");
             return;
         };
-        let base = schematic::run_connectivity_erc(document.data());
+        let net_classes = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project.as_ref())
+            .map(kicad_parser::ProjectFile::netclass_names)
+            .unwrap_or_default();
+        let base = if net_classes.is_empty() {
+            schematic::run_connectivity_erc(document.data())
+        } else {
+            schematic::run_connectivity_erc_with_netclasses(document.data(), &net_classes)
+        };
         let result = schematic::apply_erc_severity_overrides(base, &self.erc_severity_overrides);
         let errors = result
             .violations
@@ -4653,6 +5419,20 @@ impl StudioApp {
         };
     }
 
+    fn drag_schematic_selection(&mut self, delta: Point) {
+        self.schematic_drag = None;
+        let result = self.schematic.as_mut().map(|document| document.drag_selected(delta));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info(format!(
+                "Dragged the selection by {:.2}, {:.2} mm and kept connected wires attached.",
+                delta.x, delta.y
+            )),
+            Some(Ok(false)) => Notice::info("The selection did not move."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
     fn rotate_schematic_selection(&mut self, clockwise: bool) {
         self.schematic_drag = None;
         let result = self.schematic.as_mut().map(|document| {
@@ -4745,13 +5525,73 @@ impl StudioApp {
                 ui.close();
             }
             ui.separator();
-            let has_selection = self.state.selection().is_some();
+            let has_selection = self.state.selection_count() > 0;
+            let has_clipboard = !self.state.editor().clipboard().is_empty();
+            if ui.button("Select All").clicked() {
+                self.state.select_all();
+                ui.close();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Copy")).clicked() {
+                self.state.copy_selection();
+                ui.close();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Cut")).clicked() {
+                self.state.cut_selection();
+                ui.close();
+            }
+            if ui.add_enabled(has_clipboard, egui::Button::new("Paste")).clicked() {
+                self.state.paste_clipboard();
+                ui.close();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Duplicate")).clicked() {
+                self.state.duplicate_selection();
+                ui.close();
+            }
             if ui.add_enabled(has_selection, egui::Button::new("Delete")).clicked() {
                 self.state.delete_selection();
                 ui.close();
             }
             if ui.add_enabled(has_selection, egui::Button::new("Clear Selection")).clicked() {
                 self.state.clear_selection();
+                ui.close();
+            }
+            ui.separator();
+            let can_arrange = self.state.selection_count() >= 2;
+            ui.add_enabled_ui(can_arrange, |ui| {
+                ui.menu_button("Align", |ui| {
+                    let actions = [
+                        ("Left", BoardAlign::Left),
+                        ("Horizontal centre", BoardAlign::HorizontalCenter),
+                        ("Right", BoardAlign::Right),
+                        ("Top", BoardAlign::Top),
+                        ("Vertical centre", BoardAlign::VerticalCenter),
+                        ("Bottom", BoardAlign::Bottom),
+                    ];
+                    for (label, alignment) in actions {
+                        if ui.button(label).clicked() {
+                            self.state.align_selection(alignment);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Distribute", |ui| {
+                    if ui.button("Horizontally").clicked() {
+                        self.state.distribute_selection(BoardDistribute::Horizontal);
+                        ui.close();
+                    }
+                    if ui.button("Vertically").clicked() {
+                        self.state.distribute_selection(BoardDistribute::Vertical);
+                        ui.close();
+                    }
+                });
+            });
+            ui.separator();
+            let track_selected = matches!(self.state.selection(), Some(BoardSelection::Track(_)));
+            if ui
+                .add_enabled(track_selected, egui::Button::new("Delete and Reroute Track"))
+                .clicked()
+            {
+                self.state.reroute_selected_track();
                 ui.close();
             }
         });
@@ -4797,8 +5637,33 @@ impl StudioApp {
                 self.state.run_drc_checks();
                 ui.close();
             }
+            let query = self.board_drc_query.clone();
+            let errors_only = self.board_drc_errors_only;
+            if ui.button("Next DRC Violation").clicked() {
+                self.state.step_drc_violation(true, &query, errors_only);
+                ui.close();
+            }
+            if ui.button("Previous DRC Violation").clicked() {
+                self.state.step_drc_violation(false, &query, errors_only);
+                ui.close();
+            }
         });
         ui.menu_button("Tools", |ui| {
+            let mut rect = self.board_rect_select;
+            if ui.checkbox(&mut rect, "Rectangle Select").changed() {
+                self.board_rect_select = rect;
+                self.state.set_tool(StudioTool::Inspect);
+            }
+            if ui.button("Measure").clicked() {
+                self.state.set_view(ViewMode::TwoD);
+                self.state.set_tool(StudioTool::Measure);
+                ui.close();
+            }
+            if ui.button("Switch Route Layer (V)").clicked() {
+                self.state.switch_route_layer();
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Switch to Schematic Editor").clicked() {
                 self.mode = StudioMode::Schematic;
                 self.launch_editor();
@@ -4936,6 +5801,9 @@ impl StudioApp {
         }
         match command {
             SchematicMenuCommand::ShowHiddenFields => self.show_hidden_fields,
+            SchematicMenuCommand::ShowDirectiveLabels => {
+                self.schematic.as_ref().is_none_or(SchematicDocument::show_directive_labels)
+            }
             SchematicMenuCommand::ShowErcErrors => self.show_erc_errors,
             SchematicMenuCommand::ShowErcWarnings => self.show_erc_warnings,
             SchematicMenuCommand::ShowErcExclusions => self.show_erc_exclusions,
@@ -5139,6 +6007,36 @@ impl StudioApp {
                                         )
                                     }
                                 }),
+                            SchematicSelection::DirectiveLabel(id) => document
+                                .active_sheet()?
+                                .directive_labels
+                                .iter()
+                                .find(|label| label.id == id)
+                                .map(|label| {
+                                    format!(
+                                        "Directive label {:.2}, {:.2} net class: {} component class: {}",
+                                        label.position.x,
+                                        label.position.y,
+                                        label.net_class(),
+                                        label.component_class()
+                                    )
+                                }),
+                            SchematicSelection::RuleArea(id) => document
+                                .active_sheet()?
+                                .rule_areas
+                                .iter()
+                                .find(|area| area.id == id)
+                                .map(|area| {
+                                    format!(
+                                        "Rule area {} point(s): {}",
+                                        area.points.len(),
+                                        area.points
+                                            .iter()
+                                            .map(|point| format!("{:.2}, {:.2}", point.x, point.y))
+                                            .collect::<Vec<_>>()
+                                            .join(" -> ")
+                                    )
+                                }),
                         }
                     },
                 );
@@ -5200,6 +6098,20 @@ impl StudioApp {
                     "Hiding hidden symbol fields."
                 });
                 self.persist_project_display_settings();
+            }
+            SchematicMenuCommand::ShowDirectiveLabels => {
+                let shown = self
+                    .schematic
+                    .as_ref()
+                    .is_none_or(|document| !document.show_directive_labels());
+                if let Some(document) = self.schematic.as_mut() {
+                    document.set_show_directive_labels(shown);
+                }
+                self.schematic_notice = Notice::info(if shown {
+                    "Showing directive labels."
+                } else {
+                    "Hiding directive labels."
+                });
             }
             SchematicMenuCommand::ShowErcErrors => {
                 self.show_erc_errors = !self.show_erc_errors;
@@ -5499,11 +6411,29 @@ impl StudioApp {
                         }
                         if ui
                             .selectable_label(self.state.tool() == StudioTool::Route, "Route")
-                            .on_hover_text("Click a start point, then a destination")
+                            .on_hover_text("Click a start point, move to preview, click to commit")
                             .clicked()
                         {
                             self.state.set_view(ViewMode::TwoD);
                             self.state.set_tool(StudioTool::Route);
+                        }
+                        if ui
+                            .selectable_label(self.state.tool() == StudioTool::Measure, "Measure")
+                            .on_hover_text("Click two points to measure their distance")
+                            .clicked()
+                        {
+                            self.state.set_view(ViewMode::TwoD);
+                            self.state.set_tool(StudioTool::Measure);
+                        }
+                        let mut rect = self.board_rect_select;
+                        if ui
+                            .selectable_label(rect, "Rect")
+                            .on_hover_text("Drag a rectangle to select enclosed objects")
+                            .clicked()
+                        {
+                            rect = !rect;
+                            self.board_rect_select = rect;
+                            self.state.set_tool(StudioTool::Inspect);
                         }
                         ui.separator();
                         if ui.selectable_label(self.state.view() == ViewMode::TwoD, "2D").clicked()
@@ -5626,6 +6556,8 @@ impl StudioApp {
             | SchematicAction::PlaceNoConnectFlags
             | SchematicAction::PlaceNetLabels
             | SchematicAction::PlaceGlobalLabels
+            | SchematicAction::PlaceDirectiveLabels
+            | SchematicAction::DrawRuleAreas
             | SchematicAction::RectangleSelection
             | SchematicAction::Properties
             | SchematicAction::ToggleUnits
@@ -5716,6 +6648,8 @@ impl StudioApp {
             }
             SchematicAction::ShowHiddenPins => self.show_hidden_pins,
             SchematicAction::InteractiveDeleteTool => self.schematic_interactive_delete,
+            SchematicAction::PlaceDirectiveLabels => tool == SchematicTool::DirectiveLabel,
+            SchematicAction::DrawRuleAreas => tool == SchematicTool::RuleArea,
             _ => false,
         }
     }
@@ -5891,6 +6825,10 @@ impl StudioApp {
                 self.set_schematic_tool(SchematicTool::BusEntry)
             }
             SchematicAction::DrawText => self.set_schematic_tool(SchematicTool::Text),
+            SchematicAction::PlaceDirectiveLabels => {
+                self.set_schematic_tool(SchematicTool::DirectiveLabel)
+            }
+            SchematicAction::DrawRuleAreas => self.set_schematic_tool(SchematicTool::RuleArea),
             SchematicAction::PlaceJunctions => self.set_schematic_tool(SchematicTool::Junction),
             SchematicAction::PlaceNoConnectFlags => {
                 self.set_schematic_tool(SchematicTool::NoConnect)
@@ -5978,7 +6916,10 @@ impl StudioApp {
                 if self.schematic.as_ref().is_some_and(|d| {
                     matches!(
                         d.tool(),
-                        SchematicTool::Wire | SchematicTool::Bus | SchematicTool::Line
+                        SchematicTool::Wire
+                            | SchematicTool::Bus
+                            | SchematicTool::Line
+                            | SchematicTool::RuleArea
                     ) && !d.pending_points().is_empty()
                 }) {
                     self.finish_schematic_wire();
@@ -6005,6 +6946,7 @@ impl StudioApp {
                 self.schematic_interactive_delete = !self.schematic_interactive_delete;
                 if self.schematic_interactive_delete {
                     self.schematic_move_from = None;
+                    self.schematic_move_connected = false;
                     self.schematic_drag = None;
                     self.schematic_box_select = None;
                     self.pending_symbol = None;
@@ -6534,11 +7476,30 @@ impl StudioApp {
                         }
                         if ui
                             .selectable_label(self.state.tool() == StudioTool::Route, "Rt")
-                            .on_hover_text("Route tool: click a start point, then a destination.")
+                            .on_hover_text(
+                                "Route tool: click a start, move to preview, click to commit.",
+                            )
                             .clicked()
                         {
                             self.state.set_view(ViewMode::TwoD);
                             self.state.set_tool(StudioTool::Route);
+                        }
+                        if ui
+                            .selectable_label(self.state.tool() == StudioTool::Measure, "Ms")
+                            .on_hover_text("Measure tool: click two points.")
+                            .clicked()
+                        {
+                            self.state.set_view(ViewMode::TwoD);
+                            self.state.set_tool(StudioTool::Measure);
+                        }
+                        let rect = self.board_rect_select;
+                        if ui
+                            .selectable_label(rect, "Box")
+                            .on_hover_text("Rectangle selection mode.")
+                            .clicked()
+                        {
+                            self.board_rect_select = !self.board_rect_select;
+                            self.state.set_tool(StudioTool::Inspect);
                         }
                         ui.separator();
                         if ui.button("Fit").on_hover_text("Fit board").clicked() {
@@ -6784,6 +7745,8 @@ impl StudioApp {
                 self.schematic_sheet_graphic_properties(ui)
             }
             Some(SchematicSelection::Label(_)) => self.schematic_label_properties(ui),
+            Some(SchematicSelection::DirectiveLabel(_)) => self.schematic_directive_properties(ui),
+            Some(SchematicSelection::RuleArea(_)) => self.schematic_rule_area_properties(ui),
             Some(SchematicSelection::Junction(id)) => {
                 let point = self.schematic.as_ref().and_then(|document| {
                     document
@@ -6807,6 +7770,143 @@ impl StudioApp {
                 self.schematic_point_properties(ui, "No-Connect Flag", point);
             }
         }
+    }
+
+    fn schematic_directive_properties(&mut self, ui: &mut egui::Ui) {
+        let label = self
+            .schematic
+            .as_ref()
+            .and_then(|document| document.selected_directive_label().cloned());
+        property_caption(ui, "Directive Label");
+        let focused = self.focus_property_field.take();
+        let _ = property_category_header(
+            ui,
+            "Basic Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+        if !self.schematic_property_collapsed.contains("Basic Properties") {
+            let Some(label) = label else {
+                return;
+            };
+            property_static_row(
+                ui,
+                "Position X",
+                &format_property_length(self.units, label.position.x),
+            );
+            property_static_row(
+                ui,
+                "Position Y",
+                &format_property_length(self.units, label.position.y),
+            );
+            let net_response = property_text_row(
+                ui,
+                "Net Class",
+                &mut self.schematic_directive_net_class_input,
+                focused == Some("DirectiveNetClass"),
+            );
+            let component_response = property_text_row(
+                ui,
+                "Component Class",
+                &mut self.schematic_directive_component_class_input,
+                focused == Some("DirectiveComponentClass"),
+            );
+            let commit = net_response.lost_focus() || component_response.lost_focus();
+            if commit {
+                let net = self.schematic_directive_net_class_input.clone();
+                let component = self.schematic_directive_component_class_input.clone();
+                let result = self.schematic.as_mut().map(|document| {
+                    document.set_selected_directive_classes(Some(&net), Some(&component))
+                });
+                self.schematic_notice = match result {
+                    Some(Ok(true)) => {
+                        self.schematic_directive_net_class_input = net.trim().to_string();
+                        self.schematic_directive_component_class_input =
+                            component.trim().to_string();
+                        self.schematic_erc = None;
+                        Notice::info("Updated directive label classes.")
+                    }
+                    Some(Ok(false)) => Notice::info("Directive label classes unchanged."),
+                    Some(Err(error)) => Notice::error(error.to_string()),
+                    None => Notice::error("No schematic is open."),
+                };
+            }
+            if !label.fields.is_empty() {
+                property_static_row(ui, "Fields", &label.fields.len().to_string());
+            }
+        }
+        let _ = property_category_header(
+            ui,
+            "Custom Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+    }
+
+    fn schematic_rule_area_properties(&mut self, ui: &mut egui::Ui) {
+        let area =
+            self.schematic.as_ref().and_then(|document| document.selected_rule_area().cloned());
+        property_caption(ui, "Rule Area");
+        let _ = property_category_header(
+            ui,
+            "Basic Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
+        if !self.schematic_property_collapsed.contains("Basic Properties") {
+            let Some(area) = area else {
+                return;
+            };
+            property_static_row(ui, "Points", &area.points.len().to_string());
+            let mut width = area.width;
+            let width_changed = ui
+                .horizontal(|ui| {
+                    ui.label("Stroke Width");
+                    ui.add(
+                        egui::DragValue::new(&mut width)
+                            .speed(0.05)
+                            .range(0.0..=10.0)
+                            .suffix(" mm"),
+                    )
+                    .changed()
+                })
+                .inner;
+            let mut exclude_from_sim = area.exclude_from_sim;
+            let mut in_bom = area.in_bom;
+            let mut on_board = area.on_board;
+            let mut dnp = area.dnp;
+            let exclude_changed =
+                ui.checkbox(&mut exclude_from_sim, "Exclude from simulation").changed();
+            let bom_changed = ui.checkbox(&mut in_bom, "Include in bill of materials").changed();
+            let board_changed = ui.checkbox(&mut on_board, "Include on board").changed();
+            let dnp_changed = ui.checkbox(&mut dnp, "Do not populate").changed();
+            if width_changed || exclude_changed || bom_changed || board_changed || dnp_changed {
+                let result = self.schematic.as_mut().map(|document| {
+                    document.set_selected_rule_area_attributes(
+                        exclude_changed.then_some(exclude_from_sim),
+                        bom_changed.then_some(in_bom),
+                        board_changed.then_some(on_board),
+                        dnp_changed.then_some(dnp),
+                        width_changed.then_some(width),
+                    )
+                });
+                self.schematic_notice = match result {
+                    Some(Ok(true)) => {
+                        self.schematic_erc = None;
+                        Notice::info("Updated rule area attributes.")
+                    }
+                    Some(Ok(false)) => Notice::info("Rule area attributes unchanged."),
+                    Some(Err(error)) => Notice::error(error.to_string()),
+                    None => Notice::error("No schematic is open."),
+                };
+            }
+        }
+        let _ = property_category_header(
+            ui,
+            "Custom Properties",
+            &mut self.schematic_property_collapsed,
+            None,
+        );
     }
 
     fn schematic_component_properties(&mut self, ui: &mut egui::Ui) {
@@ -7023,10 +8123,37 @@ impl StudioApp {
             if let Some(wire) = wire {
                 let start = wire.points.first().copied().unwrap_or_default();
                 let end = wire.points.last().copied().unwrap_or_default();
-                property_static_row(ui, "Start X", &format_property_length(self.units, start.x));
-                property_static_row(ui, "Start Y", &format_property_length(self.units, start.y));
-                property_static_row(ui, "End X", &format_property_length(self.units, end.x));
-                property_static_row(ui, "End Y", &format_property_length(self.units, end.y));
+                let mut start_x = start.x;
+                let mut start_y = start.y;
+                let mut end_x = end.x;
+                let mut end_y = end.y;
+                let mut changed = false;
+                for (label, value) in [
+                    ("Start X", &mut start_x),
+                    ("Start Y", &mut start_y),
+                    ("End X", &mut end_x),
+                    ("End Y", &mut end_y),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        changed |=
+                            ui.add(egui::DragValue::new(value).speed(0.05).suffix(" mm")).changed();
+                    });
+                }
+                if changed {
+                    let result = self.schematic.as_mut().map(|document| {
+                        document.set_selected_wire_endpoints(
+                            Point::new(start_x, start_y),
+                            Point::new(end_x, end_y),
+                        )
+                    });
+                    self.schematic_notice = match result {
+                        Some(Ok(true)) => Notice::info("Updated the wire endpoints."),
+                        Some(Ok(false)) => Notice::info("Wire endpoints unchanged."),
+                        Some(Err(error)) => Notice::error(error.to_string()),
+                        None => Notice::error("No schematic is open."),
+                    };
+                }
                 let length: f64 = wire
                     .points
                     .windows(2)
@@ -7801,6 +8928,26 @@ impl StudioApp {
             self.schematic_label_tool_properties(ui, active_tool);
             return;
         }
+        if matches!(active_tool, SchematicTool::DirectiveLabel | SchematicTool::RuleArea)
+            && self.schematic.as_ref().is_some_and(|document| document.selection_count() == 0)
+        {
+            property_caption(
+                ui,
+                if active_tool == SchematicTool::RuleArea {
+                    "Rule Area"
+                } else {
+                    "Directive Label"
+                },
+            );
+            ui.label(RichText::new(if active_tool == SchematicTool::RuleArea {
+                "Click three or more points on the canvas, then double-click or press Enter to close the area."
+            } else {
+                "Click the canvas to place a directive label, then edit Net Class and Component Class here."
+            })
+                .weak()
+                .small());
+            return;
+        }
         self.schematic_selection_editor(ui);
         self.schematic_field_style_window(ui.ctx());
     }
@@ -7869,13 +9016,22 @@ impl StudioApp {
                         .set_status("Switch to the 2D view to route tracks.", NoticeKind::Error);
                 }
             }
+            if ui.selectable_label(self.state.tool() == StudioTool::Measure, "Measure").clicked() {
+                if view == ViewMode::TwoD {
+                    self.state.set_tool(StudioTool::Measure);
+                } else {
+                    self.state.set_status("Switch to the 2D view to measure.", NoticeKind::Error);
+                }
+            }
         });
 
         if self.state.tool() == StudioTool::Route {
             ui.label(
-                RichText::new("Click a pad, same-net copper or free point, then a destination.")
-                    .weak()
-                    .small(),
+                RichText::new(
+                    "Click a start, move to preview, click to commit. V switches layer with a via.",
+                )
+                .weak()
+                .small(),
             );
             if view != ViewMode::TwoD {
                 ui.label(
@@ -7944,22 +9100,104 @@ impl StudioApp {
                 }
             });
 
-            if let Some(start) = pending {
-                ui.label(
-                    RichText::new(format!("Start: {:.2}, {:.2} mm", start.x, start.y))
-                        .color(ACCENT),
-                );
-                if ui.button("Cancel route").clicked() {
-                    self.state.cancel_route();
+            ui.horizontal(|ui| {
+                ui.label("Corners");
+                let mut style = self.state.editor().corner_style();
+                egui::ComboBox::from_id_salt("route-corner-style")
+                    .selected_text(match style {
+                        RouteCornerStyle::Sharp => "Sharp",
+                        RouteCornerStyle::Mitre => "Mitre",
+                        RouteCornerStyle::Arc => "Arc",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut style, RouteCornerStyle::Sharp, "Sharp");
+                        ui.selectable_value(&mut style, RouteCornerStyle::Mitre, "Mitre");
+                        ui.selectable_value(&mut style, RouteCornerStyle::Arc, "Arc");
+                    });
+                if style != self.state.editor().corner_style() {
+                    self.state.editor_mut().set_corner_style(style);
                 }
+                if style != RouteCornerStyle::Sharp {
+                    let mut radius = self.state.editor().corner_radius();
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut radius)
+                                .range(0.05..=10.0)
+                                .speed(0.05)
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        self.state.editor_mut().set_corner_radius(radius);
+                    }
+                }
+            });
+            if let Some(start) = pending {
+                let live_layer = self.state.editor().live_route_layer().unwrap_or(layer);
+                ui.label(
+                    RichText::new(format!(
+                        "Start: {:.2}, {:.2} mm · {}",
+                        start.x,
+                        start.y,
+                        layer_label(self.state.design(), live_layer)
+                    ))
+                    .color(ACCENT),
+                );
+                if let Some(preview) = self.state.route_preview() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Preview: {} track(s), {} via(s), {} arc(s)",
+                            preview.tracks.len(),
+                            preview.vias.len(),
+                            preview.arcs.len()
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Switch layer (V)").clicked() {
+                        self.state.switch_route_layer();
+                    }
+                    if ui.button("Cancel route (Esc)").clicked() {
+                        self.state.cancel_route();
+                    }
+                });
             } else {
                 ui.label(RichText::new("No start point set.").weak().small());
             }
             ui.label(
-                RichText::new("Routes commit immediately and run DRC before applying.")
-                    .weak()
-                    .small(),
+                RichText::new(
+                    "Preview does not change the board. Commit runs DRC before applying.",
+                )
+                .weak()
+                .small(),
             );
+        }
+
+        if self.state.tool() == StudioTool::Measure {
+            if let Some(start) = self.state.measurement_start() {
+                let end = self.state.measurement_end().or(self.pointer_mm);
+                let text = match end.and_then(|end| pcb::measure(start, end)) {
+                    Some(distance) => format!("Distance: {distance:.3} mm"),
+                    None => "Click the second point.".to_string(),
+                };
+                ui.label(RichText::new(text).color(ACCENT));
+                if ui.button("Clear measurement (Esc)").clicked() {
+                    self.state.clear_measurement();
+                }
+            } else {
+                ui.label(RichText::new("Click the first measurement point.").weak().small());
+            }
+        }
+
+        let track_selected = matches!(self.state.selection(), Some(BoardSelection::Track(_)));
+        if ui
+            .add_enabled(track_selected, egui::Button::new("Delete and reroute track"))
+            .on_hover_text("Delete the selected track and reroute its endpoints")
+            .clicked()
+        {
+            self.state.reroute_selected_track();
         }
 
         ui.horizontal(|ui| {
@@ -7975,19 +9213,131 @@ impl StudioApp {
         });
     }
 
+    fn sync_board_property_buffers(&mut self) {
+        let primary = self.state.selection();
+        if self.board_property_target == primary {
+            return;
+        }
+        self.board_property_target = primary;
+        if let Some(BoardSelection::Footprint(id)) = primary
+            && let Some(footprint) = self.state.design().footprint_by_id(id)
+        {
+            self.board_reference_input = footprint.reference_designator.clone();
+            self.board_value_input = footprint.value.clone();
+        } else {
+            self.board_reference_input.clear();
+            self.board_value_input.clear();
+        }
+    }
+
     #[allow(dead_code)]
     fn selection_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Selection");
-        let Some(selection) = self.state.selection() else {
+        let mut filter = self.state.selection_filter();
+        ui.horizontal(|ui| {
+            let mut changed = false;
+            changed |= ui.checkbox(&mut filter.footprints, "Footprints").changed();
+            changed |= ui.checkbox(&mut filter.tracks, "Tracks").changed();
+            changed |= ui.checkbox(&mut filter.vias, "Vias").changed();
+            if changed {
+                self.state.set_selection_filter(filter);
+            }
+        });
+        ui.checkbox(&mut self.board_rect_select, "Rectangle select mode");
+        let has_selection = self.state.selection_count() > 0;
+        let has_clipboard = !self.state.editor().clipboard().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Select all").clicked() {
+                self.state.select_all();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Copy")).clicked() {
+                self.state.copy_selection();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Cut")).clicked() {
+                self.state.cut_selection();
+            }
+            if ui.add_enabled(has_clipboard, egui::Button::new("Paste")).clicked() {
+                self.state.paste_clipboard();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Duplicate")).clicked() {
+                self.state.duplicate_selection();
+            }
+        });
+        let count = self.state.selection_count();
+        if count == 0 {
             ui.label(RichText::new("Click a footprint, track or via to select it.").weak().small());
+            ui.label(
+                RichText::new("Shift/Ctrl-click adds to the selection. Drag moves. Rectangle mode drags a box.")
+                    .weak()
+                    .small(),
+            );
             ui.label(RichText::new("Arrow keys move the selection by 0.5 mm.").weak().small());
             return;
+        }
+        if count > 1 {
+            ui.label(RichText::new(format!("{count} objects selected")).strong());
+            let selections: Vec<BoardSelection> = self.state.selections().to_vec();
+            for selection in selections.iter().take(6) {
+                let (title, _) = selection_summary(self.state.design(), *selection);
+                ui.label(RichText::new(format!("· {title}")).weak().small());
+            }
+            if selections.len() > 6 {
+                ui.label(
+                    RichText::new(format!("… and {} more", selections.len() - 6)).weak().small(),
+                );
+            }
+            ui.label(RichText::new("Align").strong().small());
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Left").clicked() {
+                    self.state.align_selection(BoardAlign::Left);
+                }
+                if ui.button("H centre").clicked() {
+                    self.state.align_selection(BoardAlign::HorizontalCenter);
+                }
+                if ui.button("Right").clicked() {
+                    self.state.align_selection(BoardAlign::Right);
+                }
+                if ui.button("Top").clicked() {
+                    self.state.align_selection(BoardAlign::Top);
+                }
+                if ui.button("V centre").clicked() {
+                    self.state.align_selection(BoardAlign::VerticalCenter);
+                }
+                if ui.button("Bottom").clicked() {
+                    self.state.align_selection(BoardAlign::Bottom);
+                }
+            });
+            ui.label(RichText::new("Distribute").strong().small());
+            ui.horizontal(|ui| {
+                if ui.button("Horizontally").clicked() {
+                    self.state.distribute_selection(BoardDistribute::Horizontal);
+                }
+                if ui.button("Vertically").clicked() {
+                    self.state.distribute_selection(BoardDistribute::Vertical);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Delete (Del)").clicked() {
+                    self.state.delete_selection();
+                }
+                if ui.button("Clear").clicked() {
+                    self.state.clear_selection();
+                }
+            });
+            ui.label(RichText::new("Arrow keys move the selection by 0.5 mm.").weak().small());
+            return;
+        }
+        let Some(selection) = self.state.selection() else {
+            return;
         };
+        if matches!(selection, BoardSelection::Footprint(_)) {
+            self.sync_board_property_buffers();
+        }
         let (title, detail) = selection_summary(self.state.design(), selection);
         ui.label(RichText::new(title).strong());
         ui.label(RichText::new(detail).weak().small());
         ui.horizontal(|ui| {
-            if ui.button("Rotate 90° (Ctrl+R)").clicked() {
+            if ui.button("Rotate 90° (R)").clicked() {
                 self.state.rotate_selection(1);
             }
             if ui.button("Flip side (F)").clicked() {
@@ -8003,8 +9353,260 @@ impl StudioApp {
             }
         });
         ui.label(RichText::new("Arrow keys move the selection by 0.5 mm.").weak().small());
-        if let BoardSelection::Footprint(id) = selection {
-            self.pad_net_inspector(ui, id);
+        match selection {
+            BoardSelection::Footprint(id) => {
+                self.footprint_properties(ui, id);
+                self.pad_net_inspector(ui, id);
+            }
+            BoardSelection::Track(id) => self.track_properties(ui, id),
+            BoardSelection::Via(id) => self.via_properties(ui, id),
+        }
+    }
+
+    fn footprint_properties(&mut self, ui: &mut egui::Ui, footprint_id: Uuid) {
+        let Some(footprint) = self.state.design().footprint_by_id(footprint_id) else {
+            return;
+        };
+        let value = footprint.value.clone();
+        let position = footprint.position;
+        let rotation = footprint.rotation;
+        ui.separator();
+        ui.label(RichText::new("Footprint properties").strong());
+        let reference_response = ui.add(
+            egui::TextEdit::singleline(&mut self.board_reference_input)
+                .hint_text("Reference")
+                .desired_width(160.0),
+        );
+        let value_response = ui.add(
+            egui::TextEdit::singleline(&mut self.board_value_input)
+                .hint_text("Value")
+                .desired_width(160.0),
+        );
+        let text_commit = reference_response.lost_focus() || value_response.lost_focus();
+        let mut next_x = position.x;
+        let mut next_y = position.y;
+        let mut next_rotation = rotation;
+        let mut numeric_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("X");
+            numeric_changed |=
+                ui.add(egui::DragValue::new(&mut next_x).speed(0.05).suffix(" mm")).changed();
+            ui.label("Y");
+            numeric_changed |=
+                ui.add(egui::DragValue::new(&mut next_y).speed(0.05).suffix(" mm")).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Rotation");
+            numeric_changed |=
+                ui.add(egui::DragValue::new(&mut next_rotation).speed(0.5).suffix("°")).changed();
+        });
+        let mut update = pcb::FootprintUpdate::default();
+        if text_commit {
+            let reference = self.board_reference_input.trim().to_string();
+            if reference
+                != self
+                    .state
+                    .design()
+                    .footprint_by_id(footprint_id)
+                    .map(|footprint| footprint.reference_designator.clone())
+                    .unwrap_or_default()
+            {
+                update.reference = Some(reference);
+            }
+            if self.board_value_input != value {
+                update.value = Some(self.board_value_input.clone());
+            }
+        }
+        if numeric_changed {
+            if next_x != position.x || next_y != position.y {
+                update.position = Some(Point::new(next_x, next_y));
+            }
+            if next_rotation != rotation {
+                update.rotation = Some(next_rotation);
+            }
+        }
+        if (update.reference.is_some()
+            || update.value.is_some()
+            || update.position.is_some()
+            || update.rotation.is_some())
+            && self.state.update_footprint_properties(footprint_id, update).is_ok()
+        {
+            if let Some(footprint) = self.state.design().footprint_by_id(footprint_id) {
+                self.board_reference_input = footprint.reference_designator.clone();
+                self.board_value_input = footprint.value.clone();
+            }
+        }
+    }
+
+    fn track_properties(&mut self, ui: &mut egui::Ui, track_id: Uuid) {
+        let Some(track) = self.state.design().tracks.iter().find(|track| track.id == track_id)
+        else {
+            return;
+        };
+        let current_layer = track.layer;
+        let current_width = track.width;
+        let current_net = if track.net_id == Uuid::nil() { None } else { Some(track.net_id) };
+        let layers = self.state.design().copper_layer_ids();
+        let nets: Vec<(Uuid, String)> =
+            self.state.design().nets.iter().map(|net| (net.id, net.name.clone())).collect();
+        ui.separator();
+        ui.label(RichText::new("Track properties").strong());
+        let mut width = current_width;
+        let mut width_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Width");
+            width_changed = ui
+                .add(egui::DragValue::new(&mut width).range(0.01..=20.0).speed(0.01).suffix(" mm"))
+                .changed();
+        });
+        let mut layer = current_layer;
+        egui::ComboBox::from_id_salt(("track-layer", track_id))
+            .selected_text(layer_label(self.state.design(), layer))
+            .show_ui(ui, |ui| {
+                for id in &layers {
+                    ui.selectable_value(&mut layer, *id, layer_label(self.state.design(), *id));
+                }
+            });
+        let current_net_text = current_net
+            .and_then(|id| self.state.design().net_name(id).map(str::to_owned))
+            .unwrap_or_else(|| "Unassigned".to_string());
+        let mut net = current_net.filter(|id| nets.iter().any(|(net_id, _)| net_id == id));
+        let current_selection = net;
+        egui::ComboBox::from_id_salt(("track-net", track_id))
+            .selected_text(current_net_text)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut net, None, "Unassigned");
+                for (net_id, name) in &nets {
+                    ui.selectable_value(&mut net, Some(*net_id), name);
+                }
+            });
+        let mut update = pcb::TrackUpdate::default();
+        if width_changed && width != current_width {
+            update.width = Some(width);
+        }
+        if layer != current_layer {
+            update.layer = Some(layer);
+        }
+        if net != current_selection {
+            update.net_id = Some(net.unwrap_or(Uuid::nil()));
+        }
+        if update.width.is_some() || update.layer.is_some() || update.net_id.is_some() {
+            let _ = self.state.update_track_properties(track_id, update);
+        }
+    }
+
+    fn via_properties(&mut self, ui: &mut egui::Ui, via_id: Uuid) {
+        let Some(via) = self.state.design().vias.iter().find(|via| via.id == via_id) else {
+            return;
+        };
+        let layers = self.state.design().copper_layer_ids();
+        let nets: Vec<(Uuid, String)> =
+            self.state.design().nets.iter().map(|net| (net.id, net.name.clone())).collect();
+        let current_net = via.net_id.filter(|id| *id != Uuid::nil());
+        let current_x = via.position.x;
+        let current_y = via.position.y;
+        let current_diameter = via.diameter;
+        let current_drill = via.drill;
+        let current_start = via.layer_start;
+        let current_end = via.layer_end;
+        ui.separator();
+        ui.label(RichText::new("Via properties").strong());
+        let mut x = current_x;
+        let mut y = current_y;
+        let mut diameter = current_diameter;
+        let mut drill = current_drill;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("X");
+            changed |= ui.add(egui::DragValue::new(&mut x).speed(0.05).suffix(" mm")).changed();
+            ui.label("Y");
+            changed |= ui.add(egui::DragValue::new(&mut y).speed(0.05).suffix(" mm")).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Diameter");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut diameter)
+                        .range(0.05..=20.0)
+                        .speed(0.02)
+                        .suffix(" mm"),
+                )
+                .changed();
+            ui.label("Drill");
+            changed |= ui
+                .add(egui::DragValue::new(&mut drill).range(0.01..=19.0).speed(0.02).suffix(" mm"))
+                .changed();
+        });
+        let mut layer_start = current_start;
+        let mut layer_end = current_end;
+        ui.horizontal(|ui| {
+            ui.label("From");
+            egui::ComboBox::from_id_salt(("via-start", via_id))
+                .selected_text(layer_label(self.state.design(), layer_start))
+                .show_ui(ui, |ui| {
+                    for id in &layers {
+                        ui.selectable_value(
+                            &mut layer_start,
+                            *id,
+                            layer_label(self.state.design(), *id),
+                        );
+                    }
+                });
+            ui.label("To");
+            egui::ComboBox::from_id_salt(("via-end", via_id))
+                .selected_text(layer_label(self.state.design(), layer_end))
+                .show_ui(ui, |ui| {
+                    for id in &layers {
+                        ui.selectable_value(
+                            &mut layer_end,
+                            *id,
+                            layer_label(self.state.design(), *id),
+                        );
+                    }
+                });
+        });
+        let current_net_text = current_net
+            .and_then(|id| self.state.design().net_name(id).map(str::to_owned))
+            .unwrap_or_else(|| "Unassigned".to_string());
+        let mut net = current_net.filter(|id| nets.iter().any(|(net_id, _)| net_id == id));
+        let current_selection = net;
+        egui::ComboBox::from_id_salt(("via-net", via_id))
+            .selected_text(current_net_text)
+            .width(160.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut net, None, "Unassigned");
+                for (net_id, name) in &nets {
+                    ui.selectable_value(&mut net, Some(*net_id), name);
+                }
+            });
+        let mut update = pcb::ViaUpdate::default();
+        if x != current_x || y != current_y {
+            update.position = Some(Point::new(x, y));
+        }
+        if diameter != current_diameter {
+            update.diameter = Some(diameter);
+        }
+        if drill != current_drill {
+            update.drill = Some(drill);
+        }
+        if layer_start != current_start {
+            update.layer_start = Some(layer_start);
+        }
+        if layer_end != current_end {
+            update.layer_end = Some(layer_end);
+        }
+        if net != current_selection {
+            update.net_id = Some(net);
+        }
+        if changed
+            || update.position.is_some()
+            || update.diameter.is_some()
+            || update.drill.is_some()
+            || update.layer_start.is_some()
+            || update.layer_end.is_some()
+            || update.net_id.is_some()
+        {
+            let _ = self.state.update_via_properties(via_id, update);
         }
     }
 
@@ -8012,7 +9614,8 @@ impl StudioApp {
         let Some(footprint) = self.state.design().footprint_by_id(footprint_id) else {
             return;
         };
-        let pads: Vec<(usize, String, String, Option<Uuid>, Point)> = footprint
+        type PadRow = (usize, String, String, Option<Uuid>, f64, f64, f64, f64, f64);
+        let pads: Vec<PadRow> = footprint
             .placed_pads()
             .into_iter()
             .enumerate()
@@ -8033,18 +9636,35 @@ impl StudioApp {
                         }
                     })
                     .unwrap_or_default();
-                (index, label, shape, pad.net_id, pad.center)
+                let position = footprint.pad_positions.get(index);
+                let x = position.map(|position| position.x).unwrap_or(0.0);
+                let y = position.map(|position| position.y).unwrap_or(0.0);
+                let width = position.map(|position| position.width).unwrap_or(1.0);
+                let height = position.map(|position| position.height).unwrap_or(1.0);
+                let rotation = position.map(|position| position.rotation).unwrap_or(0.0);
+                (index, label, shape, pad.net_id, x, y, width, height, rotation)
             })
             .collect();
         let declared: Vec<(Uuid, String)> =
             self.state.design().nets.iter().map(|net| (net.id, net.name.clone())).collect();
         ui.separator();
-        ui.label(RichText::new("Pad nets").strong());
+        ui.label(RichText::new("Pads").strong());
         if pads.is_empty() {
             ui.label(RichText::new("This footprint has no pads.").weak().small());
             return;
         }
-        for (index, label, shape, current, center) in pads {
+        for (
+            index,
+            label,
+            shape,
+            current,
+            current_x,
+            current_y,
+            current_w,
+            current_h,
+            current_rot,
+        ) in pads
+        {
             let current_text = match current {
                 Some(id) => declared
                     .iter()
@@ -8054,13 +9674,53 @@ impl StudioApp {
                     .unwrap_or_else(|| short_id(id)),
                 None => "Unassigned".to_string(),
             };
-            ui.label(
-                RichText::new(format!(
-                    "Pad {label} · {shape} · {:.2}, {:.2} mm",
-                    center.x, center.y
-                ))
-                .small(),
-            );
+            ui.label(RichText::new(format!("Pad {label} · {shape}")).small().strong());
+            let mut x = current_x;
+            let mut y = current_y;
+            let mut width = current_w;
+            let mut height = current_h;
+            let mut rotation = current_rot;
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("X").small());
+                changed |=
+                    ui.add(egui::DragValue::new(&mut x).speed(0.05).max_decimals(2)).changed();
+                ui.label(RichText::new("Y").small());
+                changed |=
+                    ui.add(egui::DragValue::new(&mut y).speed(0.05).max_decimals(2)).changed();
+                ui.label(RichText::new("W").small());
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut width)
+                            .range(0.01..=50.0)
+                            .speed(0.02)
+                            .max_decimals(2),
+                    )
+                    .changed();
+                ui.label(RichText::new("H").small());
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut height)
+                            .range(0.01..=50.0)
+                            .speed(0.02)
+                            .max_decimals(2),
+                    )
+                    .changed();
+                ui.label(RichText::new("R").small());
+                changed |=
+                    ui.add(egui::DragValue::new(&mut rotation).speed(0.5).suffix("°")).changed();
+            });
+            if changed {
+                let update = pcb::PadUpdate {
+                    x: Some(x),
+                    y: Some(y),
+                    width: Some(width),
+                    height: Some(height),
+                    rotation: Some(rotation),
+                    ..Default::default()
+                };
+                let _ = self.state.update_pad_properties(footprint_id, index, update);
+            }
             let mut selected = current.filter(|id| declared.iter().any(|(net_id, _)| net_id == id));
             egui::ComboBox::from_id_salt(("pad-net", footprint_id, index))
                 .selected_text(current_text)
@@ -8151,9 +9811,9 @@ impl StudioApp {
         if ui.button("Run DRC").clicked() {
             self.state.run_drc_checks();
         }
-        let report = self.state.report();
-        let errors = report.count(DrcSeverity::Error);
-        let warnings = report.count(DrcSeverity::Warning);
+        let errors = self.state.report().count(DrcSeverity::Error);
+        let warnings = self.state.report().count(DrcSeverity::Warning);
+        let total = self.state.report().violations.len();
         let (label, color) = if errors > 0 {
             (format!("{errors} error(s), {warnings} warning(s)"), ERROR_COLOR)
         } else if warnings > 0 {
@@ -8163,51 +9823,104 @@ impl StudioApp {
         };
         ui.label(RichText::new(label).color(color).strong());
 
-        if report.violations.is_empty() {
+        if total == 0 {
             ui.label(RichText::new("No violations.").weak().small());
             return;
         }
 
-        let mut focus_location = None;
-        for violation in report.violations.iter().take(MAX_LISTED_VIOLATIONS) {
-            let color = match violation.severity {
+        let mut query = self.board_drc_query.clone();
+        let mut errors_only = self.board_drc_errors_only;
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .hint_text("Filter rule or message")
+                    .desired_width(150.0),
+            );
+            ui.checkbox(&mut errors_only, "Errors only");
+        });
+        self.board_drc_query = query.clone();
+        self.board_drc_errors_only = errors_only;
+        let matches = self.state.matching_drc_violations(&query, errors_only);
+        let mut step: Option<bool> = None;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!matches.is_empty(), egui::Button::new("◀ Prev")).clicked() {
+                step = Some(false);
+            }
+            if ui.add_enabled(!matches.is_empty(), egui::Button::new("Next ▶")).clicked() {
+                step = Some(true);
+            }
+            ui.label(RichText::new(format!("{} of {}", matches.len(), total)).weak().small());
+        });
+        if matches.is_empty() {
+            ui.label(RichText::new("No matching violations.").weak().small());
+            return;
+        }
+        let selected = self.state.selected_drc_violation();
+        let listed: Vec<(usize, DrcSeverity, String, String, Option<Point>, bool)> = matches
+            .iter()
+            .take(MAX_LISTED_VIOLATIONS)
+            .filter_map(|index| {
+                let violation = self.state.report().violations.get(*index)?;
+                Some((
+                    *index,
+                    violation.severity,
+                    violation.rule_id.clone(),
+                    violation.message.clone(),
+                    self.state.drc_violation_location(*index),
+                    selected == Some(*index),
+                ))
+            })
+            .collect();
+        let mut focus_index = None;
+        for (index, severity, rule_id, message, location, is_selected) in listed {
+            let color = match severity {
                 DrcSeverity::Error => ERROR_COLOR,
                 DrcSeverity::Warning => WARNING_COLOR,
             };
-            let severity = match violation.severity {
+            let severity = match severity {
                 DrcSeverity::Error => "error",
                 DrcSeverity::Warning => "warning",
             };
-            ui.label(
-                RichText::new(format!("{severity} · {}", violation.rule_id))
-                    .color(color)
-                    .small()
-                    .strong(),
-            );
-            ui.label(RichText::new(&violation.message).small());
-            if let Some(location) = violation.location {
-                if ui
+            let marker = if is_selected { "▶" } else { "·" };
+            if ui
+                .selectable_label(
+                    is_selected,
+                    RichText::new(format!("{marker} {} · {}", index + 1, rule_id))
+                        .color(color)
+                        .small()
+                        .strong(),
+                )
+                .on_hover_text("Focus this violation")
+                .clicked()
+            {
+                focus_index = Some(index);
+            }
+            ui.label(RichText::new(format!("{message}\n{severity}")).small().weak());
+            if let Some(location) = location
+                && ui
                     .small_button(format!("Go to {:.2}, {:.2} mm", location.x, location.y))
                     .on_hover_text("Centre the PCB canvas on this violation")
                     .clicked()
-                {
-                    focus_location = Some(location);
-                }
+            {
+                focus_index = Some(index);
             }
             ui.add_space(4.0);
         }
-        if report.violations.len() > MAX_LISTED_VIOLATIONS {
+        if matches.len() > MAX_LISTED_VIOLATIONS {
             ui.label(
                 RichText::new(format!(
                     "… and {} more violation(s)",
-                    report.violations.len() - MAX_LISTED_VIOLATIONS
+                    matches.len() - MAX_LISTED_VIOLATIONS
                 ))
                 .weak()
                 .small(),
             );
         }
-        if let Some(location) = focus_location {
-            self.state.focus_board_point(location);
+        if let Some(forward) = step {
+            self.state.step_drc_violation(forward, &query, errors_only);
+        }
+        if let Some(index) = focus_index {
+            self.state.focus_drc_violation(index);
         }
     }
 
@@ -9147,14 +10860,16 @@ impl StudioApp {
         }
         let graphics = view.graphics;
         let text = view.text;
-        let graphic_filter_changed = self
-            .schematic
-            .as_ref()
-            .is_some_and(|document| document.graphic_selection_filter() != (graphics, text));
+        let rule_areas = view.rule_areas;
+        let graphic_filter_changed = self.schematic.as_ref().is_some_and(|document| {
+            document.graphic_selection_filter() != (graphics, text)
+                || document.rule_area_selection_filter() != rule_areas
+        });
         if changed || filter != original_filter || graphic_filter_changed {
             if let Some(document) = self.schematic.as_mut() {
                 document.set_selection_filter(filter);
                 document.set_graphic_selection_filter(graphics, text);
+                document.set_rule_area_selection_filter(rule_areas);
             }
             self.schematic_notice = Notice::info("Updated the schematic selection filter.");
         }
@@ -9918,6 +11633,42 @@ impl StudioApp {
                     ]
                 })
                 .unwrap_or_default(),
+            SchematicSelection::DirectiveLabel(id) => document
+                .active_sheet()
+                .and_then(|sheet| sheet.directive_labels.iter().find(|label| label.id == id))
+                .map(|label| {
+                    vec![
+                        ("Item", "Directive Label".to_string()),
+                        (
+                            "Position",
+                            format!("{:.2}, {:.2} mm", label.position.x, label.position.y),
+                        ),
+                        ("Net Class", label.net_class().to_string()),
+                        ("Component Class", label.component_class().to_string()),
+                    ]
+                })
+                .unwrap_or_default(),
+            SchematicSelection::RuleArea(id) => document
+                .active_sheet()
+                .and_then(|sheet| sheet.rule_areas.iter().find(|area| area.id == id))
+                .map(|area| {
+                    vec![
+                        ("Item", "Rule Area".to_string()),
+                        ("Points", area.points.len().to_string()),
+                        ("Stroke Width", format!("{:.2} mm", area.width)),
+                        (
+                            "Attributes",
+                            format!(
+                                "sim {} / bom {} / board {} / dnp {}",
+                                if area.exclude_from_sim { "excluded" } else { "included" },
+                                if area.in_bom { "included" } else { "excluded" },
+                                if area.on_board { "included" } else { "excluded" },
+                                if area.dnp { "yes" } else { "no" }
+                            ),
+                        ),
+                    ]
+                })
+                .unwrap_or_default(),
             SchematicSelection::SheetGraphic(id) => document
                 .active_sheet()
                 .and_then(|sheet| sheet.graphics.iter().find(|graphic| graphic.id() == id))
@@ -10088,8 +11839,16 @@ impl StudioApp {
             let size = [available.x, available.y];
             let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
             let placing = self.state.placement_preview().is_some();
-            let cursor = if placing || self.state.tool() == StudioTool::Route {
+            let dragging = self.state.is_dragging();
+            let rect_selecting = self.board_rect_select || self.board_box_select.is_some();
+            let cursor = if placing
+                || self.state.tool() == StudioTool::Route
+                || self.state.tool() == StudioTool::Measure
+                || rect_selecting
+            {
                 egui::CursorIcon::Crosshair
+            } else if dragging {
+                egui::CursorIcon::Grabbing
             } else {
                 egui::CursorIcon::Grab
             };
@@ -10133,21 +11892,6 @@ impl StudioApp {
             if self.grid.visible {
                 draw_board_grid(ui, rect, transform, image_size, self.grid.pitch_mm);
             }
-            draw_drc_markers(ui, rect, transform, image_size, self.state.report());
-            if let Some(selection) = self.state.selection() {
-                draw_selection_overlay(
-                    ui,
-                    rect,
-                    transform,
-                    image_size,
-                    self.state.design(),
-                    selection,
-                );
-            }
-            if let Some(preview) = self.state.placement_preview() {
-                draw_placement_preview(ui, rect, transform, image_size, preview);
-            }
-
             let to_board = |pos: egui::Pos2| -> Option<Point> {
                 let local_x = (pos.x - rect.min.x) as f64 / rect.width().max(1.0) as f64
                     * image_size[0] as f64;
@@ -10156,11 +11900,19 @@ impl StudioApp {
                 let [x, y] = transform.pixel_to_board(local_x, local_y);
                 (x.is_finite() && y.is_finite()).then(|| Point::new(x, y))
             };
+            let tolerance = (6.0 / transform.scale().max(1e-9)).max(0.05);
+
             if let Some(pos) = response.hover_pos().or_else(|| response.interact_pointer_pos()) {
                 if let Some(point) = to_board(pos) {
                     self.pointer_mm = Some(point);
                     if placing && self.state.move_placement(point) {
                         ctx.request_repaint();
+                    } else if self.state.tool() == StudioTool::Route
+                        && self.state.view() == ViewMode::TwoD
+                        && self.state.editor().pending_start().is_some()
+                        && !self.state.is_dragging()
+                    {
+                        let _ = self.state.preview_route_at(point);
                     }
                 }
             }
@@ -10183,7 +11935,65 @@ impl StudioApp {
                     }
                 }
             }
-            if !placing && response.dragged_by(egui::PointerButton::Primary) {
+            if response.drag_started_by(egui::PointerButton::Primary)
+                && self.state.tool() == StudioTool::Inspect
+                && self.state.view() == ViewMode::TwoD
+                && !placing
+            {
+                let start = ui
+                    .input(|input| input.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(point) = start.and_then(to_board) {
+                    let hit = if self.board_rect_select {
+                        false
+                    } else {
+                        self.state.begin_drag_at(point, tolerance)
+                    };
+                    if !hit && self.board_rect_select {
+                        self.board_box_select = Some((point, point));
+                    }
+                }
+            }
+            if self.state.is_dragging() {
+                if let Some(pointer) = response
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                {
+                    if let Some(point) = to_board(pointer) {
+                        let snap = !ui.input(|input| input.modifiers.shift);
+                        self.state.preview_drag(point, snap, MOVE_GRID);
+                    }
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    self.state.commit_drag();
+                    ctx.request_repaint();
+                }
+            }
+            if self.board_box_select.is_some() {
+                if let Some(pointer) = response
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                {
+                    if let Some(point) = to_board(pointer) {
+                        if let Some((_, end)) = self.board_box_select.as_mut() {
+                            *end = point;
+                        }
+                    }
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let Some((start, end)) = self.board_box_select.take() {
+                        let additive =
+                            ui.input(|input| input.modifiers.shift || input.modifiers.command);
+                        self.state.select_in_rect(start, end, additive);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if !placing
+                && !self.state.is_dragging()
+                && self.board_box_select.is_none()
+                && response.dragged_by(egui::PointerButton::Primary)
+            {
                 let delta = response.drag_delta();
                 if delta.length_sq() > 0.0 {
                     let scale_x =
@@ -10207,12 +12017,72 @@ impl StudioApp {
                         && self.state.view() == ViewMode::TwoD
                     {
                         let _ = self.state.route_at(pos);
+                    } else if self.state.tool() == StudioTool::Measure
+                        && self.state.view() == ViewMode::TwoD
+                    {
+                        self.state.measure_click(pos);
                     } else if self.state.view() == ViewMode::TwoD {
-                        let tolerance = (6.0 / transform.scale().max(1e-9)).max(0.05);
-                        self.state.select_at(pos, tolerance);
+                        let additive =
+                            ctx.input(|input| input.modifiers.shift || input.modifiers.command);
+                        if additive {
+                            self.state.select_at_additive(pos, tolerance, true);
+                        } else {
+                            self.state.select_at(pos, tolerance);
+                        }
                     }
                 }
                 ctx.request_repaint();
+            }
+
+            let selected_drc = self.state.selected_drc_violation().and_then(|index| {
+                self.state.drc_violation_location(index).map(|location| (index, location))
+            });
+            draw_drc_markers(ui, rect, transform, image_size, self.state.report(), selected_drc);
+            let selections: Vec<BoardSelection> = self.state.selections().to_vec();
+            for selection in &selections {
+                draw_selection_overlay(
+                    ui,
+                    rect,
+                    transform,
+                    image_size,
+                    self.state.design(),
+                    *selection,
+                    Point::default(),
+                    false,
+                );
+            }
+            if self.state.is_dragging() {
+                let delta = self.state.drag_delta();
+                if delta.x != 0.0 || delta.y != 0.0 {
+                    for selection in &selections {
+                        draw_selection_overlay(
+                            ui,
+                            rect,
+                            transform,
+                            image_size,
+                            self.state.design(),
+                            *selection,
+                            delta,
+                            true,
+                        );
+                    }
+                }
+            }
+            if let Some(preview) = self.state.route_preview() {
+                draw_route_preview(ui, rect, transform, image_size, preview);
+            }
+            if let Some(preview) = self.state.placement_preview() {
+                draw_placement_preview(ui, rect, transform, image_size, preview);
+            }
+            if self.state.tool() == StudioTool::Measure
+                && let Some(start) = self.state.measurement_start()
+            {
+                if let Some(end) = self.state.measurement_end().or(self.pointer_mm) {
+                    draw_measurement_overlay(ui, rect, transform, image_size, start, end);
+                }
+            }
+            if let Some((start, end)) = self.board_box_select {
+                draw_selection_box(ui, rect, transform, image_size, start, end);
             }
         });
     }
@@ -10291,7 +12161,7 @@ impl StudioApp {
                     }
                     if response.drag_stopped_by(egui::PointerButton::Primary) {
                         if let Some(drag) = self.schematic_drag.take() {
-                            self.move_schematic_selection(drag.delta);
+                            self.drag_schematic_selection(drag.delta);
                             ctx.request_repaint();
                         }
                     }
@@ -10435,9 +12305,11 @@ impl StudioApp {
                             .net_at_point(sheet_id, point)
                             .map(|net| (net.id, net.name.clone()))
                     }
-                    SchematicSelection::Bus(_)
+                                        SchematicSelection::Bus(_)
                     | SchematicSelection::BusEntry(_)
-                    | SchematicSelection::SheetGraphic(_) => None,
+                    | SchematicSelection::SheetGraphic(_)
+                    | SchematicSelection::DirectiveLabel(_)
+                    | SchematicSelection::RuleArea(_) => None,
                 }
             });
             let context_net_for_menu = context_net.clone();
@@ -10742,6 +12614,14 @@ impl StudioApp {
                                 ui.painter().line_segment([screen, map(end_point)], thin);
                             }
                         }
+                        SchematicTool::RuleArea => {
+                            if let Some(hover) = hover
+                                && let Ok(end_point) =
+                                    document.resolve_sheet_point(hover, snap_to_grid)
+                            {
+                                ui.painter().line_segment([screen, map(end_point)], thin);
+                            }
+                        }
                         SchematicTool::Rectangle => {
                             if let (Some(origin), Some(hover)) = (pending.first(), hover)
                                 && let Ok(end_point) =
@@ -10859,7 +12739,12 @@ impl StudioApp {
             {
                 if matches!(
                     double_click_tool,
-                    Some(SchematicTool::Wire | SchematicTool::Bus | SchematicTool::Line)
+                    Some(
+                        SchematicTool::Wire
+                            | SchematicTool::Bus
+                            | SchematicTool::Line
+                            | SchematicTool::RuleArea
+                    )
                 ) {
                     self.finish_schematic_wire();
                 } else {
@@ -10959,7 +12844,12 @@ impl StudioApp {
                         } else {
                             Point::new((raw.x / grid).round() * grid, (raw.y / grid).round() * grid)
                         };
-                        self.move_schematic_selection(delta);
+                        let connected = std::mem::take(&mut self.schematic_move_connected);
+                        if connected {
+                            self.drag_schematic_selection(delta);
+                        } else {
+                            self.move_schematic_selection(delta);
+                        }
                         self.schematic_property_component = None;
                         self.sync_schematic_property_editor();
                         refresh_editor = false;
@@ -11005,6 +12895,12 @@ impl StudioApp {
                                         }
                                         Some(SchematicSelection::SheetGraphic(_)) => {
                                             "Selected sheet graphic.".to_string()
+                                        }
+                                        Some(SchematicSelection::DirectiveLabel(_)) => {
+                                            "Selected directive label.".to_string()
+                                        }
+                                        Some(SchematicSelection::RuleArea(_)) => {
+                                            "Selected rule area.".to_string()
                                         }
                                         Some(
                                             SchematicSelection::Junction(_)
@@ -11152,6 +13048,31 @@ impl StudioApp {
                             SchematicTool::Text => {
                                 placement = Some(Point::new(x, y));
                             }
+                            SchematicTool::RuleArea => {
+                                let snap_to_grid = !ui.input(|input| input.modifiers.shift);
+                                let result = document.rule_area_click(Point::new(x, y), snap_to_grid);
+                                self.schematic_notice = match result {
+                                    Ok(WireClick::Started) => document
+                                        .pending_start()
+                                        .map(|start| {
+                                            Notice::info(format!(
+                                                "Rule area start set at {:.2}, {:.2} mm. Click the next point.",
+                                                start.x, start.y
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Notice::error("Rule area start was not set.")
+                                        }),
+                                    Ok(WireClick::Continued) => Notice::info(
+                                        "Rule area point added. Continue, or double-click/Enter to close the area.",
+                                    ),
+                                    Ok(WireClick::Added) => {
+                                        refresh_editor = true;
+                                        Notice::info("Rule area added. Click to draw another.")
+                                    }
+                                    Err(error) => Notice::error(error.to_string()),
+                                };
+                            }
                             SchematicTool::BusEntry => {
                                 placement = Some(Point::new(x, y));
                             }
@@ -11160,6 +13081,7 @@ impl StudioApp {
                             | SchematicTool::LocalLabel
                             | SchematicTool::GlobalLabel
                             | SchematicTool::HierarchicalLabel
+                            | SchematicTool::DirectiveLabel
                             | SchematicTool::PlaceSymbol
                             | SchematicTool::PlacePower => {
                                 placement = Some(Point::new(x, y));
@@ -12610,18 +14532,22 @@ fn draw_drc_markers(
     transform: BoardTransform,
     image: [u32; 2],
     report: &DrcReport,
+    selected: Option<(usize, Point)>,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
+    let to_screen = |point: Point| {
+        let [pixel_x, pixel_y] = transform.board_to_pixel(point.x, point.y);
+        rect.min
+            + egui::vec2(
+                pixel_x as f32 / image[0].max(1) as f32 * rect.width(),
+                pixel_y as f32 / image[1].max(1) as f32 * rect.height(),
+            )
+    };
     for violation in &report.violations {
         let Some(location) = violation.location else {
             continue;
         };
-        let [pixel_x, pixel_y] = transform.board_to_pixel(location.x, location.y);
-        let center = rect.min
-            + egui::vec2(
-                pixel_x as f32 / image[0].max(1) as f32 * rect.width(),
-                pixel_y as f32 / image[1].max(1) as f32 * rect.height(),
-            );
+        let center = to_screen(location);
         let color = match violation.severity {
             DrcSeverity::Error => ERROR_COLOR,
             DrcSeverity::Warning => WARNING_COLOR,
@@ -12632,6 +14558,17 @@ fn draw_drc_markers(
             .line_segment([center - egui::vec2(4.0, 4.0), center + egui::vec2(4.0, 4.0)], stroke);
         painter
             .line_segment([center + egui::vec2(-4.0, 4.0), center + egui::vec2(4.0, -4.0)], stroke);
+    }
+    if let Some((index, location)) = selected {
+        let center = to_screen(location);
+        painter.circle_stroke(center, 12.0, egui::Stroke::new(2.5_f32, ACCENT));
+        painter.text(
+            center + egui::vec2(14.0, -14.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("DRC {}", index + 1),
+            egui::FontId::proportional(12.0),
+            ACCENT,
+        );
     }
 }
 
@@ -13478,6 +15415,41 @@ fn draw_schematic(
             let offset = preview_offset(selection);
             draw_sheet_graphic(&painter, rect.min, &transform, graphic, offset, selected);
         }
+        for area in &root.rule_areas {
+            if !document.show_directive_labels() && area.is_directive_label_only() {
+                continue;
+            }
+            let selection = SchematicSelection::RuleArea(area.id);
+            let selected = selections.contains(&selection);
+            let offset = preview_offset(selection);
+            let mut points: Vec<egui::Pos2> =
+                area.points.iter().map(|point| map_point(*point, offset)).collect();
+            if points.len() >= 3 && points.first() != points.last() {
+                points.push(points[0]);
+            }
+            if points.len() >= 3 && area.fill {
+                painter.add(egui::Shape::convex_polygon(
+                    points[..points.len() - 1].to_vec(),
+                    Color32::from_rgba_unmultiplied(194, 0, 0, 24),
+                    egui::Stroke::NONE,
+                ));
+            }
+            let color = if selected { selection_color } else { Color32::from_rgb(194, 64, 64) };
+            let stroke_width = if area.width > 0.0 {
+                crate::schematic_canvas::mm(&transform, area.width).max(1.0)
+            } else {
+                1.5
+            };
+            let stroke = egui::Stroke::new(stroke_width, color);
+            if points.len() >= 2 {
+                painter.extend(egui::Shape::dashed_line(&points, stroke, 6.0, 4.0));
+            }
+            if selected {
+                for point in &points {
+                    painter.circle_filled(*point, 3.0, selection_color);
+                }
+            }
+        }
         let bus_stroke = egui::Stroke::new(3.0_f32, theme::schematic::BUS);
         for bus in &root.buses {
             let selection = SchematicSelection::Bus(bus.id);
@@ -13566,6 +15538,47 @@ fn draw_schematic(
         }
         let label_font = crate::schematic_canvas::text_size(&transform, SCHEMATIC_TEXT_SIZE_MM);
         let label_offset = crate::schematic_canvas::mm(&transform, 0.635);
+        if document.show_directive_labels() {
+            let directive_color = Color32::from_rgb(0, 150, 150);
+            for label in &root.directive_labels {
+                let selection = SchematicSelection::DirectiveLabel(label.id);
+                let selected = selections.contains(&selection);
+                let offset = preview_offset(selection);
+                let anchor = map_point(label.position, offset);
+                let length = crate::schematic_canvas::mm(&transform, label.length.max(0.0));
+                let end = anchor + egui::vec2(length, 0.0);
+                let color = if selected { selection_color } else { directive_color };
+                painter.line_segment([anchor, end], egui::Stroke::new(1.5_f32, color));
+                let radius = crate::schematic_canvas::mm(&transform, 0.6).max(2.0);
+                painter.circle_stroke(anchor, radius, egui::Stroke::new(1.5_f32, color));
+                if selected {
+                    painter.circle_stroke(
+                        anchor,
+                        radius + 4.0,
+                        egui::Stroke::new(1.0_f32, selection_color),
+                    );
+                }
+                let font = crate::schematic_canvas::text_size(&transform, label.font_size);
+                let mut lines: Vec<String> = Vec::new();
+                if !label.text.is_empty() {
+                    lines.push(label.text.clone());
+                }
+                for field in &label.fields {
+                    if !field.value.trim().is_empty() {
+                        lines.push(format!("{}: {}", field.name, field.value));
+                    }
+                }
+                for (index, text) in lines.iter().enumerate() {
+                    painter.text(
+                        end + egui::vec2(3.0, index as f32 * font.size + 1.0),
+                        egui::Align2::LEFT_TOP,
+                        text,
+                        font.clone(),
+                        color,
+                    );
+                }
+            }
+        }
         for label in &root.labels {
             let mut color = match label.label_type {
                 LabelType::Local => theme::schematic::LABEL_LOCAL,
@@ -14908,6 +16921,243 @@ mod tests {
         assert_eq!(state.board_view().zoom, 2.0);
     }
 
+    #[test]
+    fn live_route_state_previews_layers_and_commits_once() {
+        let mut state = StudioState::new_blank();
+        let _net = state.create_net("SIG").expect("net");
+        state.set_tool(StudioTool::Route);
+        let before = serde_json::to_string(state.design()).expect("serialize");
+        let revision = state.revision();
+        let dirty = state.dirty();
+
+        assert!(state.preview_route_at(Point::new(8.0, 2.0)).is_err());
+        assert!(!state.switch_route_layer());
+        assert_eq!(state.route_at(Point::new(2.0, 2.0)).expect("start"), RouteClick::Started);
+        assert!(state.route_preview().is_none());
+        state.preview_route_at(Point::new(8.0, 2.0)).expect("preview");
+        assert!(!state.route_preview().expect("preview copper").tracks.is_empty());
+        assert_eq!(serde_json::to_string(state.design()).expect("serialize"), before);
+        assert_eq!(state.revision(), revision);
+        assert_eq!(state.dirty(), dirty);
+
+        assert!(state.switch_route_layer());
+        assert_eq!(state.editor().live_route_layer(), Some(1));
+        assert!(!state.route_preview().expect("switched preview").vias.is_empty());
+        assert_eq!(serde_json::to_string(state.design()).expect("serialize"), before);
+        state.preview_route_at(Point::new(8.0, 5.0)).expect("second leg");
+        assert_eq!(serde_json::to_string(state.design()).expect("serialize"), before);
+
+        let click = state.route_at(Point::new(8.0, 5.0)).expect("commit");
+        assert!(
+            matches!(click, RouteClick::Routed { tracks, vias } if tracks > 0 && vias >= 1),
+            "{click:?}"
+        );
+        assert!(!state.design().tracks.is_empty());
+        assert!(!state.design().vias.is_empty());
+        assert_eq!(state.revision(), revision + 1);
+        assert!(state.dirty());
+        assert!(state.undo_edit());
+        assert_eq!(serde_json::to_string(state.design()).expect("serialize"), before);
+    }
+
+    #[test]
+    fn measurement_selection_properties_clipboard_and_arrange_flow_through_state() {
+        let mut state = StudioState::new_demo();
+        state.set_tool(StudioTool::Measure);
+        assert_eq!(state.measure_click(Point::new(0.0, 0.0)), None);
+        assert_eq!(state.measurement_start(), Some(Point::new(0.0, 0.0)));
+        let distance = state.measure_click(Point::new(3.0, 4.0)).expect("distance");
+        assert!((distance - 5.0).abs() < 1e-9);
+        assert_eq!(state.measurement_end(), Some(Point::new(3.0, 4.0)));
+        assert!(state.notice().text.contains("5.000"));
+        state.measure_click(Point::new(1.0, 1.0));
+        assert_eq!(state.measurement_start(), Some(Point::new(1.0, 1.0)));
+        assert_eq!(state.measurement_end(), None);
+        state.clear_measurement();
+        assert_eq!(state.measurement_start(), None);
+
+        let mut blank = StudioState::new_blank();
+        let net = blank.create_net("SIG").expect("net");
+        let footprint = pcb::footprint::Footprint {
+            id: Uuid::from_u128(501),
+            name: "R_0603".into(),
+            reference_designator: "R1".into(),
+            value: "10k".into(),
+            pad_positions: vec![pcb::footprint::PadPosition {
+                number: "1".into(),
+                pad_type: pcb::footprint::PadType::SurfaceMount,
+                width: 0.8,
+                height: 0.5,
+                net_id: Some(net),
+                ..Default::default()
+            }],
+            outline: pcb::footprint::Outline::default(),
+            ..Default::default()
+        };
+        blank.begin_footprint_placement(footprint).expect("placement");
+        assert!(blank.move_placement(Point::new(20.0, 20.0)));
+        let id = blank.commit_placement().expect("place");
+        blank.select_footprint(id);
+        assert_eq!(blank.selection(), Some(BoardSelection::Footprint(id)));
+        assert_eq!(blank.selection_count(), 1);
+
+        let revision = blank.revision();
+        blank
+            .update_footprint_properties(
+                id,
+                pcb::FootprintUpdate { value: Some("22k".into()), ..Default::default() },
+            )
+            .expect("value update");
+        assert_eq!(blank.design().footprint_by_id(id).expect("footprint").value, "22k");
+        assert_eq!(blank.revision(), revision + 1);
+        assert!(blank.undo_edit());
+        assert_eq!(blank.design().footprint_by_id(id).expect("footprint").value, "10k");
+        assert!(blank.redo_edit());
+        assert_eq!(blank.design().footprint_by_id(id).expect("footprint").value, "22k");
+
+        assert_eq!(blank.copy_selection(), 1);
+        let pasted = blank.paste_clipboard_at(Point::new(5.0, 0.0)).expect("paste");
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(blank.design().footprints.len(), 2);
+        let pasted_id = match pasted[0] {
+            BoardSelection::Footprint(id) => id,
+            other => panic!("unexpected pasted selection {other:?}"),
+        };
+        let pasted_footprint = blank.design().footprint_by_id(pasted_id).expect("pasted");
+        assert_ne!(pasted_id, id);
+        assert_ne!(pasted_footprint.reference_designator, "R1");
+        assert_eq!(pasted_footprint.position, Point::new(25.0, 20.0));
+        assert!(blank.undo_edit());
+        assert_eq!(blank.design().footprints.len(), 1);
+        assert!(blank.redo_edit());
+        assert_eq!(blank.design().footprints.len(), 2);
+
+        blank.select_footprint(pasted_id);
+        let duplicated = blank.duplicate_selection_at(Point::new(0.0, 5.0)).expect("duplicate");
+        assert_eq!(duplicated.len(), 1);
+        assert_eq!(blank.design().footprints.len(), 3);
+        assert!(blank.undo_edit());
+        assert_eq!(blank.design().footprints.len(), 2);
+
+        assert_eq!(blank.select_all(), 2);
+        assert!(blank.align_selection(BoardAlign::Left));
+        let bounds: Vec<[f64; 4]> =
+            blank.design().footprints.iter().map(pcb::geometry::footprint_bounds).collect();
+        assert!((bounds[0][0] - bounds[1][0]).abs() < 1e-9);
+        assert!(blank.undo_edit());
+        assert_eq!(blank.select_all(), 2);
+        assert!(!blank.distribute_selection(BoardDistribute::Horizontal));
+        assert_eq!(blank.notice().kind, NoticeKind::Error);
+
+        blank.select_footprint(id);
+        assert!(blank.cut_selection());
+        assert_eq!(blank.design().footprints.len(), 1);
+        assert!(blank.undo_edit());
+        assert_eq!(blank.design().footprints.len(), 2);
+        assert_eq!(blank.selection_filter(), BoardSelectionFilter::default());
+    }
+
+    #[test]
+    fn drc_filters_and_navigation_focus_selected_violations() {
+        let mut state = StudioState::from_design(invalid_design());
+        let all = state.matching_drc_violations("", false);
+        assert!(!all.is_empty());
+        let errors = state.matching_drc_violations("", true);
+        assert!(!errors.is_empty());
+        assert!(state.matching_drc_violations("no-such-rule-xyz", false).is_empty());
+
+        let first = state.step_drc_violation(true, "", false).expect("first violation");
+        assert_eq!(Some(first), state.selected_drc_violation());
+        assert!(state.board_view().center.is_some());
+        assert_eq!(state.view(), ViewMode::TwoD);
+        let second_expected = all[1 % all.len()];
+        let second = state.step_drc_violation(true, "", false).expect("next violation");
+        assert_eq!(second, second_expected);
+        let back = state.step_drc_violation(false, "", false).expect("previous violation");
+        assert_eq!(back, all[0]);
+        assert!(state.focus_drc_violation(all[0]));
+        assert!(!state.focus_drc_violation(9999));
+        assert!(state.drc_violation_location(all[0]).is_some());
+        let query = state.report().violations[all[0]].rule_id.clone();
+        let filtered = state.matching_drc_violations(&query, false);
+        assert!(filtered.contains(&all[0]));
+        state.run_drc_checks();
+        assert_eq!(state.selected_drc_violation(), None);
+        assert_eq!(state.step_drc_violation(true, "no-such-rule-xyz", false), None);
+        assert!(state.notice().text.contains("No matching DRC"));
+    }
+
+    #[test]
+    fn pcb2_board_ui_and_shortcuts_render_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_board();
+        let net = app.state.create_net("SIG").expect("net");
+        let footprint = pcb::footprint::Footprint {
+            id: Uuid::from_u128(601),
+            name: "R_0603".into(),
+            reference_designator: "R1".into(),
+            value: "10k".into(),
+            pad_positions: vec![pcb::footprint::PadPosition {
+                number: "1".into(),
+                pad_type: pcb::footprint::PadType::SurfaceMount,
+                width: 0.8,
+                height: 0.5,
+                net_id: Some(net),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.state.begin_footprint_placement(footprint).expect("placement");
+        assert!(app.state.move_placement(Point::new(20.0, 20.0)));
+        let id = app.state.commit_placement().expect("place");
+        app.state.select_footprint(id);
+        app.state.set_tool(StudioTool::Route);
+        assert_eq!(app.state.route_at(Point::new(2.0, 2.0)).expect("start"), RouteClick::Started);
+        app.state.preview_route_at(Point::new(8.0, 2.0)).expect("preview");
+        press_key(&context, &mut app, egui::Key::V, egui::Modifiers::NONE);
+        assert_eq!(app.state.editor().live_route_layer(), Some(1));
+
+        let before = serde_json::to_string(app.state.design()).expect("serialize");
+        let screen = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let render = |context: &egui::Context, app: &mut StudioApp| {
+            let output = context.run(screen(), |ctx| {
+                app.menu_bar(ctx);
+                app.editor_toolbar(ctx);
+                app.left_panel(ctx);
+                app.board_left_panels(ctx);
+                app.right_panel(ctx);
+                app.status_bar(ctx);
+                app.central_panel(ctx);
+                app.update_window_title(ctx);
+            });
+            assert!(!output.shapes.is_empty());
+        };
+        render(&context, &mut app);
+        assert_eq!(serde_json::to_string(app.state.design()).expect("serialize"), before);
+
+        app.state.set_tool(StudioTool::Measure);
+        app.state.measure_click(Point::new(5.0, 5.0));
+        app.state.measure_click(Point::new(8.0, 9.0));
+        app.board_rect_select = true;
+        app.board_box_select = Some((Point::new(1.0, 1.0), Point::new(10.0, 10.0)));
+        render(&context, &mut app);
+        app.board_box_select = None;
+
+        app.state.set_tool(StudioTool::Inspect);
+        app.state.select_footprint(id);
+        press_key(&context, &mut app, egui::Key::D, egui::Modifiers::COMMAND);
+        assert_eq!(app.state.design().footprints.len(), 2);
+        assert!(app.state.undo_edit());
+        assert_eq!(app.state.design().footprints.len(), 1);
+    }
+
     fn write_mod_footprint(
         directory: &Path,
         file_name: &str,
@@ -15356,6 +17606,141 @@ mod tests {
         assert!(texts.iter().any(|text| text == "Rectangle"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "Stroke Width"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "Filled"), "{texts:?}");
+    }
+
+    #[test]
+    fn directive_labels_and_rule_areas_render_edit_and_run_erc_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        app.run_schematic_action(SchematicAction::PlaceDirectiveLabels);
+        assert!(app.schematic_action_selected(SchematicAction::PlaceDirectiveLabels));
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").tool(),
+            SchematicTool::DirectiveLabel
+        );
+        let directive_id = app
+            .schematic
+            .as_mut()
+            .expect("schematic")
+            .place_directive_label(Point::new(60.96, 20.32))
+            .expect("directive label");
+        {
+            let document = app.schematic.as_mut().expect("schematic");
+            assert!(document.select_directive_label(directive_id));
+            document
+                .set_selected_directive_classes(Some("HV"), Some("POWER"))
+                .expect("directive classes");
+        }
+        app.sync_schematic_property_editor();
+        let texts = rendered_text(&context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.schematic_selection_editor(ui);
+            });
+        }));
+        assert!(texts.iter().any(|text| text == "Directive Label"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Net Class"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Component Class"), "{texts:?}");
+
+        app.run_schematic_action(SchematicAction::DrawRuleAreas);
+        assert!(app.schematic_action_selected(SchematicAction::DrawRuleAreas));
+        assert_eq!(app.schematic.as_ref().expect("schematic").tool(), SchematicTool::RuleArea);
+        let area_id = app
+            .schematic
+            .as_mut()
+            .expect("schematic")
+            .place_rule_area(&[
+                Point::new(55.88, 15.24),
+                Point::new(66.04, 15.24),
+                Point::new(66.04, 25.4),
+                Point::new(55.88, 25.4),
+            ])
+            .expect("rule area");
+        {
+            let document = app.schematic.as_mut().expect("schematic");
+            assert!(document.select_rule_area(area_id));
+            document
+                .set_selected_rule_area_attributes(
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(0.3),
+                )
+                .expect("rule area attributes");
+        }
+        app.sync_schematic_property_editor();
+        let texts = rendered_text(&context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.schematic_selection_editor(ui);
+            });
+        }));
+        assert!(texts.iter().any(|text| text == "Rule Area"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Points"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Stroke Width"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Exclude from simulation"), "{texts:?}");
+
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |context| app.central_panel(context),
+        );
+        assert!(!output.shapes.is_empty(), "directive label and rule area did not paint");
+        assert!(
+            rendered_text(&output).iter().any(|text| text == "Net Class: HV"),
+            "directive field text was not painted"
+        );
+
+        app.run_schematic_menu_command(SchematicMenuCommand::ShowDirectiveLabels, &context);
+        assert!(!app.schematic.as_ref().expect("schematic").show_directive_labels());
+        assert!(!app.schematic_menu_command_selected(SchematicMenuCommand::ShowDirectiveLabels));
+        app.run_schematic_menu_command(SchematicMenuCommand::ShowDirectiveLabels, &context);
+        assert!(app.schematic.as_ref().expect("schematic").show_directive_labels());
+        assert!(app.schematic_menu_command_selected(SchematicMenuCommand::ShowDirectiveLabels));
+
+        app.run_schematic_erc();
+        assert!(
+            app.schematic_erc
+                .as_ref()
+                .expect("erc")
+                .violations
+                .iter()
+                .any(|violation| violation.rule_id == "undefined_netclass"),
+            "expected undefined net class finding"
+        );
+        app.loaded_project = Some(kicad_parser::ProjectBundle {
+            project: Some(
+                kicad_parser::ProjectFile::parse(
+                    r#"{"net_settings":{"classes":[{"name":"Default"},{"name":"HV"}]}}"#,
+                )
+                .expect("project"),
+            ),
+            project_path: None,
+            root_path: PathBuf::new(),
+            board: None,
+            board_path: None,
+            symbol_library_table: None,
+            symbol_library_table_path: None,
+            footprint_library_table: None,
+            footprint_library_table_path: None,
+            schematic: core::project::SchematicData::default(),
+            warnings: Vec::new(),
+        });
+        app.run_schematic_erc();
+        assert!(
+            app.schematic_erc
+                .as_ref()
+                .expect("erc")
+                .violations
+                .iter()
+                .all(|violation| violation.rule_id != "undefined_netclass"),
+            "loaded project defines HV"
+        );
     }
 
     #[test]
@@ -17527,12 +19912,15 @@ mod tests {
 
         press_key(&context, &mut app, egui::Key::M, egui::Modifiers::NONE);
         assert!(app.schematic_move_from.is_some());
+        assert!(!app.schematic_move_connected);
         press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(app.schematic_move_from.is_none());
         press_key(&context, &mut app, egui::Key::G, egui::Modifiers::NONE);
         assert!(app.schematic_move_from.is_some());
+        assert!(app.schematic_move_connected);
         press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(app.schematic_move_from.is_none());
+        assert!(!app.schematic_move_connected);
 
         press_key(
             &context,
@@ -17621,6 +20009,62 @@ mod tests {
             "original={original:?} target={target_point:?} moved={moved:?}"
         );
         assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+    }
+
+    #[test]
+    fn connected_drag_and_wire_property_endpoints_keep_connections() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("wire start");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("wire end");
+        document.finish_wire().expect("finish wire");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        let label_id =
+            document.place_label(Point::new(20.32, 10.16), LabelType::Local, "OUT").expect("label");
+        assert!(document.select_label(label_id));
+        app.schematic = Some(document);
+
+        app.drag_schematic_selection(Point::new(0.0, 2.54));
+        let root = app.schematic.as_ref().expect("schematic").root_sheet().expect("root");
+        let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+        assert!((label.position.y - 12.7).abs() < 1e-6);
+        let wire = root.wires.iter().find(|wire| wire.id == wire_id).expect("wire");
+        assert!(wire.points[0].distance_to(&Point::new(10.16, 10.16)) < 1e-6);
+        assert!(wire.points[1].distance_to(&Point::new(20.32, 12.7)) < 1e-6);
+        assert!(app.schematic_notice.text.contains("kept connected wires attached"));
+        assert!(app.schematic.as_mut().expect("schematic").undo());
+
+        let document = app.schematic.as_mut().expect("schematic");
+        assert_eq!(
+            document.select_at(Point::new(15.24, 10.16), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    app.schematic_wire_properties(ui);
+                });
+            },
+        );
+        assert!(
+            app.schematic
+                .as_mut()
+                .expect("schematic")
+                .set_selected_wire_endpoints(Point::new(10.16, 15.24), Point::new(25.4, 15.24),)
+                .expect("edit endpoints")
+        );
+        let root = app.schematic.as_ref().expect("schematic").root_sheet().expect("root");
+        let wire = root.wires.iter().find(|wire| wire.id == wire_id).expect("wire");
+        assert_eq!(wire.points, vec![Point::new(10.16, 15.24), Point::new(25.4, 15.24)]);
     }
 
     #[test]

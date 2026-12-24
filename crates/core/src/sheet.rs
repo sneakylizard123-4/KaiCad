@@ -21,6 +21,12 @@ pub struct Sheet {
     /// Wire-to-bus entry strokes drawn on this sheet.
     #[serde(default)]
     pub bus_entries: Vec<BusEntry>,
+    /// Directive labels that assign net and component classes.
+    #[serde(default)]
+    pub directive_labels: Vec<DirectiveLabel>,
+    /// Schematic rule areas that scope directives and component attributes.
+    #[serde(default)]
+    pub rule_areas: Vec<RuleArea>,
     /// Non-electrical line, shape and text objects drawn on this sheet.
     #[serde(default)]
     pub graphics: Vec<SheetGraphic>,
@@ -193,6 +199,218 @@ impl BusEntry {
     /// Entry end point in schematic millimetres.
     pub fn end(&self) -> crate::geometry::Point {
         crate::geometry::Point::new(self.position.x + self.size.x, self.position.y + self.size.y)
+    }
+}
+
+/// One property of a directive label, such as `Net Class` or `Component Class`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DirectiveField {
+    /// Property name as stored in the source file.
+    pub name: String,
+    /// Property value.
+    pub value: String,
+    /// Source placement, effects and unknown children retained for export.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+fn default_directive_length() -> f64 {
+    2.54
+}
+
+fn default_directive_shape() -> String {
+    "round".to_string()
+}
+
+fn default_directive_font_size() -> f64 {
+    1.27
+}
+
+/// A directive label that assigns design classes without naming a net.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectiveLabel {
+    /// Stable directive-label UUID.
+    pub id: Uuid,
+    /// Label text. KiCad normally stores an empty string here.
+    #[serde(default)]
+    pub text: String,
+    /// Connection point in schematic millimetres.
+    #[serde(default)]
+    pub position: crate::geometry::Point,
+    /// Rotation in degrees.
+    #[serde(default)]
+    pub rotation: f64,
+    /// Flag length in schematic millimetres.
+    #[serde(default = "default_directive_length")]
+    pub length: f64,
+    /// Flag shape token, for example `round` or `rectangle`.
+    #[serde(default = "default_directive_shape")]
+    pub shape: String,
+    /// Label text height in schematic millimetres.
+    #[serde(default = "default_directive_font_size")]
+    pub font_size: f64,
+    /// Directive properties, including `Net Class` and `Component Class`.
+    #[serde(default)]
+    pub fields: Vec<DirectiveField>,
+    /// Source effects and unknown children retained for export.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+impl Default for DirectiveLabel {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            text: String::new(),
+            position: crate::geometry::Point::default(),
+            rotation: 0.0,
+            length: default_directive_length(),
+            shape: default_directive_shape(),
+            font_size: default_directive_font_size(),
+            fields: Vec::new(),
+            preserved: Vec::new(),
+        }
+    }
+}
+
+impl DirectiveLabel {
+    /// Whether `name` is the canonical net-class directive field.
+    pub fn is_net_class_field(name: &str) -> bool {
+        matches!(name.trim(), "Net Class" | "Netclass" | "NetClass")
+    }
+
+    /// Whether `name` is the canonical component-class directive field.
+    pub fn is_component_class_field(name: &str) -> bool {
+        matches!(name.trim(), "Component Class" | "ComponentClass")
+    }
+
+    /// Value of the net-class field, or an empty string when absent.
+    pub fn net_class(&self) -> &str {
+        self.fields
+            .iter()
+            .find(|field| Self::is_net_class_field(&field.name))
+            .map(|field| field.value.as_str())
+            .unwrap_or("")
+    }
+
+    /// Value of the component-class field, or an empty string when absent.
+    pub fn component_class(&self) -> &str {
+        self.fields
+            .iter()
+            .find(|field| Self::is_component_class_field(&field.name))
+            .map(|field| field.value.as_str())
+            .unwrap_or("")
+    }
+
+    /// Set the net-class value, replacing all matching fields with one.
+    pub fn set_net_class(&mut self, value: &str) {
+        set_directive_field(&mut self.fields, "Net Class", Self::is_net_class_field, value);
+    }
+
+    /// Set the component-class value, replacing all matching fields with one.
+    pub fn set_component_class(&mut self, value: &str) {
+        set_directive_field(
+            &mut self.fields,
+            "Component Class",
+            Self::is_component_class_field,
+            value,
+        );
+    }
+}
+
+fn set_directive_field(
+    fields: &mut Vec<DirectiveField>,
+    canonical: &str,
+    matches: fn(&str) -> bool,
+    value: &str,
+) {
+    let mut found = false;
+    fields.retain_mut(|field| {
+        if !matches(&field.name) {
+            return true;
+        }
+        if found {
+            return false;
+        }
+        found = true;
+        field.value = value.to_string();
+        true
+    });
+    if !found {
+        fields.push(DirectiveField {
+            name: canonical.to_string(),
+            value: value.to_string(),
+            preserved: Vec::new(),
+        });
+    }
+}
+
+fn default_rule_area_stroke_type() -> String {
+    "dash".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A closed schematic rule area with optional symbol attribute overrides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleArea {
+    /// Stable rule-area UUID from the shape in the source file.
+    pub id: Uuid,
+    /// Closed polygon vertices in schematic millimetres.
+    #[serde(default)]
+    pub points: Vec<crate::geometry::Point>,
+    /// Stroke width in schematic millimetres; zero uses the default.
+    #[serde(default)]
+    pub width: f64,
+    /// Stroke line style token, normally `dash`.
+    #[serde(default = "default_rule_area_stroke_type")]
+    pub stroke_type: String,
+    /// Whether the area is filled.
+    #[serde(default)]
+    pub fill: bool,
+    /// Exclude covered symbols from simulation.
+    #[serde(default)]
+    pub exclude_from_sim: bool,
+    /// Include covered symbols in the bill of materials.
+    #[serde(default = "default_true")]
+    pub in_bom: bool,
+    /// Include covered symbols on the board.
+    #[serde(default = "default_true")]
+    pub on_board: bool,
+    /// Exclude covered symbols from population.
+    #[serde(default)]
+    pub dnp: bool,
+    /// Source children that have no KaiCad field, retained for export.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+impl Default for RuleArea {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            points: Vec::new(),
+            width: 0.0,
+            stroke_type: default_rule_area_stroke_type(),
+            fill: false,
+            exclude_from_sim: false,
+            in_bom: true,
+            on_board: true,
+            dnp: false,
+            preserved: Vec::new(),
+        }
+    }
+}
+
+impl RuleArea {
+    /// Whether this area has no symbol-attribute effect of its own.
+    ///
+    /// KiCad hides such areas together with their directive labels when
+    /// directive-label display is off.
+    pub fn is_directive_label_only(&self) -> bool {
+        !self.exclude_from_sim && self.in_bom && self.on_board && !self.dnp
     }
 }
 

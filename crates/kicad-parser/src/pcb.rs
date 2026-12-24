@@ -216,19 +216,30 @@ pub fn write_footprint(footprint: &Footprint) -> Result<String, ParseError> {
     for node in &footprint.preserved {
         if !matches!(node.head.as_str(), "layer" | "at" | "pad" | "version" | "generator" | "uuid")
         {
-            if let Some(rewritten) = reference_rewritten_node(node, &footprint.reference_designator)
-            {
+            if let Some(rewritten) = footprint_field_rewritten_node(
+                node,
+                &footprint.reference_designator,
+                &footprint.value,
+            ) {
                 write_node(&mut output, &rewritten, 2);
             } else {
                 write_node(&mut output, &node.source, 2);
             }
         }
     }
-    if !has_head(&footprint.preserved, "property") && !has_head(&footprint.preserved, "fp_text") {
+    if !preserved_has_field(&footprint.preserved, "Reference", "reference") {
         let _ = writeln!(
             output,
             "  (property \"Reference\" {} (at 0 0 0) (layer {}))",
             quote(&footprint.reference_designator),
+            quote(silk)
+        );
+    }
+    if !footprint.value.is_empty() && !preserved_has_field(&footprint.preserved, "Value", "value") {
+        let _ = writeln!(
+            output,
+            "  (property \"Value\" {} (at 0 0 0) (layer {}))",
+            quote(&footprint.value),
             quote(silk)
         );
     }
@@ -367,12 +378,24 @@ fn preserved_node(node: &SExpr) -> Option<PreservedNode> {
     Some(PreservedNode { head: node.head()?.to_string(), source: node.to_source() })
 }
 
-/// Replace the semantic reference inside a preserved `property` or `fp_text`
-/// node while keeping its other source fields and formatting.
-fn reference_rewritten_node(node: &PreservedNode, reference: &str) -> Option<String> {
-    let target = match node.head.as_str() {
-        "property" => "Reference",
-        "fp_text" => "reference",
+/// Replace the semantic reference or value inside a preserved `property` or
+/// `fp_text` node while keeping its other source fields and formatting.
+fn footprint_field_rewritten_node(
+    node: &PreservedNode,
+    reference: &str,
+    value: &str,
+) -> Option<String> {
+    let (target, replacement) = match node.head.as_str() {
+        "property" => match node_field_name(node)?.as_str() {
+            "Reference" => ("Reference", reference),
+            "Value" => ("Value", value),
+            _ => return None,
+        },
+        "fp_text" => match node_field_name(node)?.as_str() {
+            "reference" => ("reference", reference),
+            "value" => ("value", value),
+            _ => return None,
+        },
         _ => return None,
     };
     let mut expression = parse_document(&node.source).ok()?;
@@ -382,8 +405,24 @@ fn reference_rewritten_node(node: &PreservedNode, reference: &str) -> Option<Str
     if items.first()?.atom()? != node.head || items.get(1)?.atom()? != target {
         return None;
     }
-    *items.get_mut(2)? = SExpr::Quoted(reference.to_string());
+    *items.get_mut(2)? = SExpr::Quoted(replacement.to_string());
     Some(expression.to_source())
+}
+
+fn node_field_name(node: &PreservedNode) -> Option<String> {
+    let expression = parse_document(&node.source).ok()?;
+    expression.items()?.get(1)?.atom().map(str::to_string)
+}
+
+fn preserved_has_field(nodes: &[PreservedNode], property: &str, fp_text: &str) -> bool {
+    nodes.iter().any(|node| {
+        let target = match node.head.as_str() {
+            "property" => property,
+            "fp_text" => fp_text,
+            _ => return false,
+        };
+        node_field_name(node).as_deref() == Some(target)
+    })
 }
 
 fn parse_layers(
@@ -981,7 +1020,9 @@ fn parse_footprint_node(
     let (position, angle) =
         if node.child("at").is_some() { parse_at(node)? } else { (Point::default(), 0.0) };
     let layer = child_atom(node, "layer").unwrap_or_else(|| "F.Cu".to_string());
-    let reference = footprint_reference(node).unwrap_or_else(|| format!("FP{index}"));
+    let reference =
+        footprint_field(node, "Reference", "reference").unwrap_or_else(|| format!("FP{index}"));
+    let value = footprint_field(node, "Value", "value").unwrap_or_default();
     let id = parse_uuid(node).unwrap_or_else(|| {
         Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
@@ -1025,6 +1066,7 @@ fn parse_footprint_node(
         id,
         name,
         reference_designator: reference,
+        value,
         position,
         rotation: angle,
         layer,
@@ -1107,22 +1149,22 @@ fn parse_pad(
     })
 }
 
-fn footprint_reference(node: &SExpr) -> Option<String> {
+fn footprint_field(node: &SExpr, property: &str, fp_text: &str) -> Option<String> {
     for item in node.items().unwrap_or_default() {
         match item.head() {
             Some("property") => {
                 let items = item.items().unwrap_or_default();
-                if items.get(1).and_then(SExpr::atom) == Some("Reference") {
-                    if let Some(reference) = items.get(2).and_then(SExpr::atom) {
-                        return Some(reference.to_string());
+                if items.get(1).and_then(SExpr::atom) == Some(property) {
+                    if let Some(value) = items.get(2).and_then(SExpr::atom) {
+                        return Some(value.to_string());
                     }
                 }
             }
             Some("fp_text") => {
                 let items = item.items().unwrap_or_default();
-                if items.get(1).and_then(SExpr::atom) == Some("reference") {
-                    if let Some(reference) = items.get(2).and_then(SExpr::atom) {
-                        return Some(reference.to_string());
+                if items.get(1).and_then(SExpr::atom) == Some(fp_text) {
+                    if let Some(value) = items.get(2).and_then(SExpr::atom) {
+                        return Some(value.to_string());
                     }
                 }
             }
@@ -1636,22 +1678,32 @@ impl Exporter {
             );
             for node in &footprint.preserved {
                 if node.head != "uuid" {
-                    if let Some(rewritten) =
-                        reference_rewritten_node(node, &footprint.reference_designator)
-                    {
+                    if let Some(rewritten) = footprint_field_rewritten_node(
+                        node,
+                        &footprint.reference_designator,
+                        &footprint.value,
+                    ) {
                         write_node(output, &rewritten, 4);
                     } else {
                         write_node(output, &node.source, 4);
                     }
                 }
             }
-            if !has_head(&footprint.preserved, "property")
-                && !has_head(&footprint.preserved, "fp_text")
-            {
+            if !preserved_has_field(&footprint.preserved, "Reference", "reference") {
                 let _ = writeln!(
                     output,
                     "    (property \"Reference\" {} (at 0 0 0) (layer {}))",
                     quote(&footprint.reference_designator),
+                    quote(silk)
+                );
+            }
+            if !footprint.value.is_empty()
+                && !preserved_has_field(&footprint.preserved, "Value", "value")
+            {
+                let _ = writeln!(
+                    output,
+                    "    (property \"Value\" {} (at 0 0 0) (layer {}))",
+                    quote(&footprint.value),
                     quote(silk)
                 );
             }
@@ -2623,5 +2675,49 @@ mod tests {
         let restored = parse_pcb(&document).expect("board reparses").design;
         assert_eq!(restored.footprints[0].reference_designator, "R8");
         assert!(restored.footprints[0].preserved.iter().any(|node| node.head == "fp_line"));
+    }
+
+    #[test]
+    fn rewritten_value_survives_footprint_and_board_round_trips() {
+        const MOD: &str = r#"(footprint "R_0603" (version 20240108) (generator pcbnew)
+          (layer "F.Cu")
+          (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))
+          (property "Value" "10k" (at 0 2 0) (layer "F.Fab"))
+          (fp_text value "10k" (at 0 2 0) (layer "F.Fab") hide)
+          (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))
+        )"#;
+        let mut footprint = parse_footprint(MOD).expect("footprint parses").footprint;
+        assert_eq!(footprint.value, "10k");
+        footprint.value = "22k".to_string();
+        let document = write_footprint(&footprint).expect("footprint writes");
+        assert!(
+            document.contains("(property \"Value\" \"22k\" (at 0 2 0) (layer \"F.Fab\"))"),
+            "{document}"
+        );
+        assert!(document.contains("(fp_text value \"22k\""), "{document}");
+        assert!(!document.contains("\"10k\""), "{document}");
+        let restored = parse_footprint(&document).expect("footprint reparses").footprint;
+        assert_eq!(restored.value, "22k");
+
+        let legacy = r#"(footprint "R_0603" (version 20240108) (generator pcbnew)
+          (layer "F.Cu")
+          (fp_text value "4.7k" (at 0 2 0) (layer "F.Fab"))
+          (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))
+        )"#;
+        let parsed = parse_footprint(legacy).expect("legacy fp_text value parses").footprint;
+        assert_eq!(parsed.value, "4.7k");
+        let rewritten = write_footprint(&parsed).expect("legacy footprint writes");
+        assert_eq!(rewritten.matches("(fp_text value").count(), 1, "{rewritten}");
+
+        let board_source = format!(
+            "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers\n    (0 \"F.Cu\" signal)\n    (31 \"B.Cu\" signal)\n    (37 \"F.SilkS\" user)\n  )\n  {MOD}\n)"
+        );
+        let mut board = parse_pcb(&board_source).expect("board parses").design;
+        board.footprints[0].value = "33k".to_string();
+        let document = write_pcb(&board).expect("board writes");
+        assert!(document.contains("(property \"Value\" \"33k\""), "{document}");
+        assert!(!document.contains("\"10k\""), "{document}");
+        let restored = parse_pcb(&document).expect("board reparses").design;
+        assert_eq!(restored.footprints[0].value, "33k");
     }
 }

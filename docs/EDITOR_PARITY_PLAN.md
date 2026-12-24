@@ -15,13 +15,17 @@ grid-preset and dock-control slice, the UI-17 Properties-grid/Hierarchy-tree
 slice, the UI-18 schematic top-bar action slice, the UI-19 schematic library
 management slice, the UI-20 schematic annotation dialog slice, the UI-21
 connectivity ERC slice, the UI-24 bus/graphics/reused-sheet-instance slice,
-the UI-25 bus/graphics editing and bus-aware ERC slice and the UI-26 bus alias,
-unfolding and bus-net synthesis slice are implemented and verified (618
-workspace tests). Editing global/system library tables and user/third-party
-global libraries, full library/symbol editing, directive labels, rule areas,
-remaining graphic tool dialogs and text boxes/tables/rule areas, reused-sheet
-annotation tables, lasso/pin selection, remaining ERC providers and output
-workflows and a bounded standalone PCB slice remain open.
+the UI-25 bus/graphics editing and bus-aware ERC slice, the UI-26 bus alias,
+unfolding and bus-net synthesis slice, the UI-27 directive-label/rule-area and
+class-resolution slice, and the UI-28 connectivity-safe drag, wire endpoint
+editing and automatic junction normalization slice are implemented and verified
+(645 workspace tests). Editing global/system library tables and user/third-party
+global libraries, full library/symbol editing, wire segment drag/split and
+T-interior connection handling, full class-assignment inspection
+and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic
+tool dialogs and text boxes/tables/images, reused-sheet annotation tables,
+lasso/pin selection, remaining ERC providers and output workflows and a bounded
+standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -90,7 +94,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 618.
+the current verified workspace total is 645.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -496,9 +500,10 @@ no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests
   hidden `.autosave.kicad_sch` snapshot while dirty and clears it on save, and
   persists schematic display settings under the `.kicad_pro` `kaicad` key.
 - **Still open:** lasso/pin selection, general object property dialogs,
-  directive labels, rule areas, remaining graphic tool dialogs
-  and text boxes/tables/rule areas, full library manager/editor, remaining ERC
-  providers, reused-sheet annotation tables, full import/export workflows,
+  full class-assignment inspection/transfer, complete rule-area semantics,
+  remaining graphic tool dialogs and text boxes/tables/images, full library
+  manager/editor, remaining ERC providers, reused-sheet annotation tables,
+  full import/export workflows,
   configurable grid/preferences and PCB integration.
 
 **Verified evidence:** 535 workspace tests pass. New tests cover catalog
@@ -553,7 +558,7 @@ layout and shortcut descriptions for current behavior.**
 - **Still open:** AUI drag/detach/close/panel ordering and saved sizes; variant
   add/remove; IPC plugin toolbar; selectable schematic grid pitches; full
   collision-aware field autoplace; modal E/U/V/F dialogs (Properties focus is
-  used); drag-with-wires/connected endpoints; net-item tab navigation; Pins/
+  used); wire segment drag/split and T-interior connected endpoints; net-item tab navigation; Pins/
   Graphics/Images/Text/Locked/Rule Area selection/lock models; Copy as Text
   beyond simple tab text; configurable hotkeys/mouse preferences; net-class
   message details.
@@ -582,7 +587,7 @@ grid and dock-size/close notes for current behavior.**
   and selection cancellation when nothing else is active.
 - **Still open:** AUI drag/detach and panel ordering; custom/user grid pitches
   and grid overrides; variant add/remove; IPC plugin toolbar; full
-  collision-aware field autoplace; modal E/U/V/F dialogs; drag-with-wires and
+  collision-aware field autoplace; modal E/U/V/F dialogs; wire segment drag/split and
   connected endpoints; net-item `Tab`/`Shift+Tab` navigation; Pins/Graphics/
   Images/Text/Locked/Rule Area selection/lock models; configurable hotkeys/mouse
   preferences; net-class message details.
@@ -744,7 +749,7 @@ and reload.
 
 - `schematic::run_connectivity_erc` now builds a physical connectivity graph
   from wires, pins, labels, child-sheet pins, junctions and no-connect markers
-  and evaluates KiCad-keyed rules (29 after UI-26) with KiCad default severities and messages,
+  and evaluates KiCad-keyed rules (30 after UI-27) with KiCad default severities and messages,
   including the 12×12 pin conflict matrix and signal/power driver rules.
   `CONNECTIVITY_ERC_RULES` lists every rule and default severity;
   `apply_erc_severity_overrides` ignores or rewrites findings deterministically.
@@ -758,7 +763,7 @@ and reload.
   `PowerOut`, hide syntax and stock symbol library scanning; File → Export →
   Netlist writes the KiCad E-format netlist through `export_kicad_netlist`.
 - **Still open:** KiCad embedded-symbol/library mismatch and simulation-model
-  ERC providers, rule-area ERC, remaining bus net-name priority edge cases,
+  ERC providers, complete rule-area semantics, remaining bus net-name priority edge cases,
   excluded-marker comments, reused-sheet instances and a user-editable pin
   conflict matrix.
 
@@ -834,7 +839,7 @@ Sheet Properties dialog labels, apply/error handling and targeted Add Child.
   warning. Bundle and hierarchy save write each shared child file once and
   `sheet_file_count` counts distinct files.
 - **Still open at UI-24:** bus unfolding and member/net connectivity, bus labels in
-  connectivity/ERC, directive labels, rectangle/circle/arc/line GUI tools,
+  connectivity/ERC, rectangle/circle/arc/line GUI tools,
   bus/graphic selection, editing and deletion, text-box/table/image objects and
   KiCad per-instance symbol reference/page tables. UI-25 later closed the
   interactive tools, selection/editing and bus-label ERC items; UI-26 later
@@ -868,9 +873,9 @@ chains, graphic placement, undo/redo, round-trip and rendering without a window.
   through bus entries must match a bus member or report `net_not_bus_member`;
   bus-entry endpoints count for dangling-wire checks while entries remain
   graphical.
-- **Still open:** directive labels, rule areas, text-box/table/image objects
-  and full graphic style dialogs (bus aliases, unfolding and bus-net synthesis
-  landed in UI-26).
+- **Still open:** text-box/table/image objects and full graphic style dialogs
+  (bus aliases, unfolding and bus-net synthesis landed in UI-26; directive
+  labels and rule areas landed in UI-27).
 
 **Verified evidence:** document tests cover shape tools, selection, style/text
 editing, clipboard, filters and round-trip; app headless tests cover keybinds,
@@ -907,8 +912,9 @@ and conflicting bus names.
   chooser and next canvas click; Preferences → Schematic Setup has a Bus Alias
   Definitions editor; Bus Syntax Help and Help → List Hotkeys document aliases
   and unfolding.
-- **Still open:** directive labels, rule areas, KiCad net-name priority edge
-  cases and full bus syntax edge cases beyond the modeled subset.
+- **Still open:** KiCad net-name priority edge cases and full bus syntax edge
+  cases beyond the modeled subset (directive labels, rule areas and class
+  resolution landed in UI-27).
 
 **Verified evidence:** parser tests cover alias round-trip with preserved
 children and root/child/reused-sheet loading; schematic tests cover markup,
@@ -916,7 +922,71 @@ aliases, cycles, nesting, alias validation/conflicts, 29-rule ERC and
 cross-sheet bus-net synthesis; GUI document tests cover alias validation/history
 and unfold geometry/continuation/undo; app headless tests cover the `C` hotkey,
 member chooser, canvas-click placement, alias editor, Bus Syntax Help and
-Preferences labels. Total workspace tests: 618.
+Preferences labels. Total workspace tests: 618 (historical).
+
+### UI-27 — Directive labels, rule areas and class resolution
+
+**Status: complete for the documented subset.**
+
+- `core::sheet::{DirectiveLabel, DirectiveField, RuleArea}` and
+  `Sheet.directive_labels`/`rule_areas` store class directive fields,
+  polygon points, stroke/fill and preserved exclude-from-simulation/BOM/board/
+  DNP and unknown nodes.
+- Parser support reads/writes `directive_label`, legacy `netclass_flag` and
+  `rule_area` (polyline and rectangle) with preserved effects and unknown
+  children; `ProjectFile::netclass_names()` reads unique trimmed project net
+  class names from `net_settings.classes`.
+- `schematic::derive_class_assignments` applies directives on rule-area borders
+  to covered nets/wires/pins and components, anchors off-border directives to
+  the net at their point, reads `Component Class`/`ComponentClass` symbol
+  properties and returns deterministic sorted class names keyed by net or
+  component UUID.
+- Connectivity ERC adds `undefined_netclass` (30 rules) and dangling
+  directive-label detection. `run_connectivity_erc_with_netclasses` takes
+  project class names; `run_connectivity_erc` uses an empty table, and the GUI
+  passes the loaded project's class names.
+- GUI document APIs and Studio wiring add Directive Label and Rule Area tools,
+  placement, selection, move, clipboard, delete, net/component-class field
+  editing, rule-area attribute editing, directive-label visibility and
+  rule-area selection filter flags, canvas drawing and menu actions.
+- **Still open:** a class-assignment inspector and explicit precedence/override
+  editing, schematic-to-PCB netclass transfer, class-driven colors/DRC,
+  rule-area circle/arc shapes, rule-area semantic effects on BOM/board/
+  simulation beyond stored flags, and extra directive field properties.
+
+**Verified evidence:** parser tests cover directive/legacy/rule-area round-trip
+and sorted project netclass names; schematic tests cover class derivation,
+border/anchor geometry, 30-rule ERC and dangling directives; GUI document tests
+cover placement/editing/clipboard/visibility; app headless tests cover menu,
+filter, properties, render, ERC with project netclass names. Total workspace
+tests: 636 (historical at UI-27).
+
+### UI-28 — Connectivity-safe drag, wire endpoint editing and junction normalization
+
+**Status: complete for the documented subset.**
+
+- `SchematicDocument::drag_selected` moves selected objects and attached
+  unselected wire points plus markers, labels, junctions and bus entries at
+  selected pin/wire points in one undo step; `move_selected` keeps wires in
+  place. Studio pointer drag and `G` use connected drag and `M` uses plain move.
+- `SchematicDocument::set_selected_wire_endpoints` edits selected wire first
+  and last points atomically, keeps middle points, rejects non-finite or
+  degenerate results, and Studio `Properties` edits start/end X/Y.
+- Automatic junctions have deterministic point-based ids with legacy count-
+  based id recognition. Normalization adds or removes automatic junctions after
+  wire capture, endpoint edits, wire/connected moves, wire/no-connect deletion
+  and no-connect placement/removal while preserving manual junctions and
+  user-deleted junction positions.
+- **Still open:** wire segment/vertex dragging, splitting and 45-degree dogleg
+  rerouting, T-interior junction reshaping, attached-wire preview before
+  commit, drag-net collision handling, bus/shape connectivity and hierarchy
+  junction maintenance.
+
+**Verified evidence:** schematic document tests cover component-pin connected
+  drag with wire/label attachment, shared-endpoint wire drag, automatic
+  junction add/remove/delete protection and endpoint-edit errors/undo; app
+  headless tests cover `M`/`G` flags, connected drag notice, Properties panel
+  rendering and endpoint editing. Total workspace tests: 645.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
@@ -982,11 +1052,13 @@ correct netlist.
 **Status: partial; UI-14 delivered the core slice and UI-21 expanded ERC.**
 Deterministic connection points and net identity cover component pins, wires,
 junctions, labels, power symbols and sheet pins, with a netlist adapter, Net
-Navigator highlight, ERC window/markers/navigation and 29 KiCad-keyed rules
+Navigator highlight, ERC window/markers/navigation and 30 KiCad-keyed rules
 including the 12×12 pin conflict matrix, driver rules, alias-aware bus-label
-member and bus conflict checks, bus-net synthesis, severity configuration and
-persistent exclusions. Remaining KiCad ERC providers, full net-name priority
-edge cases, rule-area checks and a user-editable conflict matrix remain open.
+member and bus conflict checks, bus-net synthesis, directive/rule-area class
+resolution with `undefined_netclass`, severity configuration and persistent
+exclusions. Remaining KiCad ERC providers, full net-name priority edge cases,
+complete rule-area semantic checks and a user-editable conflict matrix remain
+open.
 Child-sheet files and active-sheet editing landed in UI-14; reused-sheet
 instances and full sheet management remain open.
 
@@ -1077,6 +1149,23 @@ without replacing the remaining schematic or board source with an empty model.
 
 ### PCB-2 — Core object and route editing
 
+**Status: complete on 2026-12-24 for the standalone manual-editing gates.**
+This remains manual board editing without schematic-derived connectivity,
+forward annotation or a ratsnest.
+
+Landed: semantic footprint `value` parsing/rewriting and numeric inspector
+controls for footprint/pad/track/via geometry, layers, nets and reference/value;
+validated atomic edits in `pcb::edit` with DRC preflight and one undo step;
+geometry predicates and measurement in `pcb::geometry`; additive and rectangle
+selection with footprint/track/via filters; explicit drag preview/commit/cancel
+separate from primary-drag panning; copy/cut/paste/duplicate with fresh UUIDs and
+references; align and distribute; live route preview/commit/cancel with
+interactive `V`/button copper-layer switching through a via; sharp, mitre and
+arc corner styles with copper arcs stored in the design and drawn by the 2D/3D
+renderer; delete-and-reroute; a two-click measurement tool with distance
+readout and overlay; and DRC filtering, errors-only toggle, previous/next marker
+navigation, selectable marker list and selected-marker overlay.
+
 - Add numeric footprint/pad/via/track properties, reference/value control,
   selection extension and safer move-versus-drag semantics; require PCB-1
   identity/history first.
@@ -1088,6 +1177,18 @@ without replacing the remaining schematic or board source with an empty model.
   keeping all geometry predicates in the PCB engine. Verify fixes against
   inputs with actual known violations, not only clean boards and absence of
   crashes.
+
+**Gate passed:** engine tests cover geometry bounds/hit/measurement, atomic
+property validation, mitre/arc corners, multilayer routes with arc output,
+delete-and-reroute and exact-value parser round trips. Editor tests cover
+property editing/validation, multi-selection, filters, clipboard operations,
+align/distribute, drag and live-route previews with no design mutation before
+commit, layer switching, undo/redo, delete-and-reroute, and DRC navigation
+against a board with real clearance violations. Headless Studio tests exercise
+the live-route state, measurement, property/clipboard/align wrappers, DRC
+filtering/navigation, keyboard layer switch and duplicate, and render the board
+UI with selection, route preview, measurement and selection-box overlays. This
+gate does not require a native window.
 
 ### PCB-3 — Board shapes and constrained copper
 
