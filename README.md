@@ -205,6 +205,7 @@ Start with the [documentation index](docs/README.md).
 - [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) — branch/commit conventions, no-warnings policy, tests, review checklist, license headers
 - [`docs/PRD.md`](docs/PRD.md) — master product requirements document
 - [`docs/TODO.md`](docs/TODO.md) — completed work, upcoming tasks, housekeeping, implementation plan, KiCad parity program, Week 16 brief and historical Phase 1/Week 1 records
+- [`docs/KICAD_PORTING_ROADMAP.md`](docs/KICAD_PORTING_ROADMAP.md) — authoritative plan for full KiCad 10 parity in Rust, Linux first, with extra features deferred
 - [`docs/SCHEMATIC_EDITOR_COMPARISON.md`](docs/SCHEMATIC_EDITOR_COMPARISON.md) — schematic editor capabilities and missing features versus KiCad 10
 - [`docs/PCB_EDITOR_COMPARISON.md`](docs/PCB_EDITOR_COMPARISON.md) — PCB editor capabilities and missing features versus KiCad 10
 - [`docs/KICAD_SOURCE_AUDIT.md`](docs/KICAD_SOURCE_AUDIT.md) — source-level audit of KiCad subsystems, tools and infrastructure not yet ported to KaiCad
@@ -494,4 +495,4 @@ See [`docs/TODO.md`](docs/TODO.md) for the foundation roadmap, the full
 replacement program and the Phase 1 breakdown.
 
 ## License
-GPL-3.0-or-later
+GPL-3.0-or-later. See [`LICENSE`](LICENSE) for the full license text.

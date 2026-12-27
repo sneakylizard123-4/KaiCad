@@ -2565,6 +2565,8 @@ enum LauncherAction {
     OpenTreeEntry(PathBuf, ProjectTreeEntryKind),
     Redraw,
     Launch(LauncherTool),
+    ManageSymbolLibraries,
+    ShowHotkeys,
     ShowAbout,
     Quit,
 }
@@ -2990,6 +2992,7 @@ pub struct StudioApp {
     schematic_viewport_size: [f64; 2],
     schematic_cursor_pixel: Option<[f64; 2]>,
     show_hotkeys: bool,
+    show_launcher_hotkeys: bool,
     focus_property_field: Option<&'static str>,
     schematic_property_collapsed: BTreeSet<&'static str>,
     schematic_add_field_active: bool,
@@ -3024,6 +3027,7 @@ pub struct StudioApp {
     pointer_mm: Option<Point>,
     schematic_drag: Option<SchematicDrag>,
     schematic_box_select: Option<(Point, Point)>,
+    schematic_lasso_select: Option<Vec<Point>>,
     schematic_catalog: SymbolCatalog,
     default_symbol_libraries: Option<kicad_parser::LibraryTable>,
     default_symbol_index: Option<DefaultSymbolIndex>,
@@ -3172,6 +3176,7 @@ impl StudioApp {
             schematic_viewport_size: [1.0, 1.0],
             schematic_cursor_pixel: None,
             show_hotkeys: false,
+            show_launcher_hotkeys: false,
             focus_property_field: None,
             schematic_property_collapsed: BTreeSet::new(),
             schematic_add_field_active: false,
@@ -3206,6 +3211,7 @@ impl StudioApp {
             pointer_mm: None,
             schematic_drag: None,
             schematic_box_select: None,
+            schematic_lasso_select: None,
             schematic_catalog: SymbolCatalog::default(),
             default_symbol_libraries: default_symbol_libraries(),
             default_symbol_index: None,
@@ -3976,6 +3982,17 @@ impl StudioApp {
                 let message = format!("{} is not implemented in KaiCad.", tool.title());
                 self.launcher_notice = Notice::info(message);
             }
+            LauncherAction::ManageSymbolLibraries => {
+                self.open_symbol_library_manager();
+                if self.symbol_library_manager.is_some() {
+                    self.launcher_notice = Notice::info("Opened the project symbol library table.");
+                } else {
+                    self.launcher_notice = Notice::error(
+                        self.schematic_notice.text.clone(),
+                    );
+                }
+            }
+            LauncherAction::ShowHotkeys => self.show_launcher_hotkeys = true,
             LauncherAction::ShowAbout => self.show_about = true,
             LauncherAction::Quit => self.request_quit(ctx),
         }
@@ -4231,6 +4248,7 @@ impl StudioApp {
                 self.sheet_properties_dialog = None;
                 self.schematic_drag = None;
                 self.schematic_box_select = None;
+                self.schematic_lasso_select = None;
                 self.schematic_move_from = None;
                 self.schematic_move_connected = false;
                 self.schematic_interactive_delete = false;
@@ -5313,6 +5331,9 @@ impl StudioApp {
             } else if self.schematic_box_select.take().is_some() {
                 self.schematic_notice = Notice::info("Rectangle selection cancelled.");
                 ctx.request_repaint();
+            } else if self.schematic_lasso_select.take().is_some() {
+                self.schematic_notice = Notice::info("Lasso selection cancelled.");
+                ctx.request_repaint();
             } else if self.schematic_interactive_delete {
                 self.schematic_interactive_delete = false;
                 self.schematic_notice = Notice::info("Interactive Delete Tool cancelled.");
@@ -6366,8 +6387,53 @@ impl StudioApp {
         }
     }
 
+    fn launcher_hotkeys_window(&mut self, ctx: &egui::Context) {
+        if !self.show_launcher_hotkeys {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("List Hotkeys")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(360.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("kaicad-launcher-hotkeys-grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([18.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Command").strong());
+                        ui.label(RichText::new("Shortcut").strong());
+                        ui.end_row();
+                        for (label, shortcut) in [
+                            ("New Project", "Ctrl+N"),
+                            ("Open Project", "Ctrl+O"),
+                            ("Quit", "Ctrl+Q"),
+                        ] {
+                            ui.label(label);
+                            ui.label(RichText::new(shortcut).monospace());
+                            ui.end_row();
+                        }
+                        for tool in LauncherTool::ALL {
+                            if let Some(shortcut) = tool.shortcut() {
+                                ui.label(tool.title());
+                                ui.label(RichText::new(shortcut).monospace());
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        self.show_launcher_hotkeys = open;
+    }
+
     fn update_window_title(&mut self, ctx: &egui::Context) {
         if self.launcher_visible {
+            let title = self.launcher_title();
+            if self.last_window_title != title {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+                self.last_window_title = title;
+            }
             return;
         }
         if self.mode == StudioMode::Board {
@@ -6457,6 +6523,7 @@ impl StudioApp {
     fn clear_schematic_property_editor(&mut self) {
         self.schematic_drag = None;
         self.schematic_box_select = None;
+        self.schematic_lasso_select = None;
         self.schematic_property_component = None;
         self.schematic_property_label = None;
         self.schematic_property_graphic = None;
@@ -8577,6 +8644,7 @@ impl StudioApp {
             | SchematicAction::PlaceDirectiveLabels
             | SchematicAction::DrawRuleAreas
             | SchematicAction::RectangleSelection
+            | SchematicAction::LassoSelection
             | SchematicAction::Properties
             | SchematicAction::ToggleUnits
             | SchematicAction::ResetLocalCoordinates
@@ -8629,6 +8697,9 @@ impl StudioApp {
             SchematicAction::HierarchyNavigator => self.show_hierarchy,
             SchematicAction::RectangleSelection => {
                 tool == SchematicTool::Select && selection_mode == SchematicSelectionMode::Rectangle
+            }
+            SchematicAction::LassoSelection => {
+                tool == SchematicTool::Select && selection_mode == SchematicSelectionMode::Lasso
             }
             SchematicAction::DrawWires => tool == SchematicTool::Wire,
             SchematicAction::DrawBuses => tool == SchematicTool::Bus,
@@ -8799,7 +8870,12 @@ impl StudioApp {
                 self.units = Units::Mils;
                 self.persist_project_display_settings();
             }
-            SchematicAction::RectangleSelection => {
+            SchematicAction::RectangleSelection | SchematicAction::LassoSelection => {
+                let target = if action == SchematicAction::LassoSelection {
+                    SchematicSelectionMode::Lasso
+                } else {
+                    SchematicSelectionMode::Rectangle
+                };
                 let switched_tool = self
                     .schematic
                     .as_ref()
@@ -8813,23 +8889,25 @@ impl StudioApp {
                 }
                 let next =
                     self.schematic.as_ref().map(SchematicDocument::selection_mode).map(|mode| {
-                        if mode == SchematicSelectionMode::Rectangle {
-                            SchematicSelectionMode::Cursor
-                        } else {
-                            SchematicSelectionMode::Rectangle
-                        }
+                        if mode == target { SchematicSelectionMode::Cursor } else { target }
                     });
                 if let (Some(document), Some(next)) = (self.schematic.as_mut(), next) {
                     document.set_selection_mode(next);
                 }
+                self.schematic_box_select = None;
+                self.schematic_lasso_select = None;
                 if let Some(next) = next {
-                    self.schematic_notice = Notice::info(
-                        if next == SchematicSelectionMode::Rectangle {
+                    self.schematic_notice = Notice::info(match next {
+                        SchematicSelectionMode::Rectangle => {
                             "Rectangle selection enabled: drag empty canvas to select enclosed objects."
-                        } else {
+                        }
+                        SchematicSelectionMode::Lasso => {
+                            "Lasso selection enabled: drag empty canvas around objects to select enclosed objects."
+                        }
+                        SchematicSelectionMode::Cursor => {
                             "Cursor selection enabled: drag empty canvas to pan."
-                        },
-                    );
+                        }
+                    });
                 }
             }
             SchematicAction::Paste => self.paste_schematic_clipboard(),
@@ -8967,6 +9045,7 @@ impl StudioApp {
                     self.schematic_move_connected = false;
                     self.schematic_drag = None;
                     self.schematic_box_select = None;
+                    self.schematic_lasso_select = None;
                     self.pending_symbol = None;
                     if let Some(document) = self.schematic.as_mut() {
                         document.set_tool(SchematicTool::Select);
@@ -8980,9 +9059,32 @@ impl StudioApp {
                 }
             }
             SchematicAction::SwitchToPcbEditor => {
-                self.schematic_notice = Notice::error(
-                    "PCB editor is not available in this build (schematic-only port).",
-                );
+                let board = self.project_tree.as_ref().and_then(|tree| {
+                    tree.entries
+                        .iter()
+                        .find(|entry| entry.kind == ProjectTreeEntryKind::Board)
+                        .map(|entry| entry.path.clone())
+                });
+                let board = board.or_else(|| {
+                    self.schematic
+                        .as_ref()
+                        .and_then(SchematicDocument::path)
+                        .map(|path| path.with_extension("kicad_pcb"))
+                        .filter(|path| path.is_file())
+                });
+                match board {
+                    Some(path) => {
+                        self.schematic_notice =
+                            Notice::info(format!("Switching to board {}.", path.display()));
+                        self.open_board_now(path);
+                    }
+                    None => {
+                        self.schematic_notice = Notice::info(
+                            "No board found for this schematic. Created a new blank board.",
+                        );
+                        self.new_board_now();
+                    }
+                }
             }
             _ => {
                 self.schematic_notice = Notice::info(format!(
@@ -9236,7 +9338,15 @@ impl StudioApp {
                     });
                     ui.menu_button("Preferences", |ui| {
                         ui.add_enabled(false, egui::Button::new("Configure Paths…"));
-                        ui.add_enabled(false, egui::Button::new("Manage Symbol Libraries…"));
+                        ui.add_enabled_ui(self.loaded_project.is_some(), |ui| {
+                            Self::launcher_menu_item(
+                                ui,
+                                "Manage Symbol Libraries…",
+                                "",
+                                LauncherAction::ManageSymbolLibraries,
+                                &mut action,
+                            );
+                        });
                         ui.add_enabled(false, egui::Button::new("Manage Footprint Libraries…"));
                         ui.add_enabled(false, egui::Button::new("Manage Design Block Libraries…"));
                         ui.add_enabled(
@@ -9251,7 +9361,13 @@ impl StudioApp {
                     ui.menu_button("Help", |ui| {
                         ui.add_enabled(false, egui::Button::new("Help"));
                         ui.add_enabled(false, egui::Button::new("Getting Started with KaiCad"));
-                        ui.add_enabled(false, egui::Button::new("List Hotkeys..."));
+                        Self::launcher_menu_item(
+                            ui,
+                            "List Hotkeys...",
+                            "",
+                            LauncherAction::ShowHotkeys,
+                            &mut action,
+                        );
                         ui.add_enabled(false, egui::Button::new("Get Involved"));
                         ui.add_enabled(false, egui::Button::new("Donate"));
                         ui.add_enabled(false, egui::Button::new("Report Bug"));
@@ -9402,12 +9518,48 @@ impl StudioApp {
         action
     }
 
+    /// Status-bar summary and KiCad-style `Project:` path fields.
+    fn launcher_status_fields(&self) -> (String, String) {
+        let summary = self.project_tree.as_ref().map(ProjectTree::summary).unwrap_or_default();
+        let project = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project_path.as_deref())
+            .or_else(|| self.schematic.as_ref().and_then(SchematicDocument::path))
+            .map(|path| format!("Project: {}", path.display()))
+            .unwrap_or_default();
+        (summary, project)
+    }
+
+    /// KiCad Project Manager window title: project name and application name.
+    fn launcher_title(&self) -> String {
+        let path = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project_path.clone())
+            .or_else(|| {
+                self.schematic.as_ref().and_then(SchematicDocument::path).map(Path::to_path_buf)
+            })
+            .or_else(|| self.state.path().map(Path::to_path_buf));
+        match path {
+            Some(path) => {
+                let name = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!("{name} — KaiCad")
+            }
+            None => "[no project loaded] — KaiCad".to_string(),
+        }
+    }
+
     fn launcher_status_bar(&mut self, ctx: &egui::Context) {
+        let (summary, project) = self.launcher_status_fields();
         egui::TopBottomPanel::bottom("kicad-manager-status").frame(theme::toolbar_frame()).show(
             ctx,
             |ui| {
                 let width = ui.available_width();
-                let message_width = (width - 164.0).max(80.0);
+                let message_width = (width - 300.0).max(80.0);
                 let color = match self.launcher_notice.kind {
                     NoticeKind::Error => ERROR_COLOR,
                     NoticeKind::Info => theme::TEXT,
@@ -9419,9 +9571,15 @@ impl StudioApp {
                             .truncate(),
                     );
                     ui.separator();
-                    ui.add_sized([70.0, 18.0], egui::Label::new(""));
+                    ui.add_sized(
+                        [104.0, 18.0],
+                        egui::Label::new(RichText::new(&summary).weak()).truncate(),
+                    );
                     ui.separator();
-                    ui.add_sized([70.0, 18.0], egui::Label::new(""));
+                    ui.add_sized(
+                        [180.0, 18.0],
+                        egui::Label::new(RichText::new(&project).weak()).truncate(),
+                    );
                 });
             },
         );
@@ -9439,8 +9597,18 @@ impl StudioApp {
                 Some(LauncherAction::OpenProject)
             } else if input.consume_key(command, egui::Key::E) {
                 Some(LauncherAction::Launch(LauncherTool::Schematic))
+            } else if input.consume_key(command, egui::Key::L) {
+                Some(LauncherAction::Launch(LauncherTool::Symbol))
             } else if input.consume_key(command, egui::Key::P) {
                 Some(LauncherAction::Launch(LauncherTool::Pcb))
+            } else if input.consume_key(command, egui::Key::F) {
+                Some(LauncherAction::Launch(LauncherTool::Footprint))
+            } else if input.consume_key(command, egui::Key::G) {
+                Some(LauncherAction::Launch(LauncherTool::Gerber))
+            } else if input.consume_key(command, egui::Key::Y) {
+                Some(LauncherAction::Launch(LauncherTool::DrawingSheet))
+            } else if input.consume_key(command, egui::Key::M) {
+                Some(LauncherAction::Launch(LauncherTool::ContentManager))
             } else if input.consume_key(command, egui::Key::Q) {
                 Some(LauncherAction::Quit)
             } else {
@@ -13045,6 +13213,7 @@ impl StudioApp {
     fn after_sheet_navigation(&mut self) {
         self.schematic_drag = None;
         self.schematic_box_select = None;
+        self.schematic_lasso_select = None;
         self.clear_bus_tool_state();
         self.clear_schematic_property_editor();
         self.schematic_erc = None;
@@ -13594,6 +13763,36 @@ impl StudioApp {
         }
     }
 
+    /// Derived net and component design-class assignments for the inspector.
+    fn schematic_class_assignment_rows(
+        &self,
+    ) -> (Vec<(Uuid, String, Vec<String>)>, Vec<(Uuid, String, Vec<String>)>) {
+        let Some(document) = self.schematic.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let connectivity = schematic::derive_connectivity(document.data());
+        let assignments = schematic::derive_class_assignments(document.data());
+        let nets = connectivity
+            .nets
+            .iter()
+            .filter_map(|net| {
+                let classes = assignments.for_net(net.id).to_vec();
+                (!classes.is_empty()).then(|| (net.id, net.name.clone(), classes))
+            })
+            .collect();
+        let components = document
+            .data()
+            .components
+            .iter()
+            .filter_map(|component| {
+                let classes = assignments.for_component(component.id).to_vec();
+                (!classes.is_empty())
+                    .then(|| (component.id, component.reference_designator.clone(), classes))
+            })
+            .collect();
+        (nets, components)
+    }
+
     fn schematic_net_panel(&mut self, ui: &mut egui::Ui) {
         let Some(document) = self.schematic.as_ref() else {
             ui.label(RichText::new("No schematic open.").weak().small());
@@ -13630,6 +13829,49 @@ impl StudioApp {
         if let Some(id) = clicked {
             self.selected_net = if self.selected_net == Some(id) { None } else { Some(id) };
             self.highlight_nets = true;
+        }
+        ui.separator();
+        let (net_assignments, component_assignments) = self.schematic_class_assignment_rows();
+        let mut clicked_net = None;
+        let mut clicked_component = None;
+        egui::CollapsingHeader::new(format!(
+            "Class assignments ({} net(s), {} symbol(s))",
+            net_assignments.len(),
+            component_assignments.len()
+        ))
+        .id_salt("kicad-schematic-class-assignments")
+        .default_open(true)
+        .show(ui, |ui| {
+            if net_assignments.is_empty() && component_assignments.is_empty() {
+                ui.label(RichText::new("No design classes assigned.").weak().small());
+                return;
+            }
+            if !net_assignments.is_empty() {
+                ui.label(RichText::new("Net classes").strong().small());
+                for (id, name, classes) in &net_assignments {
+                    let selected = self.selected_net == Some(*id);
+                    let label = format!("{name}: {}", classes.join(", "));
+                    if ui.selectable_label(selected, RichText::new(label).small()).clicked() {
+                        clicked_net = Some(*id);
+                    }
+                }
+            }
+            if !component_assignments.is_empty() {
+                ui.label(RichText::new("Component classes").strong().small());
+                for (id, reference, classes) in &component_assignments {
+                    let label = format!("{reference}: {}", classes.join(", "));
+                    if ui.selectable_label(false, RichText::new(label).small()).clicked() {
+                        clicked_component = Some(*id);
+                    }
+                }
+            }
+        });
+        if let Some(id) = clicked_net {
+            self.selected_net = if self.selected_net == Some(id) { None } else { Some(id) };
+            self.highlight_nets = true;
+        }
+        if let Some(id) = clicked_component {
+            self.select_schematic_component(id);
         }
     }
 
@@ -15021,8 +15263,11 @@ impl StudioApp {
             } else if self.schematic_interactive_delete {
                 egui::CursorIcon::Crosshair
             } else if schematic_tool == SchematicTool::Select {
-                if selection_mode == SchematicSelectionMode::Rectangle
-                    || self.schematic_box_select.is_some()
+                if matches!(
+                    selection_mode,
+                    SchematicSelectionMode::Rectangle | SchematicSelectionMode::Lasso
+                ) || self.schematic_box_select.is_some()
+                    || self.schematic_lasso_select.is_some()
                 {
                     egui::CursorIcon::Crosshair
                 } else {
@@ -15048,12 +15293,24 @@ impl StudioApp {
                         .or_else(|| response.interact_pointer_pos());
                     if let (Some(transform), Some(start)) = (transform, start) {
                         if !self.begin_schematic_drag(&transform, start, rect)
-                            && selection_mode == SchematicSelectionMode::Rectangle
+                            && matches!(
+                                selection_mode,
+                                SchematicSelectionMode::Rectangle | SchematicSelectionMode::Lasso
+                            )
                         {
                             let local = start - rect.min;
                             let [x, y] =
                                 transform.screen_to_schematic(local.x as f64, local.y as f64);
-                            self.schematic_box_select = Some((Point::new(x, y), Point::new(x, y)));
+                            match selection_mode {
+                                SchematicSelectionMode::Rectangle => {
+                                    self.schematic_box_select =
+                                        Some((Point::new(x, y), Point::new(x, y)));
+                                }
+                                SchematicSelectionMode::Lasso => {
+                                    self.schematic_lasso_select = Some(vec![Point::new(x, y)]);
+                                }
+                                SchematicSelectionMode::Cursor => {}
+                            }
                         }
                     }
                 }
@@ -15103,6 +15360,41 @@ impl StudioApp {
                         }
                     }
                 }
+                if self.schematic_lasso_select.is_some() {
+                    let pointer = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+                    if let (Some(transform), Some(pointer)) = (transform, pointer) {
+                        let local = pointer - rect.min;
+                        let [x, y] =
+                            transform.screen_to_schematic(local.x as f64, local.y as f64);
+                        let point = Point::new(x, y);
+                        if let Some(points) = self.schematic_lasso_select.as_mut() {
+                            let should_push = match points.last() {
+                                Some(last) => last.distance_to(&point) >= 0.25,
+                                None => true,
+                            };
+                            if should_push {
+                                points.push(point);
+                            }
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let Some(points) = self.schematic_lasso_select.take() {
+                            let count = self
+                                .schematic
+                                .as_mut()
+                                .map(|document| document.select_in_polygon(&points))
+                                .unwrap_or(0);
+                            self.schematic_property_component = None;
+                            self.sync_schematic_property_editor();
+                            self.schematic_notice = Notice::info(format!(
+                                "Selected {count} object(s) inside the lasso."
+                            ));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
             }
 
             if response.dragged_by(egui::PointerButton::Middle)
@@ -15110,7 +15402,8 @@ impl StudioApp {
                     && !self.schematic_interactive_delete
                     && response.dragged_by(egui::PointerButton::Primary)
                     && self.schematic_drag.is_none()
-                    && self.schematic_box_select.is_none())
+                    && self.schematic_box_select.is_none()
+                    && self.schematic_lasso_select.is_none())
             {
                 let delta = ui.input(|input| input.pointer.delta());
                 if let Some(transform) = transform {
@@ -15488,6 +15781,22 @@ impl StudioApp {
                     egui::Stroke::new(1.0_f32, ACCENT),
                     egui::StrokeKind::Inside,
                 );
+            }
+
+            if let (Some(points), Some(transform)) =
+                (self.schematic_lasso_select.as_ref(), transform)
+            {
+                if points.len() >= 2 {
+                    let map = |point: Point| {
+                        let [x, y] = transform.schematic_to_screen(point.x, point.y);
+                        rect.min + egui::vec2(x as f32, y as f32)
+                    };
+                    let mut outline: Vec<egui::Pos2> =
+                        points.iter().map(|point| map(*point)).collect();
+                    outline.push(map(points[0]));
+                    ui.painter()
+                        .add(egui::Shape::line(outline, egui::Stroke::new(1.0_f32, ACCENT)));
+                }
             }
 
             if let (Some(document), Some(transform)) = (self.schematic.as_ref(), transform) {
@@ -17394,6 +17703,7 @@ impl eframe::App for StudioApp {
                 self.file_dialog_window(ctx);
                 self.dirty_prompt_window(ctx);
                 self.about_window(ctx);
+                self.launcher_hotkeys_window(ctx);
                 self.symbol_library_manager_window(ctx);
                 return;
             }
@@ -21350,12 +21660,55 @@ mod tests {
     }
 
     #[test]
+    fn launcher_status_fields_and_title_follow_the_loaded_project() {
+        let directory = temp_dir();
+        let (project, _root, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        assert_eq!(app.launcher_status_fields(), (String::new(), String::new()));
+        assert_eq!(app.launcher_title(), "[no project loaded] — KaiCad");
+        app.open_project(project.clone());
+        let (summary, project_field) = app.launcher_status_fields();
+        assert!(summary.contains("schematic file(s)"), "{summary}");
+        assert!(summary.contains("board"), "{summary}");
+        assert_eq!(project_field, format!("Project: {}", project.display()));
+        assert_eq!(app.launcher_title(), "project — KaiCad");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn launcher_help_hotkeys_and_symbol_library_actions_work() {
+        let directory = temp_dir();
+        let (project, _root, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project);
+        app.perform_launcher_action(&context, LauncherAction::ShowHotkeys);
+        assert!(app.show_launcher_hotkeys);
+        let output = context.run(egui::RawInput::default(), |context| {
+            app.launcher_hotkeys_window(context);
+        });
+        assert!(!output.shapes.is_empty());
+        app.perform_launcher_action(&context, LauncherAction::ManageSymbolLibraries);
+        let state = app.symbol_library_manager.as_ref().expect("library manager opened");
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.rows[0].nickname, "Device");
+        assert_eq!(app.launcher_notice.kind, NoticeKind::Info);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn launcher_shortcuts_match_kicad_manager_actions() {
         for (key, expected) in [
             (egui::Key::N, "new"),
             (egui::Key::O, "open"),
             (egui::Key::E, "schematic"),
+            (egui::Key::L, "symbol"),
             (egui::Key::P, "pcb"),
+            (egui::Key::F, "footprint"),
+            (egui::Key::G, "gerber"),
+            (egui::Key::Y, "sheet"),
+            (egui::Key::M, "pcm"),
             (egui::Key::Q, "quit"),
         ] {
             let context = egui::Context::default();
@@ -21378,7 +21731,12 @@ mod tests {
                 ("new", Some(LauncherAction::NewProject))
                     | ("open", Some(LauncherAction::OpenProject))
                     | ("schematic", Some(LauncherAction::Launch(LauncherTool::Schematic)))
+                    | ("symbol", Some(LauncherAction::Launch(LauncherTool::Symbol)))
                     | ("pcb", Some(LauncherAction::Launch(LauncherTool::Pcb)))
+                    | ("footprint", Some(LauncherAction::Launch(LauncherTool::Footprint)))
+                    | ("gerber", Some(LauncherAction::Launch(LauncherTool::Gerber)))
+                    | ("sheet", Some(LauncherAction::Launch(LauncherTool::DrawingSheet)))
+                    | ("pcm", Some(LauncherAction::Launch(LauncherTool::ContentManager)))
                     | ("quit", Some(LauncherAction::Quit))
             );
             assert!(matches, "unexpected action for {expected}");
@@ -24032,6 +24390,99 @@ mod tests {
         assert_eq!(document.selection(), Some(SchematicSelection::Component(component_id)));
         assert_eq!(document.undo_len(), 0);
         assert!(app.schematic_notice.text.contains("Selected 1 object"));
+    }
+
+    #[test]
+    fn schematic_lasso_drag_selects_enclosed_objects_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.run_schematic_action(SchematicAction::LassoSelection);
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").selection_mode(),
+            SchematicSelectionMode::Lasso
+        );
+        let transform = {
+            let document = app.schematic.as_ref().expect("schematic");
+            SchematicTransform::for_view(document.data(), 1184.0, 784.0, document.view())
+                .expect("transform")
+        };
+        let start = schematic_canvas_point(&transform, Point::new(48.0, 42.0));
+        let corner = schematic_canvas_point(&transform, Point::new(65.0, 42.0));
+        let lower = schematic_canvas_point(&transform, Point::new(65.0, 58.0));
+        let target = schematic_canvas_point(&transform, Point::new(48.0, 58.0));
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(start, true, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        for point in [corner, lower, target] {
+            let _ = run_schematic_canvas(
+                &context,
+                &mut app,
+                vec![egui::Event::PointerMoved(point)],
+                egui::Modifiers::NONE,
+            );
+        }
+        assert!(app.schematic_lasso_select.as_ref().is_some_and(|points| points.len() >= 3));
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(target, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.schematic_lasso_select.is_none());
+        let document = app.schematic.as_ref().expect("schematic");
+        assert_eq!(document.selection_count(), 1);
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(component_id)));
+        assert_eq!(document.undo_len(), 0);
+        assert!(app.schematic_notice.text.contains("Selected 1 object"));
+    }
+
+    #[test]
+    fn schematic_class_assignment_inspector_lists_component_classes() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.schematic
+            .as_mut()
+            .expect("schematic")
+            .apply_field_table_edits(&[(component_id, "Component Class", "HighCurrent")])
+            .expect("component class field");
+        let (nets, components) = app.schematic_class_assignment_rows();
+        assert!(nets.is_empty());
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].0, component_id);
+        assert_eq!(components[0].2, vec!["HighCurrent".to_string()]);
+        app.show_net_navigator = true;
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::SidePanel::left("test-class-assignments").show(context, |ui| {
+                app.schematic_net_panel(ui);
+            });
+        });
+        assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn schematic_switch_to_pcb_editor_opens_the_project_board() {
+        let directory = temp_dir();
+        let (project, root, _child, board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project);
+        app.open_schematic(root);
+        assert_eq!(app.mode, StudioMode::Schematic);
+        app.run_schematic_action(SchematicAction::SwitchToPcbEditor);
+        assert_eq!(app.mode, StudioMode::Board);
+        assert_eq!(app.state.path(), Some(board.as_path()));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

@@ -344,8 +344,8 @@ and rule areas resolve net/component classes, and project net settings drive
 `undefined_netclass` ERC. Connected drag keeps attached wire ends and markers,
 wire start/end points edit in Properties, selected wire vertices drag with live
 preview, split and 45° dogleg context actions edit wire geometry, and automatic
-junctions normalize after edits, and whole wire segments drag with live preview and junction maintenance. Lasso/pin selection
-and T-interior connection handling, full class-assignment inspection and schematic-to-PCB rule
+junctions normalize after edits, and whole wire segments drag with live preview and junction maintenance. Lasso selection selects fully enclosed objects with a freehand polygon; the Net Navigator lists derived class assignments. Pin selection
+and T-interior connection handling, explicit class precedence/override editing and schematic-to-PCB rule
 transfer, complete rule-area semantics, remaining graphic tool dialogs and
 text boxes/tables/images, a full symbol library manager/editor, reused-sheet
 annotation/instance tables and cross-probing are not implemented.
@@ -411,9 +411,9 @@ inside schematics or project-wide file navigation yet.
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
 T-interior connection handling, remaining graphic
-tool dialogs and text boxes/tables/images, full
-class-assignment inspection and schematic-to-PCB rule transfer, complete
-rule-area semantics, lasso/pin selection, a full symbol library manager/editor,
+tool dialogs and text boxes/tables/images, explicit class precedence/override
+editing and schematic-to-PCB rule transfer, complete
+rule-area semantics, pin selection, a full symbol library manager/editor,
 reused-sheet annotation/instance tables and full import/export workflows are
 not implemented; cross-probing is not implemented;
 native open/save

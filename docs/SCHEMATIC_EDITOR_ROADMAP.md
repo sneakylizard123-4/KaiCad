@@ -1,5 +1,10 @@
 # KaiCad Schematic Editor Porting Roadmap
 
+> **Scope note (2026-12-26):** This schematic-only scope is superseded by the
+> [KiCad 10 porting roadmap](KICAD_PORTING_ROADMAP.md). Use this document for
+> its detailed schematic work slices, but not as the product direction. KaiCad
+> targets full KiCad 10 parity, including the PCB editor and companion tools.
+
 ## Purpose
 
 This roadmap defines the next porting sequence for making KaiCad a usable KiCad-compatible **schematic editor** (schematic-only for now). It is grounded in the current codebase state on `main` and the read-only fixture projects under `/home/sneak/KicadProjects/` (primary reference: `mesh_hand`).
@@ -116,7 +121,7 @@ multi-object move/delete, Cut/Copy/Paste/Duplicate with fresh deterministic
 UUIDs and general/custom field add/edit/remove, plus field style/position/
 visibility controls, selected-label renaming and orientation editing (UI-14,
 UI-21) and undoable child-sheet rename/delete/reorder (UI-22). **Remaining:**
-lasso selection, general property dialogs beyond Symbol Properties, dialog Show Name/Italic/Bold style flags and existing-field rename, Edit Symbol/Edit Library Symbol/Simulation Model and Embedded Files actions, modal U/V/F dialogs and T-interior connection handling.
+general property dialogs beyond Symbol Properties, dialog Show Name/Italic/Bold style flags and existing-field rename, Edit Symbol/Edit Library Symbol/Simulation Model and Embedded Files actions, modal U/V/F dialogs and T-interior connection handling.
 
 **Scope**
 - Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
@@ -134,7 +139,7 @@ lasso selection, general property dialogs beyond Symbol Properties, dialog Show 
 
 **Goal:** Wire tool behaves like KiCad for practical capture.
 
-**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset; UI-21 added KiCad rule IDs, the 12×12 pin-conflict matrix, driver rules, persisted rule severities/exclusions and editable label orientation. UI-24 added typed buses, bus entries, a continuous `B` bus tool, and rendered/round-tripped bus objects; UI-25 added interactive line/rectangle/circle/arc/bus-entry tools, bus and graphic selection/editing, and bus-label member expansion with `net_not_bus_member`, conflicting bus label names and bus-entry-aware dangling checks. UI-26 added bus aliases, unfolding and bus-net member synthesis; UI-27 added directive labels, rule areas, class resolution and `undefined_netclass` ERC; UI-28 added connected drag, wire endpoint editing and automatic junction normalization; UI-29 added wire vertex drag, wire splitting and a 45-degree dogleg bend; UI-30 added whole wire segment drag with junction maintenance. T-interior connection handling, multi-bend routing, full class-assignment UI/transfer and complete rule-area semantics remain open.
+**Status note:** UI-12 landed pin/wire-endpoint/junction snapping, automatic junction creation on T/three-end connections and free/90-degree/45-degree wire line modes; UI-13 landed prefix-based reference annotation that preserves unique references; UI-14 landed deterministic geometry-derived connectivity, Net Navigator highlighting and an interactive ERC window/markers over the modeled pin/wire/label subset; UI-21 added KiCad rule IDs, the 12×12 pin-conflict matrix, driver rules, persisted rule severities/exclusions and editable label orientation. UI-24 added typed buses, bus entries, a continuous `B` bus tool, and rendered/round-tripped bus objects; UI-25 added interactive line/rectangle/circle/arc/bus-entry tools, bus and graphic selection/editing, and bus-label member expansion with `net_not_bus_member`, conflicting bus label names and bus-entry-aware dangling checks. UI-26 added bus aliases, unfolding and bus-net member synthesis; UI-27 added directive labels, rule areas, class resolution and `undefined_netclass` ERC; UI-28 added connected drag, wire endpoint editing and automatic junction normalization; UI-29 added wire vertex drag, wire splitting and a 45-degree dogleg bend; UI-30 added whole wire segment drag with junction maintenance. T-interior connection handling, multi-bend routing, explicit class precedence/override editing and schematic-to-PCB class transfer and complete rule-area semantics remain open.
 
 **Scope**
 - Endpoint snapping to pin endpoints/junctions/wire endpoints (not grid-only).

@@ -155,9 +155,9 @@ expansion with aliases, bus unfolding into entry/wire/label placements,
 bus-net synthesis with bus-aware ERC, directive labels and rule areas with
 net/component class resolution and `undefined_netclass` ERC, and reused
 child-sheet instances with deterministic cloned object ids. Footprint/pad
-editing, full class-assignment inspection and schematic-to-PCB rule transfer,
-complete rule-area semantics, remaining graphic tool dialogs and
-text boxes/tables/images, lasso/pin selection, a full symbol library
+editing, explicit class precedence/override editing and schematic-to-PCB rule
+transfer, complete rule-area semantics, remaining graphic tool dialogs and
+text boxes/tables/images, pin selection, a full symbol library
 manager/editor, reused-sheet annotation tables and cross-probing remain
 unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
@@ -783,7 +783,7 @@ labels/rule areas with class assignments, connected pointer/`G` drag that keeps
 attached wire ends and markers, Properties wire start/end editing, wire vertex
 drag with split and 45-degree dogleg context actions, and automatic junction
 normalization, and whole-segment drag with live preview and junction maintenance.
-Footprint/pad/via placement and T-interior connection handling, full class-assignment inspection and
+Footprint/pad/via placement and T-interior connection handling, explicit class precedence/override editing and
 schematic-to-PCB rule transfer, complete rule-area semantics, full graphic tool
 dialogs, a full library manager/editor, reused-sheet annotation tables, general
 preferences and cross-probing remain unimplemented. The window uses eframe/glow for presentation but the board image

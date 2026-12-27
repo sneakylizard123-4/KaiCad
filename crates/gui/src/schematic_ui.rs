@@ -276,7 +276,7 @@ define_schematic_actions! {
 
     // Right toolbar, in native order.
     RectangleSelection => ("Rectangle", Some("Set selection mode to use rectangle"), None, Cursor, true),
-    LassoSelection => ("Lasso", Some("Set selection mode to use polygon lasso"), None, Lasso, false),
+    LassoSelection => ("Lasso", Some("Set selection mode to use polygon lasso"), None, Lasso, true),
     HighlightNets => ("Highlight Nets", Some("Highlight wires and pins of a net"), None, NetHighlight, true),
     PlaceSymbols => ("Place Symbols", None, Some("A"), AddComponent, true),
     PlacePowerSymbols => ("Place Power Symbols", None, Some("P"), AddPower, true),

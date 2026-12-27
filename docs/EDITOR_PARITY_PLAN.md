@@ -22,14 +22,16 @@ and automatic junction normalization slice, the UI-29 wire vertex drag,
 split and 45-degree dogleg slice, the UI-30 whole wire segment drag with
 junction maintenance slice, the UI-31 per-field Show checkbox and Symbol
 Properties (E) dialog slice, the UI-32 KiCad-style tabbed Symbol Properties
-dialog slice, and the UI-33 footprint chooser and schematic color themes slice
-are implemented and verified (702 workspace tests). Editing global/system
+dialog slice, the UI-33 footprint chooser and schematic color themes slice,
+and the UI-34 lasso selection, design-class inspector and Switch to PCB Editor
+slice are implemented (re-run the test count on a machine with the Rust
+toolchain). Editing global/system
 library tables and user/third-party
 global libraries, full library/symbol editing, T-interior connection handling,
-full class-assignment inspection
+explicit class precedence/override editing
 and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic
 tool dialogs and text boxes/tables/images, reused-sheet annotation tables,
-lasso/pin selection, remaining ERC providers and output workflows and a bounded
+pin selection, remaining ERC providers and output workflows and a bounded
 standalone PCB slice remain open.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
@@ -504,8 +506,8 @@ no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests
 - The launcher writes a sibling `.bak` before overwriting a schematic, keeps a
   hidden `.autosave.kicad_sch` snapshot while dirty and clears it on save, and
   persists schematic display settings under the `.kicad_pro` `kaicad` key.
-- **Still open:** lasso/pin selection, general object property dialogs,
-  full class-assignment inspection/transfer, complete rule-area semantics,
+- **Still open:** pin selection, general object property dialogs,
+  explicit class precedence/override editing and schematic-to-PCB class transfer, complete rule-area semantics,
   remaining graphic tool dialogs and text boxes/tables/images, full library
   manager/editor, remaining ERC providers, reused-sheet annotation tables,
   full import/export workflows,
@@ -954,7 +956,7 @@ Preferences labels. Total workspace tests: 618 (historical).
   placement, selection, move, clipboard, delete, net/component-class field
   editing, rule-area attribute editing, directive-label visibility and
   rule-area selection filter flags, canvas drawing and menu actions.
-- **Still open:** a class-assignment inspector and explicit precedence/override
+- **Still open:** explicit precedence/override
   editing, schematic-to-PCB netclass transfer, class-driven colors/DRC,
   rule-area circle/arc shapes, rule-area semantic effects on BOM/board/
   simulation beyond stored flags, and extra directive field properties.
@@ -1158,7 +1160,7 @@ Reference editing are implemented, UI-9 adds an automatic Selection Filter panel
 for object-type filtering, UI-10 adds live grid-snapped drag with one undoable
 commit, and UI-11 adds Shift/Ctrl additive selection, rectangle multi-select,
 clipboard cut/copy/paste/duplicate and general/custom field editing. UI-14 adds
-project-library symbol/power placement. Lasso/pin selection, general object
+project-library symbol/power placement. Pin selection, general object
 property dialogs, Bezier graphics and exact KiCad pin-decoration geometry remain
 open or source-preserved/approximate.
 

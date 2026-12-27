@@ -317,6 +317,8 @@ pub enum SchematicSelectionMode {
     Cursor,
     /// Dragging empty canvas draws a selection rectangle.
     Rectangle,
+    /// Dragging empty canvas draws a freehand lasso that selects enclosed objects.
+    Lasso,
 }
 
 /// Objects copied from the root sheet for paste or duplicate.
@@ -1301,7 +1303,7 @@ impl SchematicDocument {
         self.selection_mode
     }
 
-    /// Choose between cursor/pan drags and rectangle selection drags.
+    /// Choose between cursor/pan, rectangle and lasso selection drags.
     pub fn set_selection_mode(&mut self, mode: SchematicSelectionMode) {
         self.selection_mode = mode;
     }
@@ -2271,6 +2273,115 @@ impl SchematicDocument {
                 if sheet_graphic_bounds(graphic).is_some_and(|[x0, y0, x1, y1]| {
                     x0 >= min_x && x1 <= max_x && y0 >= min_y && y1 <= max_y
                 }) {
+                    selections.push(SchematicSelection::SheetGraphic(graphic.id()));
+                }
+            }
+        }
+        self.pending_points.clear();
+        self.tool = SchematicTool::Select;
+        self.selections = selections;
+        self.selections.len()
+    }
+
+    /// Select objects fully enclosed by a schematic-space lasso polygon.
+    ///
+    /// The polygon closes automatically and needs at least three finite
+    /// vertices. Objects need all defining points and bounding-box corners
+    /// inside the polygon. The selection filter is respected and replaces the
+    /// current selection. Invalid input returns zero and leaves the selection
+    /// unchanged.
+    pub fn select_in_polygon(&mut self, polygon: &[Point]) -> usize {
+        if polygon.len() < 3
+            || polygon.iter().any(|point| !point.x.is_finite() || !point.y.is_finite())
+        {
+            return 0;
+        }
+        let inside = |point: &Point| point_in_polygon(*point, polygon);
+        let bounds_inside = |[x0, y0, x1, y1]: [f64; 4]| {
+            [
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ]
+            .iter()
+            .all(|corner| point_in_polygon(*corner, polygon))
+        };
+        let mut selections = Vec::new();
+        let active_id = self.active_sheet_id();
+        if self.filter.components {
+            for component in &self.data.components {
+                if self.sheet_of_component(component.id) != active_id {
+                    continue;
+                }
+                let symbol = resolve_schematic_symbol(&self.data, component);
+                let bounds = component_bounds(component, symbol);
+                if bounds.is_some_and(bounds_inside) {
+                    selections.push(SchematicSelection::Component(component.id));
+                }
+            }
+        }
+        if let Some(root) = self.active_sheet() {
+            if self.filter.wires {
+                for wire in &root.wires {
+                    if !wire.points.is_empty() && wire.points.iter().all(inside) {
+                        selections.push(SchematicSelection::Wire(wire.id));
+                    }
+                }
+                for bus in &root.buses {
+                    if !bus.points.is_empty() && bus.points.iter().all(inside) {
+                        selections.push(SchematicSelection::Bus(bus.id));
+                    }
+                }
+                for entry in &root.bus_entries {
+                    if inside(&entry.position) && inside(&entry.end()) {
+                        selections.push(SchematicSelection::BusEntry(entry.id));
+                    }
+                }
+            }
+            if self.filter.junctions {
+                for junction in &root.junctions {
+                    if inside(&junction.position) {
+                        selections.push(SchematicSelection::Junction(junction.id));
+                    }
+                }
+            }
+            if self.filter.no_connects {
+                for no_connect in &root.no_connects {
+                    if inside(&no_connect.position) {
+                        selections.push(SchematicSelection::NoConnect(no_connect.id));
+                    }
+                }
+            }
+            if self.filter.labels {
+                for label in &root.labels {
+                    if inside(&Point::new(label.position.x, label.position.y)) {
+                        selections.push(SchematicSelection::Label(label.id));
+                    }
+                }
+                if self.show_directive_labels {
+                    for label in &root.directive_labels {
+                        if inside(&label.position) {
+                            selections.push(SchematicSelection::DirectiveLabel(label.id));
+                        }
+                    }
+                }
+            }
+            if self.select_rule_areas {
+                for area in &root.rule_areas {
+                    if !self.show_directive_labels && area.is_directive_label_only() {
+                        continue;
+                    }
+                    if !area.points.is_empty() && area.points.iter().all(inside) {
+                        selections.push(SchematicSelection::RuleArea(area.id));
+                    }
+                }
+            }
+            for graphic in &root.graphics {
+                if !self.graphic_filter_allows(graphic) {
+                    continue;
+                }
+                if sheet_graphic_bounds(graphic).is_some_and(bounds_inside) {
                     selections.push(SchematicSelection::SheetGraphic(graphic.id()));
                 }
             }
@@ -9550,6 +9661,48 @@ mod tests {
         );
         assert_eq!(filtered.select_all(), 1);
         assert_eq!(filtered.select_in_rect(Point::new(f64::NAN, 0.0), Point::new(1.0, 1.0)), 0);
+    }
+
+    #[test]
+    fn lasso_polygon_selects_enclosed_objects_and_respects_filter_and_invalid_input() {
+        let mut document = SchematicDocument::demo();
+        let component_id = document.data().components[0].id;
+        let square = [
+            Point::new(-100.0, -100.0),
+            Point::new(300.0, -100.0),
+            Point::new(300.0, 300.0),
+            Point::new(-100.0, 300.0),
+        ];
+        assert_eq!(document.select_in_polygon(&square), 9);
+        let around_component = [
+            Point::new(48.0, 42.0),
+            Point::new(65.0, 42.0),
+            Point::new(65.0, 58.0),
+            Point::new(48.0, 58.0),
+        ];
+        assert_eq!(document.select_in_polygon(&around_component), 1);
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(component_id)));
+        // Short or non-finite input leaves the existing selection unchanged.
+        assert_eq!(document.select_in_polygon(&square[..2]), 0);
+        assert_eq!(document.selection_count(), 1);
+        assert_eq!(
+            document.select_in_polygon(&[
+                Point::new(f64::NAN, 0.0),
+                Point::new(1.0, 1.0),
+                Point::new(2.0, 2.0),
+            ]),
+            0
+        );
+        assert_eq!(document.selection_count(), 1);
+        document.set_selection_filter(SelectionFilter {
+            components: true,
+            wires: false,
+            junctions: false,
+            no_connects: false,
+            labels: false,
+        });
+        assert_eq!(document.select_in_polygon(&square), 1);
+        assert_eq!(document.selection(), Some(SchematicSelection::Component(component_id)));
     }
 
     #[test]

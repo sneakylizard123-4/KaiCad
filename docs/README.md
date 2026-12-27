@@ -6,6 +6,8 @@ known limitations are documented explicitly in each guide.
 
 ## Start here
 
+- [Agent guide](AGENTS.md) — scope, rules, read-only reference paths and checks
+  for coding agents.
 - [Repository README](../README.md) — project status, features, quick-start
   commands, workspace layout and roadmap summary.
 - [Development guide](DEVELOPMENT.md) — prerequisites, build/test/lint commands,
@@ -19,6 +21,8 @@ known limitations are documented explicitly in each guide.
 
 - [Product requirements](PRD.md) — product vision, users, scope and long-term
   requirements.
+- [KiCad 10 porting roadmap](KICAD_PORTING_ROADMAP.md) — authoritative plan
+  for full KiCad 10 parity in Rust, Linux first, with extra features deferred.
 - [Task list and plans](TODO.md) — completed increments, upcoming work,
   housekeeping, the 16-week foundation implementation plan, the long-range
   KiCad parity program, the Week 16 release brief and the historical Phase 1

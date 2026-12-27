@@ -211,8 +211,8 @@ context menus expose common actions, including wire split and 45-degree dogleg.
 Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit.
 Standalone Assign Footprints/CvPcb-style batch footprint assignment, theme
 import/export and non-schematic theme colors, full library
-management/editing, lasso/pin selection, dialog font-style flags (Show Name/Italic/Bold), Edit Symbol/Edit Library Symbol/Simulation Model actions and Embedded Files management, T-interior connection handling, a full class-assignment
-inspector and schematic-to-PCB rule transfer, remaining graphic tools and
+management/editing, pin selection, dialog font-style flags (Show Name/Italic/Bold), Edit Symbol/Edit Library Symbol/Simulation Model actions and Embedded Files management, T-interior connection handling, explicit class precedence/override
+editing and schematic-to-PCB rule transfer, remaining graphic tools and
 text boxes/tables/images, remaining rule-area semantics and pin-conflict ERC
 configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
 Simulator, Message), cross-probing, manufacturing outputs and full KiCad
