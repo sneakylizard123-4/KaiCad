@@ -34,7 +34,7 @@ KaiCad?** It is a source-inventory companion to the
 
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
-| Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic/board opening, dirty prompts, native file dialogs, launcher title/status fields, launcher hotkeys and project symbol library editor, schematic autosave/backup, per-project display settings | Templates/import, jobsets, local history, update manager, PCM, general project settings, diff/merge |
+| Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic/board opening, dirty prompts, native file dialogs, launcher title/status fields, launcher hotkeys and project symbol library editor, schematic autosave/backup, per-project display settings, template selector/copy, parts-only EAGLE schematic import, `.kicad_jobset` editor with `.kicad_prl` open-jobset persistence, git-backed `.history` snapshots/tags/restore (shells out to `git`) | Jobset runner/CLI, other third-party importers, update manager, PCM, general project settings, project archiver/downgrade, diff/merge and version-control UI |
 | Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, lasso selection, class-assignment inspector, menus/panels | Full library manager/editor, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and text boxes/tables/images, pin selection, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
@@ -389,7 +389,7 @@ courtyard clearance, marker exclusions, DRC job configs and JSON schemas
 | **3D Viewer** | `3d-viewer/` — 116 cpp files: cache/plugin manager, board adapter/copper/graphics, model viewer, OpenGL/raytrace renderer + shaders/SSAO, trackball/navlib/spacemouse, appearance controls, export image | Model-aware 3D viewer, realistic rendering and navigation, 3D model loading/caching and image export (KaiCad only has basic extruded software preview) |
 | **Page Layout Editor** | `pagelayout_editor/` — 28 cpp files: layout/frame/settings/undo/files, drawing tools, design inspector, properties, print/color/display options, import graphics | Entire `.kicad_wks` worksheet editor and custom title-block/plot-sheet workflow |
 | **PCB Calculator** | `pcb_calculator/` — 61 cpp files plus `common/transline_calculations` and attenuators | All calculators: board class, cable size, electrical spacing/creepage, color code, E-series, fusing current, galvanic corrosion, PTH size, resistor/divider/regulator, RF attenuators, track width, via size, wavelength and all transmission-line models |
-| **Project Manager extras** | `kicad/` menus/dialogs/jobs/PCM/update-manager/local-history/mergetool/import-project files | Project templates/start wizard, import/downgrade/archive, jobs runner/jobsets and destinations, local history/version control, update manager, PCM package manager, project diff/merge UI, backup/recovery |
+| **Project Manager extras** | `kicad/` menus/dialogs/jobs/PCM/update-manager/local-history/mergetool/import-project files | **Partial:** template selector/copy, parts-only EAGLE schematic import, `.kicad_jobset` create/open/edit/save with `.kicad_prl` `open_jobsets`, and git-backed `.history` snapshots/save tags/restore with backups. Missing: start wizard, other importers, downgrade/archive, jobs runner/execution/destinations, Git Commit/diff-merge UI, update manager, PCM package manager |
 | **Plugin system / PCM** | `plugins/` (56 cpp: IDF/OCE-STEP/VRML/X3D loaders, dynamic loader, MDW git backend), `kicad/pcm/`, `common/api` plugin manager | Dynamic native plugin loaders, sandboxing/signing, PCM repositories/downloads/install UI, plugin execution inside editors, Python manager |
 | **Serial/space navigation** | `common/spacenav` | Spacemouse/3D navigation device support |
 
@@ -412,10 +412,13 @@ courtyard clearance, marker exclusions, DRC job configs and JSON schemas
 - Project/jobs/git/API: project downgrade, jobset run, API server, merge tool,
   git merge driver, generic import.
 
-**Unported jobs architecture (`common/jobs`, 126 files):** jobset registry/
-dispatcher, destinations, archive/copy-file/execute-command jobs, all
+**Partly ported jobs architecture (`common/jobs`, 126 files):** KaiCad has a
+`.kicad_jobset` JSON editor with KiCad's `meta.version=1`/`jobs`/`outputs`/`only`
+schema, a static common job-type catalog, default folder/archive outputs and
+unknown-type preservation, but no job execution. Unported: jobset registry/
+dispatcher, destinations, archive/copy-file/execute-command execution, all
 export/import/diff/DRC/ERC/upgrade/downgrade job classes, jobs runner UI and
-typed `resources/schemas/jobs.v1.json`. KaiCad has no jobset format or runner.
+typed `resources/schemas/jobs.v1.json`.
 
 **Unported API and automation:** modern IPC API (`common/api`, `api/proto`,
 `api/schemas/api.v1.schema.json`) with command/task/job schemas, cross-probe,
@@ -454,7 +457,8 @@ testing and project persistence tailored to egui; those are not expected to
 mirror KiCad's wxWidgets internals. Missing user-visible equivalents include
 preferences/setup dialogs, configurable grids/colors/hotkeys/toolbars, autosave/
 recovery, panel layout persistence, context menus, cross-editor clipboard
-classification and local history.
+classification and version-control/diff-merge UI (local history snapshots and
+restore are partly ported through the `git` command).
 
 ## 6. Schema and protocol assets not yet represented
 

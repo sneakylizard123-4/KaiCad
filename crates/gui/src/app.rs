@@ -33,8 +33,12 @@ use crate::footprint_catalog::{
     FootprintCatalog, FootprintChoice, FootprintMetadata, FootprintPreview, PreviewGraphic,
     PreviewGraphicShape, PreviewLayer,
 };
+use crate::jobset::{JOB_TYPES, Jobset, JobsetOutputKind, title_for_kind};
 use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
+use crate::local_history::{self, HistorySnapshot};
+use crate::project_import;
+use crate::project_template::{self, ProjectTemplate};
 use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
 use crate::schematic::{
     AnnotationMode, AnnotationNumbering, AnnotationOptions, AnnotationScope, AnnotationSortOrder,
@@ -2523,6 +2527,9 @@ enum FileMode {
     SaveSchematic,
     ExportNetlist,
     ExportBom,
+    NewJobset,
+    OpenJobset,
+    ImportEagle,
 }
 
 impl FileMode {
@@ -2536,15 +2543,19 @@ impl FileMode {
             Self::SaveSchematic => "Save KiCad schematic as",
             Self::ExportNetlist => "Export KiCad netlist",
             Self::ExportBom => "Export bill of materials",
+            Self::NewJobset => "New Jobset File",
+            Self::OpenJobset => "Open Jobset File",
+            Self::ImportEagle => "Import EAGLE Schematic",
         }
     }
 
     fn action(self) -> &'static str {
         match self {
-            Self::NewProject => "Create",
-            Self::OpenProject | Self::OpenBoard | Self::OpenSchematic => "Open",
+            Self::NewProject | Self::NewJobset => "Create",
+            Self::OpenProject | Self::OpenBoard | Self::OpenSchematic | Self::OpenJobset => "Open",
             Self::SaveBoard | Self::SaveSchematic => "Save",
             Self::ExportNetlist | Self::ExportBom => "Export",
+            Self::ImportEagle => "Import",
         }
     }
 }
@@ -2558,11 +2569,16 @@ struct FileDialog {
 
 enum LauncherAction {
     NewProject,
+    NewProjectFromTemplate,
     OpenProject,
     OpenRecent(PathBuf),
     ClearRecentProjects,
     CloseProject,
     OpenTreeEntry(PathBuf, ProjectTreeEntryKind),
+    NewJobset,
+    OpenJobset,
+    ShowLocalHistory,
+    ImportEagle,
     Redraw,
     Launch(LauncherTool),
     ManageSymbolLibraries,
@@ -2580,6 +2596,8 @@ enum PendingAction {
     OpenBoard(PathBuf),
     OpenProject(PathBuf),
     CreateProject(PathBuf),
+    CreateProjectFromTemplate { path: PathBuf, template: PathBuf },
+    ImportEagle { input: PathBuf, project: PathBuf },
     RevertSchematic(PathBuf),
     CloseProject,
     Quit,
@@ -2968,6 +2986,21 @@ pub struct StudioApp {
     launcher_assets: LauncherAssets,
     schematic_assets: SchematicAssets,
     launcher_notice: Notice,
+    show_template_selector: bool,
+    templates: Vec<ProjectTemplate>,
+    selected_template: usize,
+    pending_template: Option<PathBuf>,
+    jobset: Option<Jobset>,
+    show_jobset_window: bool,
+    jobset_selected_job: Option<usize>,
+    jobset_selected_output: Option<usize>,
+    jobset_new_kind: usize,
+    jobset_notice: String,
+    show_local_history: bool,
+    local_history_snapshots: Vec<HistorySnapshot>,
+    local_history_selected: Option<usize>,
+    local_history_confirm: bool,
+    local_history_notice: String,
     layer_visibility: LayerVisibility,
     show_drc_markers: bool,
     grid: GridSetting,
@@ -3153,6 +3186,21 @@ impl StudioApp {
             launcher_assets: LauncherAssets::load(ctx),
             schematic_assets: SchematicAssets::load(ctx),
             launcher_notice: Notice::info(""),
+            show_template_selector: false,
+            templates: Vec::new(),
+            selected_template: 0,
+            pending_template: None,
+            jobset: None,
+            show_jobset_window: false,
+            jobset_selected_job: None,
+            jobset_selected_output: None,
+            jobset_new_kind: 0,
+            jobset_notice: String::new(),
+            show_local_history: false,
+            local_history_snapshots: Vec::new(),
+            local_history_selected: None,
+            local_history_confirm: false,
+            local_history_notice: String::new(),
             layer_visibility: LayerVisibility::default(),
             show_drc_markers: false,
             grid: GridSetting::default(),
@@ -3726,11 +3774,302 @@ impl StudioApp {
     }
 
     fn open_new_project_dialog(&mut self) {
+        self.pending_template = None;
         self.request_file_picker(FileMode::NewProject);
     }
 
     fn open_project_dialog(&mut self) {
         self.request_file_picker(FileMode::OpenProject);
+    }
+
+    fn open_template_selector(&mut self) {
+        self.templates = project_template::discover_templates();
+        if self.selected_template >= self.templates.len() {
+            self.selected_template = 0;
+        }
+        self.show_template_selector = true;
+    }
+
+    fn remember_open_jobset(&mut self, jobset_path: &Path) {
+        let Some(project_path) = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project_path.clone())
+        else {
+            return;
+        };
+        if let Err(error) = remember_open_jobset_path(&project_path, jobset_path) {
+            self.jobset_notice = format!("Could not update .kicad_prl: {error}");
+        }
+    }
+
+    fn reopen_open_jobsets(&mut self) {
+        let Some(project_path) = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project_path.clone())
+        else {
+            return;
+        };
+        let paths = load_open_jobsets(&project_path);
+        if let Some(path) = paths.iter().find(|path| path.is_file())
+            && let Ok(jobset) = Jobset::load(path)
+        {
+            self.jobset = Some(jobset);
+            self.show_jobset_window = true;
+            self.jobset_selected_job = None;
+            self.jobset_selected_output = None;
+            self.jobset_notice = format!("Reopened jobset {}", path.display());
+        }
+    }
+
+    fn new_jobset_from_path(&mut self, path: PathBuf) {
+        let path = if path.extension().is_none() {
+            path.with_extension("kicad_jobset")
+        } else {
+            path
+        };
+        if path.exists() {
+            let message = format!("Jobset already exists: {}", path.display());
+            self.launcher_notice = Notice::error(message.clone());
+            self.jobset_notice = message;
+            return;
+        }
+        match Jobset::create(&path) {
+            Ok(jobset) => {
+                let message = format!("Created jobset {}", path.display());
+                self.jobset = Some(jobset);
+                self.show_jobset_window = true;
+                self.jobset_selected_job = None;
+                self.jobset_selected_output = None;
+                self.jobset_notice = message.clone();
+                self.launcher_notice = Notice::info(message);
+                self.remember_open_jobset(&path);
+            }
+            Err(error) => {
+                let message = format!("Could not create jobset: {error}");
+                self.launcher_notice = Notice::error(message.clone());
+                self.jobset_notice = message;
+            }
+        }
+    }
+
+    fn open_jobset_from_path(&mut self, path: PathBuf) {
+        match Jobset::load(&path) {
+            Ok(jobset) => {
+                let message = format!("Opened jobset {}", path.display());
+                self.jobset = Some(jobset);
+                self.show_jobset_window = true;
+                self.jobset_selected_job = None;
+                self.jobset_selected_output = None;
+                self.jobset_notice = message.clone();
+                self.launcher_notice = Notice::info(message);
+                self.remember_open_jobset(&path);
+            }
+            Err(error) => {
+                let message = format!("Could not open jobset: {error}");
+                self.launcher_notice = Notice::error(message.clone());
+                self.jobset_notice = message;
+            }
+        }
+    }
+
+    fn import_eagle_from_path(&mut self, input: PathBuf) {
+        if !input.is_file() {
+            self.launcher_notice = Notice::error(format!(
+                "EAGLE schematic not found: {}",
+                input.display()
+            ));
+            return;
+        }
+        let project = input.with_extension("kicad_pro");
+        if project.exists() {
+            self.launcher_notice = Notice::error(format!(
+                "Project already exists: {}",
+                project.display()
+            ));
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.dirty_prompt =
+                Some(DirtyPrompt { action: PendingAction::ImportEagle { input, project } });
+            return;
+        }
+        self.import_eagle_now(input, project);
+    }
+
+    fn import_eagle_now(&mut self, input: PathBuf, project: PathBuf) {
+        match project_import::import_eagle_schematic(&input, &project) {
+            Ok(summary) => match kicad_parser::ProjectBundle::load(&project) {
+                Ok(bundle) => {
+                    self.activate_project_bundle(bundle, &project, true);
+                    let mut text = format!(
+                        "Imported {} component(s) from {} into {}.",
+                        summary.imported_components,
+                        input.display(),
+                        project.display()
+                    );
+                    for warning in &summary.warnings {
+                        text.push(' ');
+                        text.push_str(warning);
+                    }
+                    self.launcher_notice = Notice::info(text.clone());
+                    self.schematic_notice = Notice::info(text);
+                }
+                Err(error) => {
+                    self.launcher_notice = Notice::error(format!(
+                        "Imported project could not be loaded: {error}"
+                    ));
+                }
+            },
+            Err(error) => {
+                self.launcher_notice = Notice::error(format!("EAGLE import failed: {error}"));
+            }
+        }
+    }
+
+    fn local_history_project_dir(&self) -> Option<PathBuf> {
+        self.loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project_path.as_deref())
+            .and_then(Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    fn refresh_local_history(&mut self) {
+        let Some(directory) = self.local_history_project_dir() else {
+            self.local_history_snapshots.clear();
+            self.local_history_selected = None;
+            return;
+        };
+        match local_history::list_snapshots(&directory) {
+            Ok(snapshots) => {
+                self.local_history_snapshots = snapshots;
+                if self.local_history_snapshots.is_empty() {
+                    self.local_history_selected = None;
+                } else {
+                    let valid = matches!(
+                        self.local_history_selected,
+                        Some(index) if index < self.local_history_snapshots.len()
+                    );
+                    if !valid {
+                        self.local_history_selected = Some(0);
+                    }
+                }
+            }
+            Err(error) => {
+                self.local_history_snapshots.clear();
+                self.local_history_selected = None;
+                self.local_history_notice =
+                    format!("Could not read local history: {error}");
+            }
+        }
+    }
+
+    fn open_local_history(&mut self) {
+        if self.local_history_project_dir().is_none() {
+            self.launcher_notice =
+                Notice::error("Open a project before viewing local history.");
+            return;
+        }
+        self.show_local_history = true;
+        self.local_history_confirm = false;
+        self.local_history_notice.clear();
+        self.refresh_local_history();
+        if self.local_history_snapshots.is_empty() {
+            self.local_history_notice = "No snapshots yet. Snapshots are saved when you create or save the project, or with Create Snapshot Now.".to_string();
+        }
+    }
+
+    fn record_history_snapshot(&mut self, label: &str, tag: Option<&str>) {
+        let Some(directory) = self.local_history_project_dir() else {
+            return;
+        };
+        match local_history::snapshot_project(&directory, label) {
+            Ok(snapshot) => {
+                if let Some(tag) = tag
+                    && let Err(error) = local_history::tag_save(&directory, tag)
+                {
+                    self.local_history_notice = format!("Could not tag snapshot: {error}");
+                }
+                if let Some(snapshot) = snapshot {
+                    self.local_history_notice =
+                        format!("Saved snapshot: {}", snapshot.summary);
+                }
+                if self.show_local_history {
+                    self.refresh_local_history();
+                }
+            }
+            Err(error) => {
+                self.local_history_notice = format!("Local history error: {error}");
+            }
+        }
+    }
+
+    fn restore_local_history_snapshot(&mut self, hash: String) {
+        let Some(directory) = self.local_history_project_dir() else {
+            self.local_history_notice = "Open a project before restoring local history.".to_string();
+            return;
+        };
+        let project_path = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project_path.clone());
+        match local_history::restore_snapshot(&directory, &hash) {
+            Ok(restored) => {
+                self.local_history_confirm = false;
+                let message = format!(
+                    "Restored {} file(s). Overwritten files were backed up.",
+                    restored.len()
+                );
+                if let Some(project_path) = project_path {
+                    self.loaded_project = None;
+                    self.project_tree = None;
+                    self.open_project_now(project_path);
+                }
+                self.show_local_history = true;
+                self.refresh_local_history();
+                self.local_history_notice = message;
+            }
+            Err(error) => {
+                self.local_history_notice = format!("Could not restore snapshot: {error}");
+            }
+        }
+    }
+
+    fn create_project_from_template_now(&mut self, path: PathBuf, template: PathBuf) {
+        if !is_project_path(&path) {
+            self.launcher_notice = Notice::error("Project files must use the .kicad_pro extension");
+            return;
+        }
+        if path.exists() {
+            self.launcher_notice =
+                Notice::error(format!("Project already exists: {}", path.display()));
+            return;
+        }
+        if let Err(error) = project_template::create_project_from_template(&template, &path) {
+            self.launcher_notice =
+                Notice::error(format!("Could not create project from template: {error}"));
+            return;
+        }
+        let root_path = path.with_extension("kicad_sch");
+        if !root_path.exists() {
+            let mut stub = SchematicDocument::empty();
+            if let Err(error) = stub.save_path(&root_path) {
+                self.launcher_notice = Notice::error(format!(
+                    "Could not create root schematic {}: {error}",
+                    root_path.display()
+                ));
+                return;
+            }
+        }
+        match kicad_parser::ProjectBundle::load(&path) {
+            Ok(bundle) => self.activate_project_bundle(bundle, &path, true),
+            Err(error) => {
+                self.launcher_notice = Notice::error(error.to_string());
+            }
+        }
     }
 
     fn persist_recent_projects(&mut self) {
@@ -3756,6 +4095,16 @@ impl StudioApp {
         if path.exists() {
             self.launcher_notice =
                 Notice::error(format!("Project already exists: {}", path.display()));
+            return;
+        }
+        if let Some(template) = self.pending_template.take() {
+            if self.has_unsaved_changes() {
+                self.dirty_prompt = Some(DirtyPrompt {
+                    action: PendingAction::CreateProjectFromTemplate { path, template },
+                });
+                return;
+            }
+            self.create_project_from_template_now(path, template);
             return;
         }
         if self.has_unsaved_changes() {
@@ -3833,6 +4182,17 @@ impl StudioApp {
             self.schematic_path_input.clear();
             self.clear_schematic_property_editor();
             self.mode = StudioMode::Schematic;
+            self.jobset = None;
+            self.show_jobset_window = false;
+            self.jobset_selected_job = None;
+            self.jobset_selected_output = None;
+            self.jobset_notice.clear();
+            self.show_local_history = false;
+            self.local_history_snapshots.clear();
+            self.local_history_selected = None;
+            self.local_history_confirm = false;
+            self.local_history_notice.clear();
+            self.reopen_open_jobsets();
         }
         self.launcher_visible = true;
         self.file_dialog = None;
@@ -3846,6 +4206,9 @@ impl StudioApp {
         self.launcher_notice = Notice::info(text.clone());
         self.schematic_notice = Notice::info(text);
         self.remember_project(path);
+        if created {
+            self.record_history_snapshot("Created project", Some("project"));
+        }
     }
 
     fn open_project(&mut self, path: PathBuf) {
@@ -3887,6 +4250,7 @@ impl StudioApp {
     }
 
     fn close_project_now(&mut self) {
+        self.record_history_snapshot("Autosave", None);
         self.loaded_project = None;
         self.project_tree = None;
         self.schematic = Some(SchematicDocument::empty());
@@ -3914,6 +4278,18 @@ impl StudioApp {
         self.footprint_catalog_base = None;
         self.footprint_metadata_cache.clear();
         self.footprint_preview_cache.clear();
+        self.jobset = None;
+        self.show_jobset_window = false;
+        self.jobset_selected_job = None;
+        self.jobset_selected_output = None;
+        self.jobset_notice.clear();
+        self.show_local_history = false;
+        self.local_history_snapshots.clear();
+        self.local_history_selected = None;
+        self.local_history_confirm = false;
+        self.local_history_notice.clear();
+        self.pending_template = None;
+        self.show_template_selector = false;
         self.launcher_notice = Notice::info("Project closed.");
         self.schematic_notice = Notice::info("Project closed.");
         self.refresh_schematic_catalog();
@@ -3922,7 +4298,12 @@ impl StudioApp {
     fn perform_launcher_action(&mut self, ctx: &egui::Context, action: LauncherAction) {
         match action {
             LauncherAction::NewProject => self.open_new_project_dialog(),
+            LauncherAction::NewProjectFromTemplate => self.open_template_selector(),
             LauncherAction::OpenProject => self.open_project_dialog(),
+            LauncherAction::NewJobset => self.request_file_picker(FileMode::NewJobset),
+            LauncherAction::OpenJobset => self.request_file_picker(FileMode::OpenJobset),
+            LauncherAction::ShowLocalHistory => self.open_local_history(),
+            LauncherAction::ImportEagle => self.request_file_picker(FileMode::ImportEagle),
             LauncherAction::OpenRecent(path) => self.open_project(path),
             LauncherAction::CloseProject => self.close_project(),
             LauncherAction::OpenTreeEntry(path, kind) => match kind {
@@ -4007,6 +4388,7 @@ impl StudioApp {
     }
 
     fn quit_now(&mut self, ctx: &egui::Context) {
+        self.record_history_snapshot("Autosave", None);
         self.dirty_prompt = None;
         self.file_dialog = None;
         self.picker_request = None;
@@ -4026,6 +4408,12 @@ impl StudioApp {
             PendingAction::OpenBoard(path) => self.open_board_now(path),
             PendingAction::OpenProject(path) => self.open_project_now(path),
             PendingAction::CreateProject(path) => self.create_project_now(path),
+            PendingAction::CreateProjectFromTemplate { path, template } => {
+                self.create_project_from_template_now(path, template);
+            }
+            PendingAction::ImportEagle { input, project } => {
+                self.import_eagle_now(input, project);
+            }
             PendingAction::RevertSchematic(path) => self.revert_schematic_now(path),
             PendingAction::CloseProject => self.close_project_now(),
             PendingAction::Quit => self.quit_now(ctx),
@@ -4336,6 +4724,7 @@ impl StudioApp {
                 self.recent_documents.remember(LauncherDocumentKind::Schematic, &path);
                 self.refresh_schematic_catalog();
                 self.persist_project_display_settings();
+                self.record_history_snapshot("Save schematic", Some("schematic"));
                 true
             }
             Err(error) => {
@@ -4364,6 +4753,7 @@ impl StudioApp {
                 if self.launcher_visible {
                     self.launcher_notice = self.state.notice().clone();
                 }
+                self.record_history_snapshot("Save board", Some("board"));
                 true
             }
             Err(_) => false,
@@ -4529,6 +4919,14 @@ impl StudioApp {
             ),
             FileMode::ExportNetlist => ("KiCad Netlist", vec!["net".to_string()], true),
             FileMode::ExportBom => ("CSV", vec!["csv".to_string()], true),
+            FileMode::NewJobset | FileMode::OpenJobset => (
+                "KiCad Jobset",
+                vec!["kicad_jobset".to_string()],
+                mode == FileMode::NewJobset,
+            ),
+            FileMode::ImportEagle => {
+                ("EAGLE Schematic", vec!["sch".to_string()], false)
+            }
         };
         let (directory, file_name) = match mode {
             FileMode::NewProject => {
@@ -4541,6 +4939,10 @@ impl StudioApp {
             FileMode::OpenBoard | FileMode::SaveBoard => split_picker_path(&self.suggested_path()),
             FileMode::ExportNetlist => split_picker_path(&self.suggested_export_path("net")),
             FileMode::ExportBom => split_picker_path(&self.suggested_export_path("csv")),
+            FileMode::NewJobset => {
+                (std::env::current_dir().ok(), Some("jobs.kicad_jobset".to_string()))
+            }
+            FileMode::OpenJobset | FileMode::ImportEagle => (std::env::current_dir().ok(), None),
         };
         FilePickerRequest {
             title: mode.title().to_string(),
@@ -4597,6 +4999,12 @@ impl StudioApp {
                 FileMode::NewProject | FileMode::OpenProject => {
                     self.launcher_notice = Notice::error("Enter a project path first.");
                 }
+                FileMode::NewJobset | FileMode::OpenJobset => {
+                    self.launcher_notice = Notice::error("Enter a jobset path first.");
+                }
+                FileMode::ImportEagle => {
+                    self.launcher_notice = Notice::error("Enter an EAGLE schematic path first.");
+                }
                 FileMode::OpenSchematic => {
                     self.mode = StudioMode::Schematic;
                     self.report_error("Enter a schematic path first.");
@@ -4623,7 +5031,10 @@ impl StudioApp {
                 FileMode::OpenProject => {
                     path.set_extension("kicad_pro");
                 }
-                FileMode::NewProject => {}
+                FileMode::NewJobset => {
+                    path.set_extension("kicad_jobset");
+                }
+                FileMode::NewProject | FileMode::OpenJobset | FileMode::ImportEagle => {}
                 FileMode::SaveBoard => {
                     path.set_extension("kicad_pcb");
                 }
@@ -4671,6 +5082,9 @@ impl StudioApp {
             }
             FileMode::ExportNetlist => self.export_schematic_netlist(&path),
             FileMode::ExportBom => self.export_schematic_bom(&path),
+            FileMode::NewJobset => self.new_jobset_from_path(path),
+            FileMode::OpenJobset => self.open_jobset_from_path(path),
+            FileMode::ImportEagle => self.import_eagle_from_path(path),
         }
     }
 
@@ -4760,6 +5174,9 @@ impl StudioApp {
             || self.footprint_chooser.is_some()
             || self.show_new_schematic_theme
             || self.show_about
+            || self.show_template_selector
+            || self.show_jobset_window
+            || self.show_local_history
             || self.show_hotkeys
             || self.show_preferences
             || self.show_schematic_setup
@@ -6384,6 +6801,509 @@ impl StudioApp {
             self.persist_project_display_settings();
             let label = self.schematic_grid.label(self.units);
             self.schematic_notice = Notice::info(format!("Grid: {label}"));
+        }
+    }
+
+    fn template_selector_window(&mut self, ctx: &egui::Context) {
+        if !self.show_template_selector {
+            return;
+        }
+        let mut open = true;
+        let mut use_template = false;
+        let mut cancel = false;
+        let mut selection = self.selected_template;
+        egui::Window::new("New Project from Template")
+            .id(egui::Id::new("kaicad-template-selector"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Select a KiCad project template. The template project basename is renamed to your project name.",
+                );
+                ui.add_space(4.0);
+                if self.templates.is_empty() {
+                    ui.label(
+                        "No templates were found. Add template folders under the KiCad user template directory or set KICAD_USER_TEMPLATE_DIR.",
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .id_salt("kaicad-template-list")
+                        .show(ui, |ui| {
+                            for (index, template) in self.templates.iter().enumerate() {
+                                if ui
+                                    .selectable_label(selection == index, template.title.as_str())
+                                    .on_hover_text(template.path.display().to_string())
+                                    .clicked()
+                                {
+                                    selection = index;
+                                }
+                            }
+                        });
+                    if let Some(template) = self.templates.get(selection) {
+                        ui.separator();
+                        ui.label(RichText::new(template.title.as_str()).strong());
+                        ui.label(
+                            RichText::new(template.path.display().to_string()).weak().small(),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(120.0)
+                            .id_salt("kaicad-template-description")
+                            .show(ui, |ui| {
+                                ui.label(if template.description.is_empty() {
+                                    "No template description."
+                                } else {
+                                    template.description.as_str()
+                                });
+                            });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.templates.is_empty(),
+                            egui::Button::new("Use Template...")
+                                .fill(ACCENT)
+                                .stroke(egui::Stroke::new(1.0_f32, ACCENT)),
+                        )
+                        .clicked()
+                    {
+                        use_template = true;
+                    }
+                });
+            });
+        self.selected_template = selection;
+        if !open || cancel {
+            self.show_template_selector = false;
+            self.pending_template = None;
+            return;
+        }
+        if use_template
+            && let Some(template) = self.templates.get(self.selected_template)
+        {
+            self.pending_template = Some(template.path.clone());
+            self.show_template_selector = false;
+            self.request_file_picker(FileMode::NewProject);
+        }
+    }
+
+    fn jobset_window(&mut self, ctx: &egui::Context) {
+        if !self.show_jobset_window {
+            return;
+        }
+        let Some(mut jobset) = self.jobset.take() else {
+            self.show_jobset_window = false;
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut save = false;
+        let mut selected_job = self.jobset_selected_job;
+        let mut selected_output = self.jobset_selected_output;
+        let mut new_kind = self.jobset_new_kind.min(JOB_TYPES.len().saturating_sub(1));
+        let mut notice = std::mem::take(&mut self.jobset_notice);
+        egui::Window::new("Jobset")
+            .id(egui::Id::new("kaicad-jobset-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(jobset.file_name()).strong());
+                    if jobset.dirty() {
+                        ui.label(RichText::new("(unsaved changes)").weak());
+                    }
+                });
+                ui.label(
+                    RichText::new(jobset.path().display().to_string()).weak().small(),
+                );
+                ui.separator();
+                ui.label(RichText::new("Jobs").strong());
+                if jobset.jobs().is_empty() {
+                    ui.label("No jobs yet. Add a job from the list below.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .id_salt("kaicad-jobset-jobs")
+                        .show(ui, |ui| {
+                            for (index, job) in jobset.jobs().iter().enumerate() {
+                                let source = job.source();
+                                let label = if source.is_empty() {
+                                    format!("#{} {}", index + 1, job.effective_description())
+                                } else {
+                                    format!(
+                                        "#{} [{}] {}",
+                                        index + 1,
+                                        source,
+                                        job.effective_description()
+                                    )
+                                };
+                                if ui
+                                    .selectable_label(selected_job == Some(index), label)
+                                    .clicked()
+                                {
+                                    selected_job = Some(index);
+                                }
+                            }
+                        });
+                }
+                ui.horizontal(|ui| {
+                    let selected = selected_job.filter(|index| *index < jobset.jobs().len());
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Move Up"))
+                        .clicked()
+                        && let Some(index) = selected
+                    {
+                        jobset.move_job_up(index);
+                        selected_job = Some(index.saturating_sub(1));
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Move Down"))
+                        .clicked()
+                        && let Some(index) = selected
+                    {
+                        jobset.move_job_down(index);
+                        if index + 1 < jobset.jobs().len() {
+                            selected_job = Some(index + 1);
+                        }
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Remove Job"))
+                        .clicked()
+                        && let Some(index) = selected
+                    {
+                        jobset.remove_job(index);
+                        selected_job = if jobset.jobs().is_empty() {
+                            None
+                        } else {
+                            Some(index.min(jobset.jobs().len() - 1))
+                        };
+                    }
+                });
+                if let Some(index) = selected_job.filter(|index| *index < jobset.jobs().len()) {
+                    let kind = jobset.jobs()[index].kind.clone();
+                    let current_description = jobset.jobs()[index].effective_description();
+                    ui.horizontal(|ui| {
+                        ui.label("Type:");
+                        ui.label(RichText::new(title_for_kind(&kind)).strong());
+                        ui.label(RichText::new(kind).monospace().weak());
+                    });
+                    ui.label("Description");
+                    let mut description = current_description;
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut description)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        jobset.set_job_description(index, &description);
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("kaicad-jobset-kind")
+                        .selected_text(
+                            JOB_TYPES
+                                .get(new_kind)
+                                .map(|info| info.title)
+                                .unwrap_or("Select job type"),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (index, info) in JOB_TYPES.iter().enumerate() {
+                                ui.selectable_value(&mut new_kind, index, info.title);
+                            }
+                        });
+                    if ui.button("Add Job").clicked()
+                        && let Some(info) = JOB_TYPES.get(new_kind)
+                    {
+                        let index = jobset.add_job(info.kind);
+                        selected_job = Some(index);
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("Outputs").strong());
+                if jobset.outputs().is_empty() {
+                    ui.label("No outputs. Add a folder or archive output.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(100.0)
+                        .id_salt("kaicad-jobset-outputs")
+                        .show(ui, |ui| {
+                            for (index, output) in jobset.outputs().iter().enumerate() {
+                                let label = format!(
+                                    "#{} [{}] {} -> {}",
+                                    index + 1,
+                                    output.kind.label(),
+                                    output.effective_description(),
+                                    output.output_path()
+                                );
+                                if ui
+                                    .selectable_label(selected_output == Some(index), label)
+                                    .clicked()
+                                {
+                                    selected_output = Some(index);
+                                }
+                            }
+                        });
+                }
+                if let Some(index) =
+                    selected_output.filter(|index| *index < jobset.outputs().len())
+                {
+                    let current_description = jobset.outputs()[index].effective_description();
+                    let current_path = jobset.outputs()[index].output_path().to_string();
+                    let included = jobset.jobs_for_output(index).len();
+                    let total = jobset.jobs().len();
+                    ui.label("Output description");
+                    let mut description = current_description;
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut description)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        jobset.set_output_description(index, &description);
+                    }
+                    ui.label("Output path");
+                    let mut output_path = current_path;
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut output_path)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        jobset.set_output_path(index, &output_path);
+                    }
+                    ui.label(
+                        RichText::new(if included == total {
+                            "Includes all jobs".to_string()
+                        } else {
+                            format!("Includes {included} of {total} job(s)")
+                        })
+                        .weak()
+                        .small(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Add Folder Output").clicked() {
+                        let index = jobset.add_output(JobsetOutputKind::Folder, "", "output");
+                        selected_output = Some(index);
+                    }
+                    if ui.button("Add Archive Output").clicked() {
+                        let index =
+                            jobset.add_output(JobsetOutputKind::Archive, "", "output.zip");
+                        selected_output = Some(index);
+                    }
+                    let selected =
+                        selected_output.filter(|index| *index < jobset.outputs().len());
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Remove Output"))
+                        .clicked()
+                        && let Some(index) = selected
+                    {
+                        jobset.remove_output(index);
+                        selected_output = if jobset.outputs().is_empty() {
+                            None
+                        } else {
+                            Some(index.min(jobset.outputs().len() - 1))
+                        };
+                    }
+                });
+                if !notice.is_empty() {
+                    ui.separator();
+                    ui.label(notice.as_str());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Save")
+                                .fill(ACCENT)
+                                .stroke(egui::Stroke::new(1.0_f32, ACCENT)),
+                        )
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        self.jobset_selected_job = selected_job;
+        self.jobset_selected_output = selected_output;
+        self.jobset_new_kind = new_kind;
+        if save {
+            match jobset.save() {
+                Ok(()) => {
+                    notice = format!("Saved jobset {}", jobset.path().display());
+                    self.launcher_notice = Notice::info(notice.clone());
+                    let path = jobset.path().to_path_buf();
+                    self.remember_open_jobset(&path);
+                }
+                Err(error) => {
+                    notice = format!("Could not save jobset: {error}");
+                    self.launcher_notice = Notice::error(notice.clone());
+                }
+            }
+        }
+        self.jobset_notice = notice;
+        if close || !open {
+            self.show_jobset_window = false;
+            self.jobset = None;
+        } else {
+            self.jobset = Some(jobset);
+        }
+    }
+
+    fn local_history_window(&mut self, ctx: &egui::Context) {
+        if !self.show_local_history {
+            return;
+        }
+        let mut open = true;
+        let mut selected = self.local_history_selected;
+        let mut create_snapshot = false;
+        let mut request_restore = false;
+        let mut confirm_restore = false;
+        let mut cancel_restore = false;
+        let mut close = false;
+        let notice = self.local_history_notice.clone();
+        let newer = self
+            .local_history_project_dir()
+            .map(|directory| {
+                local_history::head_newer_than_last_save(&directory).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        egui::Window::new("Local History")
+            .id(egui::Id::new("kaicad-local-history-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if self.local_history_snapshots.is_empty() {
+                    ui.label("No snapshots yet.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .id_salt("kaicad-local-history-list")
+                        .show(ui, |ui| {
+                            for (index, snapshot) in
+                                self.local_history_snapshots.iter().enumerate()
+                            {
+                                let short: String = snapshot.hash.chars().take(8).collect();
+                                let label = format!(
+                                    "{}  {}  {} file(s)  {}",
+                                    short,
+                                    format_history_time(snapshot.timestamp),
+                                    snapshot.files_changed,
+                                    snapshot.summary
+                                );
+                                if ui
+                                    .selectable_label(selected == Some(index), label)
+                                    .on_hover_text(snapshot.message.as_str())
+                                    .clicked()
+                                {
+                                    selected = Some(index);
+                                }
+                            }
+                        });
+                }
+                if let Some(snapshot) = selected
+                    .and_then(|index| self.local_history_snapshots.get(index))
+                {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{} ({})", snapshot.summary, snapshot.hash))
+                            .strong(),
+                    );
+                    ui.label(format_history_time(snapshot.timestamp));
+                    if !snapshot.changed_files.is_empty() {
+                        ui.label(
+                            RichText::new(snapshot.changed_files.join(", ")).weak().small(),
+                        );
+                    }
+                    if self.local_history_confirm {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(
+                                "Restore this snapshot? Current project files are backed up first, then the project is reloaded.",
+                            )
+                            .color(WARNING_COLOR),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("Confirm Restore")
+                                        .fill(ACCENT)
+                                        .stroke(egui::Stroke::new(1.0_f32, ACCENT)),
+                                )
+                                .clicked()
+                            {
+                                confirm_restore = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel_restore = true;
+                            }
+                        });
+                    } else if ui.button("Restore Selected...").clicked() {
+                        request_restore = true;
+                    }
+                }
+                if !notice.is_empty() {
+                    ui.separator();
+                    ui.label(notice.as_str());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Create Snapshot Now").clicked() {
+                        create_snapshot = true;
+                    }
+                    ui.label(
+                        RichText::new(if newer {
+                            "Changes since the last save tag."
+                        } else {
+                            "No changes since the last save tag."
+                        })
+                        .weak()
+                        .small(),
+                    );
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        self.local_history_selected = selected;
+        if close || !open {
+            self.show_local_history = false;
+            self.local_history_confirm = false;
+        }
+        if cancel_restore {
+            self.local_history_confirm = false;
+        }
+        if request_restore {
+            self.local_history_confirm = true;
+        }
+        if create_snapshot {
+            self.record_history_snapshot("Manual snapshot", None);
+        }
+        if confirm_restore
+            && let Some(hash) = self
+                .local_history_selected
+                .and_then(|index| self.local_history_snapshots.get(index))
+                .map(|snapshot| snapshot.hash.clone())
+        {
+            self.restore_local_history_snapshot(hash);
         }
     }
 
@@ -9216,6 +10136,13 @@ impl StudioApp {
                         );
                         Self::launcher_menu_item(
                             ui,
+                            "New Project from Template…",
+                            "",
+                            LauncherAction::NewProjectFromTemplate,
+                            &mut action,
+                        );
+                        Self::launcher_menu_item(
+                            ui,
                             "Open Project…",
                             "Ctrl+O",
                             LauncherAction::OpenProject,
@@ -9250,8 +10177,20 @@ impl StudioApp {
                             );
                         });
                         ui.separator();
-                        ui.add_enabled(false, egui::Button::new("New Jobset File…"));
-                        ui.add_enabled(false, egui::Button::new("Open Jobset File…"));
+                        Self::launcher_menu_item(
+                            ui,
+                            "New Jobset File…",
+                            "",
+                            LauncherAction::NewJobset,
+                            &mut action,
+                        );
+                        Self::launcher_menu_item(
+                            ui,
+                            "Open Jobset File…",
+                            "",
+                            LauncherAction::OpenJobset,
+                            &mut action,
+                        );
                         let can_close = self.loaded_project.is_some()
                             || self.schematic.as_ref().is_some_and(|document| {
                                 document.path().is_some() || document.dirty()
@@ -9261,10 +10200,15 @@ impl StudioApp {
                             ui.close();
                         }
                         ui.separator();
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new("Restore Project from Local History..."),
-                        );
+                        ui.add_enabled_ui(self.loaded_project.is_some(), |ui| {
+                            Self::launcher_menu_item(
+                                ui,
+                                "Restore Project from Local History...",
+                                "",
+                                LauncherAction::ShowLocalHistory,
+                                &mut action,
+                            );
+                        });
                         ui.add_enabled(false, egui::Button::new("Save As..."));
                         ui.add_enabled(
                             false,
@@ -9274,7 +10218,17 @@ impl StudioApp {
                             for label in [
                                 "Altium Project...",
                                 "CADSTAR Project...",
+                            ] {
+                                ui.add_enabled(false, egui::Button::new(label));
+                            }
+                            Self::launcher_menu_item(
+                                ui,
                                 "EAGLE Project...",
+                                "",
+                                LauncherAction::ImportEagle,
+                                &mut action,
+                            );
+                            for label in [
                                 "EasyEDA (JLCEDA) Std Backup...",
                                 "EasyEDA (JLCEDA) Pro Project...",
                                 "PADS Project...",
@@ -9307,7 +10261,16 @@ impl StudioApp {
                     });
                     ui.menu_button("View", |ui| {
                         ui.menu_button("Panels", |ui| {
-                            ui.add_enabled(false, egui::Button::new("Local History"));
+                            if ui
+                                .add_enabled(
+                                    self.loaded_project.is_some(),
+                                    egui::Button::new("Local History"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(LauncherAction::ShowLocalHistory);
+                                ui.close();
+                            }
                             ui.add_enabled(false, egui::Button::new("Git Commit"));
                         });
                         Self::launcher_menu_item(
@@ -16366,6 +17329,12 @@ impl StudioApp {
                     }
                     FileMode::ExportNetlist => ("Netlist path", "schematic.net"),
                     FileMode::ExportBom => ("BOM path", "schematic.csv"),
+                    FileMode::NewJobset | FileMode::OpenJobset => {
+                        ("Jobset path", "jobs.kicad_jobset")
+                    }
+                    FileMode::ImportEagle => {
+                        ("EAGLE schematic path", "project.sch")
+                    }
                 };
                 ui.label(label);
                 let response = ui.add(
@@ -16393,6 +17362,15 @@ impl StudioApp {
                     }
                     FileMode::ExportBom => {
                         "Write a CSV bill of materials (.csv). Components excluded from the BOM are omitted."
+                    }
+                    FileMode::NewJobset => {
+                        "Create a KiCad jobset (.kicad_jobset) with a default output folder."
+                    }
+                    FileMode::OpenJobset => {
+                        "Open an existing .kicad_jobset file. Unknown job types are preserved."
+                    }
+                    FileMode::ImportEagle => {
+                        "Import parts from an EAGLE XML schematic (.sch). The project is created beside it; nets and boards are not imported yet."
                     }
                 };
                 ui.label(RichText::new(hint).weak().small());
@@ -17704,6 +18682,9 @@ impl eframe::App for StudioApp {
                 self.dirty_prompt_window(ctx);
                 self.about_window(ctx);
                 self.launcher_hotkeys_window(ctx);
+                self.template_selector_window(ctx);
+                self.jobset_window(ctx);
+                self.local_history_window(ctx);
                 self.symbol_library_manager_window(ctx);
                 return;
             }
@@ -17752,6 +18733,9 @@ impl eframe::App for StudioApp {
         self.file_dialog_window(ctx);
         self.dirty_prompt_window(ctx);
         self.about_window(ctx);
+        self.template_selector_window(ctx);
+        self.jobset_window(ctx);
+        self.local_history_window(ctx);
         if self.picker_request.is_some() {
             ctx.request_repaint();
         }
@@ -17765,6 +18749,122 @@ fn recent_projects_config_path() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|home| home.join(".config/kaicad/recent_projects.json"))
+}
+
+fn kicad_prl_path(project_path: &Path) -> PathBuf {
+    project_path.with_extension("kicad_prl")
+}
+
+fn read_prl(path: &Path) -> serde_json::Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn load_open_jobsets(project_path: &Path) -> Vec<PathBuf> {
+    let value = read_prl(&kicad_prl_path(project_path));
+    let base = project_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    value
+        .get("open_jobsets")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|entry| {
+            let path = PathBuf::from(entry);
+            if path.is_absolute() { path } else { base.join(path) }
+        })
+        .collect()
+}
+
+fn remember_open_jobset_path(project_path: &Path, jobset_path: &Path) -> std::io::Result<()> {
+    let prl = kicad_prl_path(project_path);
+    let mut value = read_prl(&prl);
+    let Some(object) = value.as_object_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".kicad_prl root must be an object",
+        ));
+    };
+    let base = project_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let jobset_parent = jobset_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entry = if same_file_path(jobset_parent, base) {
+        jobset_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| jobset_path.display().to_string())
+    } else {
+        jobset_path.display().to_string()
+    };
+    let mut entries: Vec<String> = object
+        .get("open_jobsets")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !entries.iter().any(|existing| existing == &entry) {
+        entries.push(entry);
+    }
+    object.insert("open_jobsets".to_string(), serde_json::json!(entries));
+    if !object.contains_key("meta") {
+        let filename = project_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project.kicad_pro".to_string());
+        object.insert(
+            "meta".to_string(),
+            serde_json::json!({ "filename": filename, "version": 1 }),
+        );
+    }
+    if let Some(parent) = prl.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = serde_json::to_string_pretty(&value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    text.push('\n');
+    std::fs::write(&prl, text)
+}
+
+fn format_history_time(timestamp: i64) -> String {
+    let days = timestamp.div_euclid(86_400);
+    let seconds = timestamp.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + (if mp < 10 { 3 } else { -9 });
+    let year = year + (if month <= 2 { 1 } else { 0 });
+    (year, month as u32, day as u32)
 }
 
 fn is_schematic_path(path: &Path) -> bool {
