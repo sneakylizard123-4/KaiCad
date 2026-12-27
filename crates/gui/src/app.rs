@@ -3791,10 +3791,8 @@ impl StudioApp {
     }
 
     fn remember_open_jobset(&mut self, jobset_path: &Path) {
-        let Some(project_path) = self
-            .loaded_project
-            .as_ref()
-            .and_then(|bundle| bundle.project_path.clone())
+        let Some(project_path) =
+            self.loaded_project.as_ref().and_then(|bundle| bundle.project_path.clone())
         else {
             return;
         };
@@ -3804,10 +3802,8 @@ impl StudioApp {
     }
 
     fn reopen_open_jobsets(&mut self) {
-        let Some(project_path) = self
-            .loaded_project
-            .as_ref()
-            .and_then(|bundle| bundle.project_path.clone())
+        let Some(project_path) =
+            self.loaded_project.as_ref().and_then(|bundle| bundle.project_path.clone())
         else {
             return;
         };
@@ -3824,11 +3820,8 @@ impl StudioApp {
     }
 
     fn new_jobset_from_path(&mut self, path: PathBuf) {
-        let path = if path.extension().is_none() {
-            path.with_extension("kicad_jobset")
-        } else {
-            path
-        };
+        let path =
+            if path.extension().is_none() { path.with_extension("kicad_jobset") } else { path };
         if path.exists() {
             let message = format!("Jobset already exists: {}", path.display());
             self.launcher_notice = Notice::error(message.clone());
@@ -3876,18 +3869,14 @@ impl StudioApp {
 
     fn import_eagle_from_path(&mut self, input: PathBuf) {
         if !input.is_file() {
-            self.launcher_notice = Notice::error(format!(
-                "EAGLE schematic not found: {}",
-                input.display()
-            ));
+            self.launcher_notice =
+                Notice::error(format!("EAGLE schematic not found: {}", input.display()));
             return;
         }
         let project = input.with_extension("kicad_pro");
         if project.exists() {
-            self.launcher_notice = Notice::error(format!(
-                "Project already exists: {}",
-                project.display()
-            ));
+            self.launcher_notice =
+                Notice::error(format!("Project already exists: {}", project.display()));
             return;
         }
         if self.has_unsaved_changes() {
@@ -3917,9 +3906,8 @@ impl StudioApp {
                     self.schematic_notice = Notice::info(text);
                 }
                 Err(error) => {
-                    self.launcher_notice = Notice::error(format!(
-                        "Imported project could not be loaded: {error}"
-                    ));
+                    self.launcher_notice =
+                        Notice::error(format!("Imported project could not be loaded: {error}"));
                 }
             },
             Err(error) => {
@@ -3961,16 +3949,14 @@ impl StudioApp {
             Err(error) => {
                 self.local_history_snapshots.clear();
                 self.local_history_selected = None;
-                self.local_history_notice =
-                    format!("Could not read local history: {error}");
+                self.local_history_notice = format!("Could not read local history: {error}");
             }
         }
     }
 
     fn open_local_history(&mut self) {
         if self.local_history_project_dir().is_none() {
-            self.launcher_notice =
-                Notice::error("Open a project before viewing local history.");
+            self.launcher_notice = Notice::error("Open a project before viewing local history.");
             return;
         }
         self.show_local_history = true;
@@ -3994,8 +3980,7 @@ impl StudioApp {
                     self.local_history_notice = format!("Could not tag snapshot: {error}");
                 }
                 if let Some(snapshot) = snapshot {
-                    self.local_history_notice =
-                        format!("Saved snapshot: {}", snapshot.summary);
+                    self.local_history_notice = format!("Saved snapshot: {}", snapshot.summary);
                 }
                 if self.show_local_history {
                     self.refresh_local_history();
@@ -4009,13 +3994,12 @@ impl StudioApp {
 
     fn restore_local_history_snapshot(&mut self, hash: String) {
         let Some(directory) = self.local_history_project_dir() else {
-            self.local_history_notice = "Open a project before restoring local history.".to_string();
+            self.local_history_notice =
+                "Open a project before restoring local history.".to_string();
             return;
         };
-        let project_path = self
-            .loaded_project
-            .as_ref()
-            .and_then(|bundle| bundle.project_path.clone());
+        let project_path =
+            self.loaded_project.as_ref().and_then(|bundle| bundle.project_path.clone());
         match local_history::restore_snapshot(&directory, &hash) {
             Ok(restored) => {
                 self.local_history_confirm = false;
@@ -4368,9 +4352,7 @@ impl StudioApp {
                 if self.symbol_library_manager.is_some() {
                     self.launcher_notice = Notice::info("Opened the project symbol library table.");
                 } else {
-                    self.launcher_notice = Notice::error(
-                        self.schematic_notice.text.clone(),
-                    );
+                    self.launcher_notice = Notice::error(self.schematic_notice.text.clone());
                 }
             }
             LauncherAction::ShowHotkeys => self.show_launcher_hotkeys = true,
@@ -4919,14 +4901,10 @@ impl StudioApp {
             ),
             FileMode::ExportNetlist => ("KiCad Netlist", vec!["net".to_string()], true),
             FileMode::ExportBom => ("CSV", vec!["csv".to_string()], true),
-            FileMode::NewJobset | FileMode::OpenJobset => (
-                "KiCad Jobset",
-                vec!["kicad_jobset".to_string()],
-                mode == FileMode::NewJobset,
-            ),
-            FileMode::ImportEagle => {
-                ("EAGLE Schematic", vec!["sch".to_string()], false)
+            FileMode::NewJobset | FileMode::OpenJobset => {
+                ("KiCad Jobset", vec!["kicad_jobset".to_string()], mode == FileMode::NewJobset)
             }
+            FileMode::ImportEagle => ("EAGLE Schematic", vec!["sch".to_string()], false),
         };
         let (directory, file_name) = match mode {
             FileMode::NewProject => {
@@ -6885,9 +6863,7 @@ impl StudioApp {
             self.pending_template = None;
             return;
         }
-        if use_template
-            && let Some(template) = self.templates.get(self.selected_template)
-        {
+        if use_template && let Some(template) = self.templates.get(self.selected_template) {
             self.pending_template = Some(template.path.clone());
             self.show_template_selector = false;
             self.request_file_picker(FileMode::NewProject);
@@ -6922,9 +6898,7 @@ impl StudioApp {
                         ui.label(RichText::new("(unsaved changes)").weak());
                     }
                 });
-                ui.label(
-                    RichText::new(jobset.path().display().to_string()).weak().small(),
-                );
+                ui.label(RichText::new(jobset.path().display().to_string()).weak().small());
                 ui.separator();
                 ui.label(RichText::new("Jobs").strong());
                 if jobset.jobs().is_empty() {
@@ -6946,9 +6920,7 @@ impl StudioApp {
                                         job.effective_description()
                                     )
                                 };
-                                if ui
-                                    .selectable_label(selected_job == Some(index), label)
-                                    .clicked()
+                                if ui.selectable_label(selected_job == Some(index), label).clicked()
                                 {
                                     selected_job = Some(index);
                                 }
@@ -6957,17 +6929,13 @@ impl StudioApp {
                 }
                 ui.horizontal(|ui| {
                     let selected = selected_job.filter(|index| *index < jobset.jobs().len());
-                    if ui
-                        .add_enabled(selected.is_some(), egui::Button::new("Move Up"))
-                        .clicked()
+                    if ui.add_enabled(selected.is_some(), egui::Button::new("Move Up")).clicked()
                         && let Some(index) = selected
                     {
                         jobset.move_job_up(index);
                         selected_job = Some(index.saturating_sub(1));
                     }
-                    if ui
-                        .add_enabled(selected.is_some(), egui::Button::new("Move Down"))
-                        .clicked()
+                    if ui.add_enabled(selected.is_some(), egui::Button::new("Move Down")).clicked()
                         && let Some(index) = selected
                     {
                         jobset.move_job_down(index);
@@ -6975,9 +6943,7 @@ impl StudioApp {
                             selected_job = Some(index + 1);
                         }
                     }
-                    if ui
-                        .add_enabled(selected.is_some(), egui::Button::new("Remove Job"))
-                        .clicked()
+                    if ui.add_enabled(selected.is_some(), egui::Button::new("Remove Job")).clicked()
                         && let Some(index) = selected
                     {
                         jobset.remove_job(index);
@@ -7055,8 +7021,7 @@ impl StudioApp {
                             }
                         });
                 }
-                if let Some(index) =
-                    selected_output.filter(|index| *index < jobset.outputs().len())
+                if let Some(index) = selected_output.filter(|index| *index < jobset.outputs().len())
                 {
                     let current_description = jobset.outputs()[index].effective_description();
                     let current_path = jobset.outputs()[index].output_path().to_string();
@@ -7100,12 +7065,10 @@ impl StudioApp {
                         selected_output = Some(index);
                     }
                     if ui.button("Add Archive Output").clicked() {
-                        let index =
-                            jobset.add_output(JobsetOutputKind::Archive, "", "output.zip");
+                        let index = jobset.add_output(JobsetOutputKind::Archive, "", "output.zip");
                         selected_output = Some(index);
                     }
-                    let selected =
-                        selected_output.filter(|index| *index < jobset.outputs().len());
+                    let selected = selected_output.filter(|index| *index < jobset.outputs().len());
                     if ui
                         .add_enabled(selected.is_some(), egui::Button::new("Remove Output"))
                         .clicked()
@@ -7180,9 +7143,7 @@ impl StudioApp {
         let notice = self.local_history_notice.clone();
         let newer = self
             .local_history_project_dir()
-            .map(|directory| {
-                local_history::head_newer_than_last_save(&directory).unwrap_or(false)
-            })
+            .map(|directory| local_history::head_newer_than_last_save(&directory).unwrap_or(false))
             .unwrap_or(false);
         egui::Window::new("Local History")
             .id(egui::Id::new("kaicad-local-history-window"))
@@ -10215,10 +10176,7 @@ impl StudioApp {
                             egui::Button::new("Export for Older KiCad Version..."),
                         );
                         ui.menu_button("Import Non-KiCad Project...", |ui| {
-                            for label in [
-                                "Altium Project...",
-                                "CADSTAR Project...",
-                            ] {
+                            for label in ["Altium Project...", "CADSTAR Project..."] {
                                 ui.add_enabled(false, egui::Button::new(label));
                             }
                             Self::launcher_menu_item(
@@ -18811,11 +18769,7 @@ fn remember_open_jobset_path(project_path: &Path, jobset_path: &Path) -> std::io
         .get("open_jobsets")
         .and_then(serde_json::Value::as_array)
         .map(|entries| {
-            entries
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
+            entries.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect()
         })
         .unwrap_or_default();
     if !entries.iter().any(|existing| existing == &entry) {
@@ -18827,10 +18781,8 @@ fn remember_open_jobset_path(project_path: &Path, jobset_path: &Path) -> std::io
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "project.kicad_pro".to_string());
-        object.insert(
-            "meta".to_string(),
-            serde_json::json!({ "filename": filename, "version": 1 }),
-        );
+        object
+            .insert("meta".to_string(), serde_json::json!({ "filename": filename, "version": 1 }));
     }
     if let Some(parent) = prl.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;

@@ -14,10 +14,10 @@ KaiCad?** It is a source-inventory companion to the
   commit `d38a98fc410d3b9313ee909b34af0b4e4a60d0f8` (`10.99.0-7470-gd38a98fc41`,
   dated 2026-12-13). The user-facing reference alongside it is the KiCad 10.0.8
   manual cited by the editor comparison documents.
-- **KaiCad reference:** current workspace on 2026-12-20: `crates/core`,
+- **KaiCad reference:** current workspace on 2026-12-27: `crates/core`,
   `gui`, `schematic`, `pcb`, `renderer`, `kicad-parser`, `kai-cad`, `plugin`,
   `store`, `ai`, `collab`, current tests and documentation. Verified baseline:
-  **702 passing workspace tests**.
+  **735 passing workspace tests**.
 - **Method:** walked the KiCad top-level application and `common/` source trees,
   counted source/dialog/CLI command units, inspected key source files where
   behavior mattered, and checked each area against KaiCad code, tests and docs.

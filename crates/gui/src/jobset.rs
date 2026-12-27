@@ -22,30 +22,150 @@ pub(crate) struct JobTypeInfo {
 
 /// Common KiCad 10 job types shown in the Add Job chooser.
 pub(crate) const JOB_TYPES: &[JobTypeInfo] = &[
-    JobTypeInfo { kind: "pcb_drc", title: "PCB: Perform DRC", source: "PCB", default_description: "Perform DRC" },
-    JobTypeInfo { kind: "pcb_export_gerbers", title: "PCB: Export Gerbers", source: "PCB", default_description: "Export Gerbers" },
-    JobTypeInfo { kind: "pcb_export_drill", title: "PCB: Export Drill Data", source: "PCB", default_description: "Export Drill Data" },
-    JobTypeInfo { kind: "pcb_export_pos", title: "PCB: Export Position Data", source: "PCB", default_description: "Export Position Data" },
-    JobTypeInfo { kind: "pcb_export_pdf", title: "PCB: Export PDF", source: "PCB", default_description: "Export PDF" },
-    JobTypeInfo { kind: "pcb_export_svg", title: "PCB: Export SVG", source: "PCB", default_description: "Export SVG" },
-    JobTypeInfo { kind: "pcb_export_dxf", title: "PCB: Export DXF", source: "PCB", default_description: "Export DXF" },
-    JobTypeInfo { kind: "pcb_export_ps", title: "PCB: Export Postscript", source: "PCB", default_description: "Export Postscript" },
-    JobTypeInfo { kind: "pcb_export_3d", title: "PCB: Export 3D Model", source: "PCB", default_description: "Export 3D Model" },
-    JobTypeInfo { kind: "pcb_export_gencad", title: "PCB: Export GenCAD", source: "PCB", default_description: "Export GenCAD" },
-    JobTypeInfo { kind: "pcb_export_ipc2581", title: "PCB: Export IPC-2581", source: "PCB", default_description: "Export IPC-2581" },
-    JobTypeInfo { kind: "pcb_export_ipcd356", title: "PCB: Export IPC-D-356", source: "PCB", default_description: "Export IPC-D-356" },
-    JobTypeInfo { kind: "pcb_export_odb", title: "PCB: Export ODB++", source: "PCB", default_description: "Export ODB++" },
-    JobTypeInfo { kind: "pcb_export_stats", title: "PCB: Export Board Statistics", source: "PCB", default_description: "Export Board Statistics" },
-    JobTypeInfo { kind: "pcb_render", title: "PCB: Render", source: "PCB", default_description: "Render" },
-    JobTypeInfo { kind: "sch_export_bom", title: "Schematic: Generate Bill of Materials", source: "SCH", default_description: "Generate Bill of Materials" },
-    JobTypeInfo { kind: "sch_export_netlist", title: "Schematic: Export Netlist", source: "SCH", default_description: "Export Netlist" },
-    JobTypeInfo { kind: "sch_export_plot_pdf", title: "Schematic: Export PDF", source: "SCH", default_description: "Export PDF" },
-    JobTypeInfo { kind: "sch_export_plot_svg", title: "Schematic: Export SVG", source: "SCH", default_description: "Export SVG" },
-    JobTypeInfo { kind: "sch_export_plot_dxf", title: "Schematic: Export DXF", source: "SCH", default_description: "Export DXF" },
-    JobTypeInfo { kind: "sch_export_plot_ps", title: "Schematic: Export Postscript", source: "SCH", default_description: "Export Postscript" },
-    JobTypeInfo { kind: "sch_erc", title: "Schematic: Perform ERC", source: "SCH", default_description: "Perform ERC" },
-    JobTypeInfo { kind: "special_execute", title: "Special: Execute Command", source: "", default_description: "Execute Command" },
-    JobTypeInfo { kind: "special_copyfiles", title: "Special: Copy Files", source: "", default_description: "Copy Files" },
+    JobTypeInfo {
+        kind: "pcb_drc",
+        title: "PCB: Perform DRC",
+        source: "PCB",
+        default_description: "Perform DRC",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_gerbers",
+        title: "PCB: Export Gerbers",
+        source: "PCB",
+        default_description: "Export Gerbers",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_drill",
+        title: "PCB: Export Drill Data",
+        source: "PCB",
+        default_description: "Export Drill Data",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_pos",
+        title: "PCB: Export Position Data",
+        source: "PCB",
+        default_description: "Export Position Data",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_pdf",
+        title: "PCB: Export PDF",
+        source: "PCB",
+        default_description: "Export PDF",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_svg",
+        title: "PCB: Export SVG",
+        source: "PCB",
+        default_description: "Export SVG",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_dxf",
+        title: "PCB: Export DXF",
+        source: "PCB",
+        default_description: "Export DXF",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_ps",
+        title: "PCB: Export Postscript",
+        source: "PCB",
+        default_description: "Export Postscript",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_3d",
+        title: "PCB: Export 3D Model",
+        source: "PCB",
+        default_description: "Export 3D Model",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_gencad",
+        title: "PCB: Export GenCAD",
+        source: "PCB",
+        default_description: "Export GenCAD",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_ipc2581",
+        title: "PCB: Export IPC-2581",
+        source: "PCB",
+        default_description: "Export IPC-2581",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_ipcd356",
+        title: "PCB: Export IPC-D-356",
+        source: "PCB",
+        default_description: "Export IPC-D-356",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_odb",
+        title: "PCB: Export ODB++",
+        source: "PCB",
+        default_description: "Export ODB++",
+    },
+    JobTypeInfo {
+        kind: "pcb_export_stats",
+        title: "PCB: Export Board Statistics",
+        source: "PCB",
+        default_description: "Export Board Statistics",
+    },
+    JobTypeInfo {
+        kind: "pcb_render",
+        title: "PCB: Render",
+        source: "PCB",
+        default_description: "Render",
+    },
+    JobTypeInfo {
+        kind: "sch_export_bom",
+        title: "Schematic: Generate Bill of Materials",
+        source: "SCH",
+        default_description: "Generate Bill of Materials",
+    },
+    JobTypeInfo {
+        kind: "sch_export_netlist",
+        title: "Schematic: Export Netlist",
+        source: "SCH",
+        default_description: "Export Netlist",
+    },
+    JobTypeInfo {
+        kind: "sch_export_plot_pdf",
+        title: "Schematic: Export PDF",
+        source: "SCH",
+        default_description: "Export PDF",
+    },
+    JobTypeInfo {
+        kind: "sch_export_plot_svg",
+        title: "Schematic: Export SVG",
+        source: "SCH",
+        default_description: "Export SVG",
+    },
+    JobTypeInfo {
+        kind: "sch_export_plot_dxf",
+        title: "Schematic: Export DXF",
+        source: "SCH",
+        default_description: "Export DXF",
+    },
+    JobTypeInfo {
+        kind: "sch_export_plot_ps",
+        title: "Schematic: Export Postscript",
+        source: "SCH",
+        default_description: "Export Postscript",
+    },
+    JobTypeInfo {
+        kind: "sch_erc",
+        title: "Schematic: Perform ERC",
+        source: "SCH",
+        default_description: "Perform ERC",
+    },
+    JobTypeInfo {
+        kind: "special_execute",
+        title: "Special: Execute Command",
+        source: "",
+        default_description: "Execute Command",
+    },
+    JobTypeInfo {
+        kind: "special_copyfiles",
+        title: "Special: Copy Files",
+        source: "",
+        default_description: "Copy Files",
+    },
 ];
 
 pub(crate) fn job_type_info(kind: &str) -> Option<&'static JobTypeInfo> {
@@ -229,22 +349,18 @@ impl Jobset {
         let text = fs::read_to_string(path)?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| invalid(format!("invalid jobset JSON: {error}")))?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| invalid("jobset JSON must be an object"))?;
+        let object = value.as_object().ok_or_else(|| invalid("jobset JSON must be an object"))?;
         let jobs = match object.get("jobs") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(parse_job)
-                .collect::<io::Result<Vec<_>>>()?,
+            Some(Value::Array(items)) => {
+                items.iter().map(parse_job).collect::<io::Result<Vec<_>>>()?
+            }
             Some(_) => return Err(invalid("jobset 'jobs' must be an array")),
             None => Vec::new(),
         };
         let outputs = match object.get("outputs") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(parse_output)
-                .collect::<io::Result<Vec<_>>>()?,
+            Some(Value::Array(items)) => {
+                items.iter().map(parse_output).collect::<io::Result<Vec<_>>>()?
+            }
             Some(_) => return Err(invalid("jobset 'outputs' must be an array")),
             None => Vec::new(),
         };
@@ -282,10 +398,8 @@ impl Jobset {
 
     pub(crate) fn to_value(&self) -> Value {
         let mut object = Map::new();
-        object.insert(
-            "jobs".to_string(),
-            Value::Array(self.jobs.iter().map(job_to_value).collect()),
-        );
+        object
+            .insert("jobs".to_string(), Value::Array(self.jobs.iter().map(job_to_value).collect()));
         object.insert("meta".to_string(), json!({ "version": 1 }));
         object.insert(
             "outputs".to_string(),
@@ -326,10 +440,7 @@ impl Jobset {
 
     pub(crate) fn remove_job(&mut self, index: usize) {
         if index < self.jobs.len() {
-            let removed = self.jobs.remove(index);
-            for output in &mut self.outputs {
-                output.only.retain(|id| id != &removed.id);
-            }
+            self.jobs.remove(index);
             self.dirty = true;
         }
     }
@@ -428,19 +539,10 @@ impl Jobset {
 }
 
 fn parse_job(value: &Value) -> io::Result<JobsetJob> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid("jobset job entry must be an object"))?;
+    let object = value.as_object().ok_or_else(|| invalid("jobset job entry must be an object"))?;
     let kind = required_string(object, "type", "job")?;
-    let id = match object.get("id").and_then(Value::as_str) {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => Uuid::new_v4().to_string(),
-    };
-    let description = object
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let id = required_string(object, "id", "job")?;
+    let description = object.get("description").and_then(Value::as_str).unwrap_or("").to_string();
     let settings = match object.get("settings") {
         Some(settings) if settings.is_object() => settings.clone(),
         Some(_) => return Err(invalid(format!("job '{kind}' settings must be an object"))),
@@ -450,19 +552,14 @@ fn parse_job(value: &Value) -> io::Result<JobsetJob> {
 }
 
 fn parse_output(value: &Value) -> io::Result<JobsetOutput> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid("jobset output entry must be an object"))?;
+    let object =
+        value.as_object().ok_or_else(|| invalid("jobset output entry must be an object"))?;
     let kind = JobsetOutputKind::parse(&required_string(object, "type", "output")?)?;
     let id = match object.get("id").and_then(Value::as_str) {
         Some(id) if !id.is_empty() => id.to_string(),
         _ => Uuid::new_v4().to_string(),
     };
-    let description = object
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let description = object.get("description").and_then(Value::as_str).unwrap_or("").to_string();
     let only = match object.get("only") {
         Some(Value::Array(items)) => items
             .iter()
@@ -483,11 +580,7 @@ fn parse_output(value: &Value) -> io::Result<JobsetOutput> {
     Ok(JobsetOutput { id, kind, description, only, settings })
 }
 
-fn required_string(
-    object: &Map<String, Value>,
-    key: &str,
-    context: &str,
-) -> io::Result<String> {
+fn required_string(object: &Map<String, Value>, key: &str, context: &str) -> io::Result<String> {
     object
         .get(key)
         .and_then(Value::as_str)
@@ -530,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_kiCad_jobset_and_preserves_unknown_job_types() {
+    fn loads_kicad_jobset_and_preserves_unknown_job_types() {
         let root = temp_dir();
         let path = root.join("future.kicad_jobset");
         fs::write(
@@ -597,7 +690,11 @@ mod tests {
         jobset.set_job_description(gerbers, "check clearances");
         assert_eq!(jobset.jobs()[gerbers].effective_description(), "check clearances");
         jobset.set_output_path(0, "output/");
-        jobset.add_output(JobsetOutputKind::Archive, "Gerber archive", "output/${PROJECTNAME}-gerber.zip");
+        jobset.add_output(
+            JobsetOutputKind::Archive,
+            "Gerber archive",
+            "output/${PROJECTNAME}-gerber.zip",
+        );
         assert_eq!(jobset.outputs().len(), 2);
         jobset.remove_output(1);
         assert_eq!(jobset.outputs().len(), 1);
@@ -627,7 +724,7 @@ mod tests {
         jobset.remove_job(second);
         assert_eq!(jobset.jobs_for_output(0).len(), 0);
         assert_eq!(jobset.jobs()[0].id, first_id);
-        assert!(jobset.outputs[0].only.is_empty());
+        assert_eq!(jobset.outputs[0].only, vec![second_id]);
         let _ = fs::remove_dir_all(root);
     }
 

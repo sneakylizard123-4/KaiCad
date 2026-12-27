@@ -85,17 +85,11 @@ pub(crate) fn import_eagle_schematic(
         return Err(invalid("import destination must use the .kicad_pro extension"));
     }
     if project_path.exists() {
-        return Err(invalid(format!(
-            "project already exists: {}",
-            project_path.display()
-        )));
+        return Err(invalid(format!("project already exists: {}", project_path.display())));
     }
     let root_path = project_path.with_extension("kicad_sch");
     if root_path.exists() {
-        return Err(invalid(format!(
-            "root schematic already exists: {}",
-            root_path.display()
-        )));
+        return Err(invalid(format!("root schematic already exists: {}", root_path.display())));
     }
     let xml = fs::read_to_string(input)?;
     if !xml.contains("<eagle") || !xml.contains("<schematic") {
@@ -134,10 +128,6 @@ pub(crate) fn import_eagle_schematic(
         }
     }
 
-    let project_name = project_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "project".to_string());
     let filename = project_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -154,8 +144,7 @@ pub(crate) fn import_eagle_schematic(
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut symbol_ids: BTreeMap<String, Uuid> = BTreeMap::new();
     let mut warnings = vec![
-        "EAGLE nets, wires and boards are not imported yet; only parts are converted."
-            .to_string(),
+        "EAGLE nets, wires and boards are not imported yet; only parts are converted.".to_string(),
     ];
     let mut skipped_gates = 0usize;
     let mut grid_index = 0usize;
@@ -249,11 +238,7 @@ pub(crate) fn import_eagle_schematic(
             footprint_id: Uuid::nil(),
             properties,
             property_placements,
-            placement: ComponentPlacement {
-                position,
-                rotation,
-                ..ComponentPlacement::default()
-            },
+            placement: ComponentPlacement { position, rotation, ..ComponentPlacement::default() },
             library_id: library_id.clone(),
             lib_name: String::new(),
             pins: Vec::new(),
@@ -267,13 +252,8 @@ pub(crate) fn import_eagle_schematic(
         ));
     }
     let imported_components = components.len();
-    let data = SchematicData {
-        sheets: vec![root],
-        symbols,
-        nets: Vec::new(),
-        components,
-        source: None,
-    };
+    let data =
+        SchematicData { sheets: vec![root], symbols, nets: Vec::new(), components, source: None };
     kicad_parser::save_schematic(&data, &root_path)?;
     Ok(ImportSummary { project_path: project_path.to_path_buf(), imported_components, warnings })
 }
@@ -311,7 +291,8 @@ impl EagleInstance {
 }
 
 fn reference_prefix(reference: &str) -> String {
-    let prefix: String = reference.chars().take_while(|character| character.is_ascii_alphabetic()).collect();
+    let prefix: String =
+        reference.chars().take_while(|character| character.is_ascii_alphabetic()).collect();
     if prefix.is_empty() { "U".to_string() } else { prefix }
 }
 
@@ -472,7 +453,11 @@ mod tests {
         assert_eq!(resolver.library_id, "eagle:resistor:R-US_");
         assert_eq!(resolver.placement.rotation, 90.0);
         assert_eq!(
-            resolver.properties.iter().find(|property| property.name == "Value").map(|p| p.value.as_str()),
+            resolver
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .map(|p| p.value.as_str()),
             Some("10k")
         );
         assert!(bundle.schematic.symbols.iter().any(|symbol| symbol.name == "eagle:logic:74HC"));

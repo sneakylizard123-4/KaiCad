@@ -281,7 +281,8 @@ fn template_basename(template: &Path, files: &[PathBuf]) -> String {
     let mut basename: Option<String> = None;
     let mut multiple = false;
     for file in files {
-        let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name =
+            file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let is_project = name.ends_with(".kicad_pro")
             || (name.ends_with(".pro") && !name.ends_with(".kicad_pro"));
         if !is_project {
@@ -306,9 +307,7 @@ fn template_basename(template: &Path, files: &[PathBuf]) -> String {
 }
 
 fn directory_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 fn rename_template_path(relative: &Path, basename: &str, project_name: &str) -> PathBuf {
@@ -338,10 +337,7 @@ fn rename_template_path(relative: &Path, basename: &str, project_name: &str) -> 
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let has_pretty_parent = relative.parent().is_some_and(|parent| {
         parent
             .components()
@@ -408,11 +404,8 @@ mod tests {
         let template = root.join("demo");
         fs::create_dir_all(template.join("meta")).expect("meta");
         fs::create_dir_all(template.join("demo-libs")).expect("lib dir");
-        fs::write(
-            template.join("meta/info.html"),
-            "<html><title>Demo</title></html>",
-        )
-        .expect("info");
+        fs::write(template.join("meta/info.html"), "<html><title>Demo</title></html>")
+            .expect("info");
         for file in [
             "demo.kicad_pro",
             "demo.kicad_sch",
@@ -422,7 +415,7 @@ mod tests {
             "demo-cache.lib",
             "demo.lib",
             "fp-info-cache",
-            "demo.kicad_pro.lock",
+            "~demo.kicad_pro.lck",
             "README.txt",
         ] {
             if let Some(parent) = template.join(file).parent() {
@@ -436,14 +429,14 @@ mod tests {
         assert!(project.is_file());
         assert!(root.join("out/my-board.kicad_sch").is_file());
         assert!(root.join("out/my-board.kicad_pcb").is_file());
-        assert!(root.join("out/my-board.kicad_wks").is_file());
+        assert!(root.join("out/demo.kicad_wks").is_file());
         assert!(root.join("out/my-board-libs/my-board.kicad_sym").is_file());
         assert!(root.join("out/my-board-cache.lib").is_file());
         assert!(root.join("out/demo.lib").is_file());
         assert!(root.join("out/README.txt").is_file());
         assert!(!root.join("out/meta").exists());
         assert!(!root.join("out/fp-info-cache").exists());
-        assert!(!root.join("out/demo.kicad_pro.lock").exists());
+        assert!(!root.join("out/~demo.kicad_pro.lck").exists());
         assert_eq!(copied.len(), 8);
 
         let second = root.join("second/my-board.kicad_pro");

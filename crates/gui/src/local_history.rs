@@ -74,7 +74,10 @@ pub(crate) fn snapshot_project(
     title: &str,
 ) -> io::Result<Option<HistorySnapshot>> {
     if !project_dir.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "project directory does not exist"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "project directory does not exist",
+        ));
     }
     init_history(project_dir)?;
     let history = history_dir(project_dir);
@@ -111,9 +114,8 @@ pub(crate) fn snapshot_project(
         message.push_str(file);
     }
     git_ok(&history, &["commit", "-q", "-m", &message])?;
-    let hash = String::from_utf8_lossy(&git_ok(&history, &["rev-parse", "HEAD"])?)
-        .trim()
-        .to_string();
+    let hash =
+        String::from_utf8_lossy(&git_ok(&history, &["rev-parse", "HEAD"])?).trim().to_string();
     let timestamp = head_timestamp(&history).unwrap_or_else(|_| unix_seconds());
     Ok(Some(HistorySnapshot {
         hash,
@@ -188,12 +190,10 @@ pub(crate) fn restore_snapshot(project_dir: &Path, hash: &str) -> io::Result<Vec
         return Err(io::Error::new(io::ErrorKind::NotFound, "project has no local history"));
     }
     let history = history_dir(project_dir);
-    let full_hash = String::from_utf8_lossy(&git_ok(
-        &history,
-        &["rev-parse", &format!("{hash}^{{commit}}")],
-    )?)
-    .trim()
-    .to_string();
+    let full_hash =
+        String::from_utf8_lossy(&git_ok(&history, &["rev-parse", &format!("{hash}^{{commit}}")])?)
+            .trim()
+            .to_string();
 
     // Save the current state so the restore itself can be undone.
     let _ = snapshot_project(project_dir, "Pre-restore backup");
@@ -286,8 +286,11 @@ fn head_timestamp(history: &Path) -> io::Result<i64> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid git commit time"))
 }
 
-fn unix_seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0)
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn is_safe_relative(path: &Path) -> bool {
@@ -335,10 +338,7 @@ fn collect_project_files_in(
         }
         let path = entry.path();
         if file_type.is_dir() {
-            if !top_level && path.join("project.kicad_pro").is_file() {
-                continue;
-            }
-            if !top_level && contains_project_file(&path)? {
+            if path.join("project.kicad_pro").is_file() || contains_project_file(&path)? {
                 continue;
             }
             collect_project_files_in(project_dir, &path, false, files)?;
@@ -359,11 +359,7 @@ fn collect_project_files_in(
 fn contains_project_file(dir: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(dir)?.filter_map(Result::ok) {
         if entry.file_type()?.is_file()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(".kicad_pro")
+            && entry.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".kicad_pro")
         {
             return Ok(true);
         }
@@ -381,11 +377,7 @@ fn is_kicad_project_file(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn sync_worktree(
-    project_dir: &Path,
-    history: &Path,
-    files: &[PathBuf],
-) -> io::Result<Vec<String>> {
+fn sync_worktree(project_dir: &Path, history: &Path, files: &[PathBuf]) -> io::Result<Vec<String>> {
     clear_history_worktree(history)?;
     let mut relative_strings = Vec::with_capacity(files.len());
     for relative in files {
@@ -519,9 +511,8 @@ mod tests {
             return;
         }
         let project = temp_project();
-        let first = snapshot_project(&project, "Autosave")
-            .expect("snapshot")
-            .expect("first snapshot");
+        let first =
+            snapshot_project(&project, "Autosave").expect("snapshot").expect("first snapshot");
         fs::write(project.join("demo.kicad_sch"), "(kicad_sch changed)\n").expect("modify");
         fs::write(project.join("notes.txt"), "not part of history\n").expect("write notes");
         snapshot_project(&project, "Save schematic").expect("snapshot").expect("second snapshot");
@@ -560,8 +551,8 @@ mod tests {
         fs::write(project.join("nested/nested.kicad_pro"), "{}\n").expect("nested project");
         fs::write(project.join("nested/nested.kicad_sch"), "(kicad_sch)\n").expect("nested sch");
         snapshot_project(&project, "Autosave").expect("snapshot").expect("commit");
-        let tracked =
-            String::from_utf8_lossy(&git_ok(&history_dir(&project), &["ls-files"]).expect("list"));
+        let list = git_ok(&history_dir(&project), &["ls-files"]).expect("list");
+        let tracked = String::from_utf8_lossy(&list);
         assert!(tracked.contains("demo.kicad_pro"));
         assert!(tracked.contains("demo.kicad_sch"));
         assert!(!tracked.contains("notes.txt"));

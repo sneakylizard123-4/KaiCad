@@ -2298,14 +2298,9 @@ impl SchematicDocument {
         }
         let inside = |point: &Point| point_in_polygon(*point, polygon);
         let bounds_inside = |[x0, y0, x1, y1]: [f64; 4]| {
-            [
-                Point::new(x0, y0),
-                Point::new(x1, y0),
-                Point::new(x1, y1),
-                Point::new(x0, y1),
-            ]
-            .iter()
-            .all(|corner| point_in_polygon(*corner, polygon))
+            [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)]
+                .iter()
+                .all(|corner| point_in_polygon(*corner, polygon))
         };
         let mut selections = Vec::new();
         let active_id = self.active_sheet_id();

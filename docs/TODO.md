@@ -491,9 +491,11 @@ and basename/subdirectory rename rules, a bounded EAGLE XML schematic importer
 (parts and first gate instances only; no nets or boards), a `.kicad_jobset`
 create/open/edit/save window with `open_jobsets` persistence in `.kicad_prl`
 (no job runner), and git-backed `.history` snapshots, save tags and restore
-with backup directories (the shell calls the `git` command). Module unit tests
-are included, but the Rust toolchain was unavailable in this environment, so
-these additions have not been compiled or tested yet.
+with backup directories (the shell calls the `git` command). The new module
+tests and the rest of the workspace pass `cargo test --workspace` (735 tests),
+`cargo fmt --check` passes, and `cargo clippy --workspace --all-targets` reports
+only one existing `type_complexity` warning in `app.rs`. The GUI flows have not
+been clicked through by hand in a window.
 
 - [x] Port launcher shell: six menu families, New/Open toolbar, Project Files pane, eight original-icon rows and status bar
 - [x] New Project folder/extension rules, no-overwrite validation and bounded Open Project JSON validation
