@@ -10,7 +10,7 @@ For wider compatibility claims, see the
 [KiCad parity program](TODO.md#kicad-parity-program). For the full source-tree
 inventory of unported KiCad applications, engines, formats and infrastructure,
 see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md). The bounded implementation sequence,
-including the completed standalone PCB-1 and PCB-2 slices, is in the
+including the completed standalone PCB-1, PCB-2 and PCB-3 slices, is in the
 [editor parity plan](EDITOR_PARITY_PLAN.md). The schematic-specific comparison
 is in [Schematic Editor vs KiCad 10](SCHEMATIC_EDITOR_COMPARISON.md).
 
@@ -45,8 +45,8 @@ or pixel.
 | Area | Current KaiCad PCB editor |
 |------|--------------------------|
 | Documents | Create a blank two-layer board, open/save KiCad `.kicad_pcb` and KaiCad JSON, load the demo, and open boards from the launcher or project tree. |
-| Navigation and display | Pan, zoom and fit a KiCad-palette canvas; configure visible grid pitch, toggle copper-layer visibility, choose the copper layer for a new route, and switch between 2D and a simple 3D software preview. Copper tracks, vias, pads and routed copper arcs are drawn; not every retained zone, graphic/text or component model is displayed. |
-| Selection | Select footprints, tracks and vias with additive Shift/Ctrl-click, rectangle selection, select-all, selection filters by type and net selection; inspect a compact summary and numeric properties in the side panel. Primary drag on empty space pans; drag on a selected object previews and commits a move, and Escape cancels it. |
+| Navigation and display | Pan, zoom and fit a KiCad-palette canvas; configure visible grid pitch, toggle copper-layer visibility, choose the copper layer for a new route, and switch between 2D and a simple 3D software preview. Copper tracks, vias, pads, routed copper arcs, zone fills/outlines and board graphics are drawn (2D text is an outline box); dimensions and component models are not displayed. |
+| Selection | Select footprints, tracks, vias, board graphics and zones with additive Shift/Ctrl-click, rectangle selection, select-all, selection filters by type and net selection; inspect a compact summary and numeric properties in the side panel. Primary drag on empty space pans; drag on a selected object previews and commits a move, and Escape cancels it. |
 | Footprint and object edits | Edit reference/value and numeric footprint/pad/track/via properties; arrow-key nudge by 0.5 mm, rotate footprints in 90° increments, flip sides, copy/cut/paste/duplicate with fresh ids and references, and align/distribute selections; every committed edit is one DRC-preflighted undo step. |
 | Tracks | Create validated named board-local nets, assign nets to footprint pads, choose net, width, copper layer and sharp/mitre/arc corners; click to start a live preview, move to update it, click again to commit or Escape to cancel, press `V` (or use the button) to switch copper layers through a via, and delete-and-reroute a selected track. |
 | Deletion and history | Delete selected footprints, tracks and vias, delete-and-reroute a selected track, and undo/redo supported board-edit operations, clipboard edits and drag/live-route commits. |
@@ -84,12 +84,12 @@ and [forward/back annotation](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
 | Mouse-centric placement | **Partial** | Selection, additive/rectangle multi-selection, drag with preview/commit/Escape-cancel and explicit `.kicad_mod` file placement with preview/rotate/flip/click-commit/Escape-cancel exist, but a library chooser, connected-copper drag and auto-routed drag are missing. |
-| Numeric properties | **Partial** | The board inspector edits footprint reference/value/position/rotation, pad position/size/rotation/net, track width/layer/net and via position/size/drill/span/net with validation and DRC preflight; a full tabbed properties dialog and board-graphics/zone properties are missing. |
+| Numeric properties | **Partial** | The board inspector edits footprint reference/value/position/rotation, pad position/size/rotation/net, track width/layer/net, via position/size/drill/span/net, outline vertices, graphic layer/width/fill/text and zone name/net/layers/priority/keepout flags with validation and DRC preflight; a full tabbed properties dialog and graphic coordinates/rotation fields are missing. |
 | Multi-object selection | **Partial** | Additive Shift/Ctrl-click, rectangle selection, select-all, type filters and net selection exist; lasso selection, connected-copper expansion and locked-item filtering are missing. |
 | Clipboard and transforms | **Partial** | Copy/cut/paste/duplicate with fresh ids/references, align and distribute exist; arrays, rotate/mirror for mixed selections and exact transform tools are missing. |
 | Grouping and locking | **Missing** | No user-managed groups, locking, lock-aware selection/editing or multi-object operations. |
-| Board outline | **Partial** | A blank board receives a rectangular outline; arbitrary Edge.Cuts geometry cannot be drawn or edited in Studio. |
-| Board graphics and text | **Missing** | No drawing/editing of lines, polygons, arcs, circles, dimensions, text, text boxes, barcodes, images or targets. |
+| Board outline | **Partial** | A blank board receives a rectangular outline; the inspector edits vertex X/Y coordinates, adds/removes vertices and validates one simple closed polygon, and import samples Edge.Cuts arcs. Multiple disjoint outlines/cutouts and point-drag handles are missing. |
+| Board graphics and text | **Partial** | Line, rectangle, circle, arc, polygon and text tools draw board graphics, with selection, clipboard, delete and layer/width/fill/text properties. Dimensions, text boxes, images, barcodes, targets and coordinate property edits are missing. |
 | Pads | **Missing** | No interactive pad placement/editing, pad stack setup, custom pad shapes/primitives, hole settings, mask/paste overrides or net ties. |
 | Vias | **Partial** | Via geometry, span and net can be edited in the inspector, and live routing inserts through vias when switching layers; standalone via placement and micro/blind/buried via setup and treatment are missing. |
 | Pin/gate swapping | **Missing** | No schematic-synchronized pin, pad or gate swapping. |
@@ -108,12 +108,12 @@ and [board outlines](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#board-out
 | Router collision modes | **Partial** | Routing engines support push-and-shove and rip-up/reroute below the GUI, and delete-and-reroute is exposed; Studio does not expose KiCad's full walkaround, highlight-collisions and interactive shove session controls. |
 | Track/via geometry editing | **Partial** | Numeric track/via width, layer, span, position, diameter, drill and net edits are available with undo/DRC preflight, and live routing switches layers with a via; standalone via placement, segment dragging, free corner editing, track splitting and detailed geometry handles are missing. |
 | Layer/via switching while routing | **Partial** | `V` or the Switch layer button moves the live preview to the next copper layer with a through via at the cursor and continues previewing; a via-type/layer chooser and paired via selection are missing. |
-| Differential pairs | **Missing** | No coupled pair discovery, gap/width constraints, paired routing or pair-aware rule workflow. |
+| Differential pairs | **Partial** | Differential pairs are defined in the board-rules window with two declared nets, gap and optional maximum length delta; DRC checks gap and routed-length delta. Coupled pair routing, width editing per pair and pair-aware routing feedback are missing. |
 | Length and skew tuning | **Missing** | No length/delay measurement targets, single-track tuning, differential-pair tuning, skew tuning or editable tuning patterns. |
 | Teardrops and special copper | **Missing** | No editor for teardrops, custom copper shapes, backdrills, counterbores/countersinks or stacked-via constructions. |
-| Zones and pouring | **Missing** | No zone outline editing, fill controls, thermal/connection settings, island removal, priorities, live fill or repour UI. Imported fills/semantic zones are not a pour editor. |
-| Keepouts/rule areas | **Missing** | No drawing or editing of rule areas and their layer/net/track/via/pad/zone restrictions in the editor. |
-| Net classes and custom rules | **Missing** | No per-net/differential classes, conditional/custom design rules, dedicated rule editor or rule-driven routing constraints. |
+| Zones and pouring | **Partial** | Polygon zones are drawn on the 2D board, edited for name/net/layers/priority/thermal relief/island removal, copied and repoured with a deterministic grid pour replacing stale fills; pour precomputes obstacles and shapes, clips cells to zone and board outlines, merges vertical runs, respects keepouts, priority and copper clearance, adds four-axis thermal spokes on same-net pads and vias and removes unanchored islands per mode when anchored, and runs with DRC preflight. Pad-level connection overrides, curved polygon clipping, fill controls and live pour are missing. |
+| Keepouts/rule areas | **Partial** | Keepout polygons are drawn and edited for tracks, vias, pads, copper-pour and footprint flags; DRC checks keepout violations and the pour blocks copper-pour cells. Net-class constraints per keepout and advanced rule-area behavior are missing. |
+| Net classes and custom rules | **Partial** | Net classes (members, clearance, track width, via drill) and custom rules (net class, optional copper layer and limits) are edited in the board-rules window with unit-aware validated inputs; DRC applies effective limits. A dedicated rule precedence inspector, per-pair width editing and rule-driven routing constraints are missing. |
 
 KiCad's [routing](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#routing-tracks),
 [differential pairs](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#routing-differential-pairs),
@@ -177,10 +177,14 @@ This is a recommended dependency order, not a delivery schedule.
    footprint/pad/track/via properties and undoable transactions are present;
    add a footprint chooser, richer property dialogs and schematic synchronization.
 3. **Make routing continuous and rule-aware.** Live preview routing and
-   via/layer switching are present; add net classes, interactive collision
-   modes, cursor feedback and schematic-derived connectivity.
-4. **Complete copper and board shape editing.** Implement arbitrary board
-   outlines, zone drawing/pouring, keepouts, graphics/text and dimensions.
+   via/layer switching are present, and net classes/custom rules/differential
+   pairs now define and check constraints; add constraint-aware interactive
+   collision modes, coupled pair routing, cursor feedback and schematic-derived
+   connectivity.
+4. **Complete copper and board shape editing.** Simple-polygon outlines,
+   graphics/text, zones/pouring and keepouts are present; add cutouts and
+   outline handles, dimensions/text boxes, pad connection overrides and
+   length/skew tuning.
 5. **Finish inspection and visual navigation.** Provide searchable DRC markers,
    net inspection/highlighting, measurement, selection filters and layer views.
 6. **Add production and mechanical outputs.** Generate Gerbers, drills,

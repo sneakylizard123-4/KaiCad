@@ -167,15 +167,17 @@ pub fn run_drc(design: &PcbDesign, rules: &DrcRules) -> DrcReport {
     };
     let rules = &active_rules;
 
+    check_board_constraints(design, &mut violations);
+
     for track in &design.tracks {
-        check_track_width(track, rules, &mut violations);
+        check_track_width(design, track, rules, &mut violations);
         check_track_layer(design, track, &mut violations);
         check_track_path(track, &mut violations);
         check_track_outside(design, track, &mut violations);
     }
 
     for arc in &design.arcs {
-        check_arc_width(arc, rules, &mut violations);
+        check_arc_width(design, arc, rules, &mut violations);
         check_arc_layer(design, arc, &mut violations);
         check_arc_outside(design, arc, &mut violations);
     }
@@ -183,7 +185,7 @@ pub fn run_drc(design: &PcbDesign, rules: &DrcRules) -> DrcReport {
     for via in &design.vias {
         check_via_outside(design, via, &mut violations);
         check_via_span(design, via, &mut violations);
-        check_via_drill(via, rules, &mut violations);
+        check_via_drill(design, via, rules, &mut violations);
     }
 
     let pads = design.pad_copper();
@@ -195,6 +197,7 @@ pub fn run_drc(design: &PcbDesign, rules: &DrcRules) -> DrcReport {
 
     check_clearance(design, rules, &pads, &mut violations);
     check_zones(design, rules, &pads, &mut violations);
+    check_differential_pairs(design, &mut violations);
 
     violations.sort_by(|left, right| {
         left.rule_id
@@ -237,8 +240,14 @@ fn push(
     });
 }
 
-fn check_track_width(track: &Track, rules: &DrcRules, violations: &mut Vec<DrcViolation>) {
+fn check_track_width(
+    design: &PcbDesign,
+    track: &Track,
+    rules: &DrcRules,
+    violations: &mut Vec<DrcViolation>,
+) {
     let location = track.path.first().and_then(finite_location);
+    let minimum = design.effective_min_track_width(rules, track.net_id, track.layer);
 
     if !track.width.is_finite() {
         push(
@@ -258,14 +267,14 @@ fn check_track_width(track: &Track, rules: &DrcRules, violations: &mut Vec<DrcVi
             vec![track.id],
             location,
         );
-    } else if track.width < rules.min_track_width {
+    } else if track.width < minimum {
         push(
             violations,
             "track-width",
             DrcSeverity::Warning,
             format!(
                 "track {} width {} mm is below the minimum {} mm",
-                track.id, track.width, rules.min_track_width
+                track.id, track.width, minimum
             ),
             vec![track.id],
             location,
@@ -329,8 +338,14 @@ fn arc_path(arc: &BoardArc) -> Vec<core::Point> {
     sample_arc(arc.start, arc.mid, arc.end, 32)
 }
 
-fn check_arc_width(arc: &BoardArc, rules: &DrcRules, violations: &mut Vec<DrcViolation>) {
+fn check_arc_width(
+    design: &PcbDesign,
+    arc: &BoardArc,
+    rules: &DrcRules,
+    violations: &mut Vec<DrcViolation>,
+) {
     let location = finite_location(&arc.start);
+    let minimum = design.effective_min_track_width(rules, arc.net_id, arc.layer);
 
     if !arc.width.is_finite() || arc.width <= 0.0 {
         push(
@@ -341,15 +356,12 @@ fn check_arc_width(arc: &BoardArc, rules: &DrcRules, violations: &mut Vec<DrcVio
             vec![arc.id],
             location,
         );
-    } else if arc.width < rules.min_track_width {
+    } else if arc.width < minimum {
         push(
             violations,
             "track-width",
             DrcSeverity::Warning,
-            format!(
-                "arc {} width {} mm is below the minimum {} mm",
-                arc.id, arc.width, rules.min_track_width
-            ),
+            format!("arc {} width {} mm is below the minimum {} mm", arc.id, arc.width, minimum),
             vec![arc.id],
             location,
         );
@@ -451,8 +463,15 @@ fn check_pad_rotation(pad: &PadCopper, violations: &mut Vec<DrcViolation>) {
     );
 }
 
-fn check_via_drill(via: &Via, rules: &DrcRules, violations: &mut Vec<DrcViolation>) {
+fn check_via_drill(
+    design: &PcbDesign,
+    via: &Via,
+    rules: &DrcRules,
+    violations: &mut Vec<DrcViolation>,
+) {
     let location = finite_location(&via.position);
+    let min_drill = design.effective_min_via_drill(rules, via.net_id);
+    let min_ring = design.effective_min_annular_ring(rules, via.net_id);
 
     if !via.diameter.is_finite() || !via.drill.is_finite() {
         push(
@@ -496,29 +515,23 @@ fn check_via_drill(via: &Via, rules: &DrcRules, violations: &mut Vec<DrcViolatio
             vec![via.id],
             location,
         );
-    } else if via.drill < rules.min_via_drill {
+    } else if via.drill < min_drill {
         push(
             violations,
             "via-drill",
             DrcSeverity::Error,
-            format!(
-                "via {} drill {} mm is below the minimum {} mm",
-                via.id, via.drill, rules.min_via_drill
-            ),
+            format!("via {} drill {} mm is below the minimum {} mm", via.id, via.drill, min_drill),
             vec![via.id],
             location,
         );
     } else {
         let ring = (via.diameter - via.drill) / 2.0;
-        if ring < rules.min_annular_ring {
+        if ring + 1e-9 < min_ring {
             push(
                 violations,
                 "via-drill",
                 DrcSeverity::Warning,
-                format!(
-                    "via {} annular ring {:.3} mm is below {:.3} mm",
-                    via.id, ring, rules.min_annular_ring
-                ),
+                format!("via {} annular ring {:.3} mm is below {:.3} mm", via.id, ring, min_ring),
                 vec![via.id],
                 location,
             );
@@ -588,8 +601,14 @@ fn check_clearance(
                 continue;
             }
 
+            let clearance = design.effective_clearance(
+                rules,
+                Some(first.net_id),
+                Some(second.net_id),
+                Some(first.layer),
+            );
             let gap = distance - first.width / 2.0 - second.width / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
 
@@ -600,7 +619,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "tracks {} and {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], first.layer, gap, rules.clearance
+                    objects[0], objects[1], first.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -621,8 +640,14 @@ fn check_clearance(
             if !distance.is_finite() {
                 continue;
             }
+            let clearance = design.effective_clearance(
+                rules,
+                Some(arc.net_id),
+                Some(track.net_id),
+                Some(arc.layer),
+            );
             let gap = distance - arc.width / 2.0 - track.width / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
             let objects = pair_objects(arc.id, track.id);
@@ -632,7 +657,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "arc {} and track {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], arc.layer, gap, rules.clearance
+                    objects[0], objects[1], arc.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -649,8 +674,10 @@ fn check_clearance(
             if !distance.is_finite() {
                 continue;
             }
+            let clearance =
+                design.effective_clearance(rules, Some(arc.net_id), via.net_id, Some(arc.layer));
             let gap = distance - arc.width / 2.0 - via.diameter / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
             let objects = pair_objects(arc.id, via.id);
@@ -660,7 +687,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "arc {} and via {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], arc.layer, gap, rules.clearance
+                    objects[0], objects[1], arc.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -677,8 +704,10 @@ fn check_clearance(
             if !distance.is_finite() {
                 continue;
             }
+            let clearance =
+                design.effective_clearance(rules, pad.net_id, Some(arc.net_id), Some(arc.layer));
             let gap = distance - arc.width / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
             let objects = pair_objects(pad.id, arc.id);
@@ -688,7 +717,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "pad {} and arc {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], arc.layer, gap, rules.clearance
+                    objects[0], objects[1], arc.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -713,8 +742,14 @@ fn check_clearance(
             if !distance.is_finite() {
                 continue;
             }
+            let clearance = design.effective_clearance(
+                rules,
+                Some(first.net_id),
+                Some(second.net_id),
+                Some(first.layer),
+            );
             let gap = distance - first.width / 2.0 - second.width / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
             let objects = pair_objects(first.id, second.id);
@@ -724,7 +759,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "arcs {} and {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], first.layer, gap, rules.clearance
+                    objects[0], objects[1], first.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -750,8 +785,14 @@ fn check_clearance(
                 continue;
             }
 
+            let clearance = design.effective_clearance(
+                rules,
+                Some(track.net_id),
+                via.net_id,
+                Some(track.layer),
+            );
             let gap = distance - track.width / 2.0 - via.diameter / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
 
@@ -762,7 +803,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "track {} and via {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], track.layer, gap, rules.clearance
+                    objects[0], objects[1], track.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -788,8 +829,14 @@ fn check_clearance(
                 continue;
             }
 
+            let clearance = design.effective_clearance(
+                rules,
+                pad.net_id,
+                Some(track.net_id),
+                Some(track.layer),
+            );
             let gap = distance - track.width / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
 
@@ -800,7 +847,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "pad {} and track {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], track.layer, gap, rules.clearance
+                    objects[0], objects[1], track.layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -823,8 +870,9 @@ fn check_clearance(
                 continue;
             }
 
+            let clearance = design.effective_clearance(rules, pad.net_id, via.net_id, Some(layer));
             let gap = distance - via.diameter / 2.0;
-            if gap >= rules.clearance {
+            if gap >= clearance {
                 continue;
             }
 
@@ -835,7 +883,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "pad {} and via {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], layer, gap, rules.clearance
+                    objects[0], objects[1], layer, gap, clearance
                 ),
                 objects,
                 None,
@@ -864,8 +912,10 @@ fn check_clearance(
                 continue;
             };
 
+            let clearance =
+                design.effective_clearance(rules, first.net_id, second.net_id, Some(layer));
             let distance = polygon_distance(&first.outline, &second.outline);
-            if !distance.is_finite() || distance >= rules.clearance {
+            if !distance.is_finite() || distance >= clearance {
                 continue;
             }
 
@@ -876,7 +926,7 @@ fn check_clearance(
                 DrcSeverity::Error,
                 format!(
                     "pads {} and {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                    objects[0], objects[1], layer, distance, rules.clearance
+                    objects[0], objects[1], layer, distance, clearance
                 ),
                 objects,
                 None,
@@ -913,9 +963,15 @@ fn check_zones(
                     {
                         continue;
                     }
+                    let clearance = design.effective_clearance(
+                        rules,
+                        Some(zone_net),
+                        Some(track.net_id),
+                        Some(*layer),
+                    );
                     let distance = polygon_distance_to_path(polygon, &track.path);
                     let gap = distance - track.width / 2.0;
-                    if !gap.is_finite() || gap >= rules.clearance {
+                    if !gap.is_finite() || gap >= clearance {
                         continue;
                     }
                     let objects = pair_objects(zone.id, track.id);
@@ -925,7 +981,7 @@ fn check_zones(
                         DrcSeverity::Error,
                         format!(
                             "zone {} and track {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                            objects[0], objects[1], layer, gap, rules.clearance
+                            objects[0], objects[1], layer, gap, clearance
                         ),
                         objects,
                         None,
@@ -935,10 +991,16 @@ fn check_zones(
                     if arc.layer != *layer || arc.net_id == zone_net || !arc.width.is_finite() {
                         continue;
                     }
+                    let clearance = design.effective_clearance(
+                        rules,
+                        Some(zone_net),
+                        Some(arc.net_id),
+                        Some(*layer),
+                    );
                     let path = arc_path(arc);
                     let distance = polygon_distance_to_path(polygon, &path);
                     let gap = distance - arc.width / 2.0;
-                    if !gap.is_finite() || gap >= rules.clearance {
+                    if !gap.is_finite() || gap >= clearance {
                         continue;
                     }
                     let objects = pair_objects(zone.id, arc.id);
@@ -948,7 +1010,7 @@ fn check_zones(
                         DrcSeverity::Error,
                         format!(
                             "zone {} and arc {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                            objects[0], objects[1], layer, gap, rules.clearance
+                            objects[0], objects[1], layer, gap, clearance
                         ),
                         objects,
                         None,
@@ -961,9 +1023,11 @@ fn check_zones(
                     {
                         continue;
                     }
+                    let clearance =
+                        design.effective_clearance(rules, Some(zone_net), via.net_id, Some(*layer));
                     let distance = polygon_distance_to_point(polygon, &via.position);
                     let gap = distance - via.diameter / 2.0;
-                    if !gap.is_finite() || gap >= rules.clearance {
+                    if !gap.is_finite() || gap >= clearance {
                         continue;
                     }
                     let objects = pair_objects(zone.id, via.id);
@@ -973,7 +1037,7 @@ fn check_zones(
                         DrcSeverity::Error,
                         format!(
                             "zone {} and via {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                            objects[0], objects[1], layer, gap, rules.clearance
+                            objects[0], objects[1], layer, gap, clearance
                         ),
                         objects,
                         None,
@@ -986,8 +1050,10 @@ fn check_zones(
                     {
                         continue;
                     }
+                    let clearance =
+                        design.effective_clearance(rules, Some(zone_net), pad.net_id, Some(*layer));
                     let gap = polygon_distance(polygon, &pad.outline);
-                    if !gap.is_finite() || gap >= rules.clearance {
+                    if !gap.is_finite() || gap >= clearance {
                         continue;
                     }
                     let objects = pair_objects(zone.id, pad.id);
@@ -997,7 +1063,7 @@ fn check_zones(
                         DrcSeverity::Error,
                         format!(
                             "zone {} and pad {} on layer {} are {:.3} mm apart, below the {} mm clearance",
-                            objects[0], objects[1], layer, gap, rules.clearance
+                            objects[0], objects[1], layer, gap, clearance
                         ),
                         objects,
                         None,
@@ -1133,6 +1199,211 @@ fn check_keepout(
                     "zone-keepout",
                     DrcSeverity::Error,
                     format!("zone {} enters keepout zone {}", objects[1], objects[0]),
+                    objects,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// Check stored net class, custom rule and differential pair definitions.
+fn check_board_constraints(design: &PcbDesign, violations: &mut Vec<DrcViolation>) {
+    for message in design.constraint_issues() {
+        push(violations, "rule-setup", DrcSeverity::Error, message, Vec::new(), None);
+    }
+}
+
+fn sampled_length(path: &[core::Point]) -> f64 {
+    path.windows(2)
+        .map(|pair| pair[0].distance_to(&pair[1]))
+        .filter(|length| length.is_finite())
+        .sum()
+}
+
+fn check_differential_pairs(design: &PcbDesign, violations: &mut Vec<DrcViolation>) {
+    let mut seen_names = std::collections::HashSet::new();
+    let mut seen_nets = std::collections::HashSet::new();
+    for pair in &design.differential_pairs {
+        let name = pair.name.trim();
+        let valid = !name.is_empty()
+            && name.chars().count() <= 128
+            && !name.chars().any(|character| character.is_control())
+            && pair.positive_net != pair.negative_net
+            && pair.width.is_finite()
+            && pair.width > 0.0
+            && pair.gap.is_finite()
+            && pair.gap > 0.0
+            && pair.max_length_delta.is_none_or(|limit| limit.is_finite() && limit > 0.0)
+            && design.nets.iter().any(|net| net.id == pair.positive_net)
+            && design.nets.iter().any(|net| net.id == pair.negative_net)
+            && seen_names.insert(name.to_string())
+            && seen_nets.insert(pair.positive_net)
+            && seen_nets.insert(pair.negative_net);
+        if !valid {
+            continue;
+        }
+
+        // Positive-to-negative copper closer than the pair gap.
+        for positive_track in design.tracks.iter().filter(|track| track.net_id == pair.positive_net)
+        {
+            if !positive_track.width.is_finite() {
+                continue;
+            }
+            for negative_track in
+                design.tracks.iter().filter(|track| track.net_id == pair.negative_net)
+            {
+                if negative_track.layer != positive_track.layer
+                    || !negative_track.width.is_finite()
+                    || !is_copper(design, positive_track.layer)
+                {
+                    continue;
+                }
+                let distance = path_distance(&positive_track.path, &negative_track.path);
+                if !distance.is_finite() {
+                    continue;
+                }
+                let gap = distance - positive_track.width / 2.0 - negative_track.width / 2.0;
+                if gap >= pair.gap - 1e-6 {
+                    continue;
+                }
+                let objects = pair_objects(positive_track.id, negative_track.id);
+                push(
+                    violations,
+                    "diff-pair-gap",
+                    DrcSeverity::Error,
+                    format!(
+                        "differential pair `{name}` tracks {} and {} on layer {} are {:.3} mm apart, below the {} mm pair gap",
+                        objects[0], objects[1], positive_track.layer, gap, pair.gap
+                    ),
+                    objects,
+                    positive_track.path.first().and_then(finite_location),
+                );
+            }
+            for negative_arc in design.arcs.iter().filter(|arc| arc.net_id == pair.negative_net) {
+                if negative_arc.layer != positive_track.layer
+                    || !negative_arc.width.is_finite()
+                    || !is_copper(design, positive_track.layer)
+                {
+                    continue;
+                }
+                let path = arc_path(negative_arc);
+                let distance = path_distance(&positive_track.path, &path);
+                if !distance.is_finite() {
+                    continue;
+                }
+                let gap = distance - positive_track.width / 2.0 - negative_arc.width / 2.0;
+                if gap >= pair.gap - 1e-6 {
+                    continue;
+                }
+                let objects = pair_objects(positive_track.id, negative_arc.id);
+                push(
+                    violations,
+                    "diff-pair-gap",
+                    DrcSeverity::Error,
+                    format!(
+                        "differential pair `{name}` track {} and arc {} on layer {} are {:.3} mm apart, below the {} mm pair gap",
+                        objects[0], objects[1], positive_track.layer, gap, pair.gap
+                    ),
+                    objects,
+                    positive_track.path.first().and_then(finite_location),
+                );
+            }
+        }
+        for positive_arc in design.arcs.iter().filter(|arc| arc.net_id == pair.positive_net) {
+            if !positive_arc.width.is_finite() {
+                continue;
+            }
+            let positive_path = arc_path(positive_arc);
+            for negative_track in
+                design.tracks.iter().filter(|track| track.net_id == pair.negative_net)
+            {
+                if negative_track.layer != positive_arc.layer
+                    || !negative_track.width.is_finite()
+                    || !is_copper(design, positive_arc.layer)
+                {
+                    continue;
+                }
+                let distance = path_distance(&positive_path, &negative_track.path);
+                if !distance.is_finite() {
+                    continue;
+                }
+                let gap = distance - positive_arc.width / 2.0 - negative_track.width / 2.0;
+                if gap >= pair.gap - 1e-6 {
+                    continue;
+                }
+                let objects = pair_objects(positive_arc.id, negative_track.id);
+                push(
+                    violations,
+                    "diff-pair-gap",
+                    DrcSeverity::Error,
+                    format!(
+                        "differential pair `{name}` arc {} and track {} on layer {} are {:.3} mm apart, below the {} mm pair gap",
+                        objects[0], objects[1], positive_arc.layer, gap, pair.gap
+                    ),
+                    objects,
+                    finite_location(&positive_arc.start),
+                );
+            }
+            for negative_arc in design.arcs.iter().filter(|arc| arc.net_id == pair.negative_net) {
+                if negative_arc.layer != positive_arc.layer
+                    || !negative_arc.width.is_finite()
+                    || !is_copper(design, positive_arc.layer)
+                {
+                    continue;
+                }
+                let negative_path = arc_path(negative_arc);
+                let distance = path_distance(&positive_path, &negative_path);
+                if !distance.is_finite() {
+                    continue;
+                }
+                let gap = distance - positive_arc.width / 2.0 - negative_arc.width / 2.0;
+                if gap >= pair.gap - 1e-6 {
+                    continue;
+                }
+                let objects = pair_objects(positive_arc.id, negative_arc.id);
+                push(
+                    violations,
+                    "diff-pair-gap",
+                    DrcSeverity::Error,
+                    format!(
+                        "differential pair `{name}` arcs {} and {} on layer {} are {:.3} mm apart, below the {} mm pair gap",
+                        objects[0], objects[1], positive_arc.layer, gap, pair.gap
+                    ),
+                    objects,
+                    finite_location(&positive_arc.start),
+                );
+            }
+        }
+
+        if let Some(limit) = pair.max_length_delta {
+            let length_for = |net_id| {
+                let tracks: f64 = design
+                    .tracks
+                    .iter()
+                    .filter(|track| track.net_id == net_id)
+                    .map(|track| sampled_length(&track.path))
+                    .sum();
+                let arcs: f64 = design
+                    .arcs
+                    .iter()
+                    .filter(|arc| arc.net_id == net_id)
+                    .map(|arc| sampled_length(&arc_path(arc)))
+                    .sum();
+                tracks + arcs
+            };
+            let delta = (length_for(pair.positive_net) - length_for(pair.negative_net)).abs();
+            if delta.is_finite() && delta > limit + 1e-9 {
+                let mut objects = vec![pair.positive_net, pair.negative_net];
+                objects.sort_by_key(|id| id.to_string());
+                push(
+                    violations,
+                    "diff-pair-length",
+                    DrcSeverity::Warning,
+                    format!(
+                        "differential pair `{name}` length differs by {:.3} mm, above the {} mm limit",
+                        delta, limit
+                    ),
                     objects,
                     None,
                 );
@@ -1879,5 +2150,152 @@ mod tests {
             ..board(Vec::new(), Vec::new())
         };
         assert_eq!(count_rule(&run_drc(&same_net, &DrcRules::default()), "clearance"), 0);
+    }
+
+    #[test]
+    fn net_classes_and_custom_rules_raise_drc_limits() {
+        use crate::constraints::{CustomRule, NetClass};
+
+        let mut design = board(Vec::new(), Vec::new());
+        let power = design.create_net("POWER").expect("net");
+        let signal = design.create_net("SIG").expect("net");
+        design.tracks.push(Track {
+            id: Uuid::from_u128(501),
+            net_id: power,
+            layer: 0,
+            width: 0.2,
+            path: vec![Point::new(10.0, 10.0), Point::new(20.0, 10.0)],
+        });
+        design.tracks.push(Track {
+            id: Uuid::from_u128(502),
+            net_id: signal,
+            layer: 0,
+            width: 0.25,
+            path: vec![Point::new(10.0, 10.5), Point::new(20.0, 10.5)],
+        });
+        design.vias.push(Via {
+            id: Uuid::from_u128(503),
+            net_id: Some(power),
+            position: Point::new(5.0, 5.0),
+            layer_start: 0,
+            layer_end: 1,
+            diameter: 0.8,
+            drill: 0.3,
+        });
+
+        let rules = DrcRules { clearance: 0.2, ..DrcRules::default() };
+        let clean = run_drc(&design, &rules);
+        assert!(clean.violations.is_empty(), "{:?}", clean.violations);
+
+        design
+            .set_constraints(
+                vec![NetClass {
+                    name: "Power".into(),
+                    members: vec!["POWER".into()],
+                    clearance: Some(0.4),
+                    track_width: Some(0.3),
+                    via_drill: Some(0.4),
+                    ..NetClass::default()
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("class");
+        let report = run_drc(&design, &rules);
+        assert_eq!(count_rule(&report, "clearance"), 1);
+        assert_eq!(count_rule(&report, "track-width"), 1);
+        assert_eq!(count_rule(&report, "via-drill"), 1);
+
+        design
+            .set_custom_rules(vec![CustomRule {
+                name: "Tight overrides".into(),
+                net_class: "Power".into(),
+                layer: Some(0),
+                min_clearance: Some(0.6),
+                min_annular_ring: Some(0.3),
+                ..CustomRule::default()
+            }])
+            .expect("rules");
+        design.vias[0].drill = 0.45;
+        design.vias[0].diameter = 0.9;
+        let report = run_drc(&design, &rules);
+        assert_eq!(count_rule(&report, "clearance"), 1);
+        assert!(
+            report.violations.iter().any(|violation| violation.rule_id == "clearance"
+                && violation.message.contains("0.6 mm"))
+        );
+        assert_eq!(count_rule(&report, "via-drill"), 1);
+        assert!(report.violations.iter().any(|violation| violation.rule_id == "via-drill"
+            && violation.severity == DrcSeverity::Warning
+            && violation.message.contains("annular ring")));
+    }
+
+    #[test]
+    fn differential_pairs_report_gap_and_length_findings() {
+        use crate::constraints::DifferentialPair;
+
+        let mut design = board(Vec::new(), Vec::new());
+        let positive = design.create_net("USB_D+").expect("net");
+        let negative = design.create_net("USB_D-").expect("net");
+        design.tracks.push(Track {
+            id: Uuid::from_u128(601),
+            net_id: positive,
+            layer: 0,
+            width: 0.2,
+            path: vec![Point::new(10.0, 10.0), Point::new(20.0, 10.0)],
+        });
+        design.tracks.push(Track {
+            id: Uuid::from_u128(602),
+            net_id: negative,
+            layer: 0,
+            width: 0.2,
+            path: vec![Point::new(10.0, 10.25), Point::new(20.0, 10.25)],
+        });
+        design
+            .set_differential_pairs(vec![DifferentialPair {
+                name: "USB".into(),
+                positive_net: positive,
+                negative_net: negative,
+                width: 0.2,
+                gap: 0.3,
+                max_length_delta: Some(1.0),
+            }])
+            .expect("pair");
+        let report = run_drc(&design, &DrcRules::default());
+        assert_eq!(count_rule(&report, "diff-pair-gap"), 1);
+        assert_eq!(count_rule(&report, "diff-pair-length"), 0);
+
+        design.tracks[1].path = vec![Point::new(10.0, 12.0), Point::new(15.0, 12.0)];
+        design.differential_pairs[0].gap = 0.2;
+        let report = run_drc(&design, &DrcRules::default());
+        assert_eq!(count_rule(&report, "diff-pair-gap"), 0);
+        assert_eq!(count_rule(&report, "diff-pair-length"), 1);
+        assert!(report.count(DrcSeverity::Warning) >= 1);
+
+        design.differential_pairs[0].gap = 0.0;
+        let invalid = run_drc(&design, &DrcRules::default());
+        assert_eq!(count_rule(&invalid, "rule-setup"), 1);
+        assert_eq!(count_rule(&invalid, "diff-pair-gap"), 0);
+    }
+
+    #[test]
+    fn invalid_stored_constraints_report_rule_setup_errors() {
+        use crate::constraints::NetClass;
+
+        let mut design = board(Vec::new(), Vec::new());
+        design.net_classes.push(NetClass { name: " ".into(), ..NetClass::default() });
+        design.net_classes.push(NetClass {
+            name: "Dup".into(),
+            clearance: Some(0.3),
+            ..NetClass::default()
+        });
+        design.net_classes.push(NetClass {
+            name: "Dup".into(),
+            clearance: Some(0.4),
+            ..NetClass::default()
+        });
+        let report = run_drc(&design, &DrcRules::default());
+        assert_eq!(count_rule(&report, "rule-setup"), 2);
+        assert!(!report.is_valid());
     }
 }

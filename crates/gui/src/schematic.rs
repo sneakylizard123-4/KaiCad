@@ -17,7 +17,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use core::component::{
-    Component, ComponentMirror, ComponentPlacement, ComponentProperty, DEFAULT_PROPERTY_FONT_SIZE,
+    Component, ComponentMirror, ComponentPlacement, ComponentProperty, ComponentPropertyPlacement,
+    DEFAULT_PROPERTY_FONT_SIZE,
 };
 use core::project::SchematicData;
 use core::sheet::{
@@ -124,6 +125,123 @@ fn parse_attribute_boolean(source: &str) -> Option<bool> {
         "no" | "false" => Some(false),
         _ => None,
     }
+}
+
+/// Horizontal text alignment of a placed symbol field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldHorizontalAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl FieldHorizontalAlign {
+    pub(crate) const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+        }
+    }
+
+    pub(crate) fn from_placement(placement: &ComponentPropertyPlacement) -> Self {
+        if placement.justify_left && !placement.justify_right {
+            Self::Left
+        } else if placement.justify_right && !placement.justify_left {
+            Self::Right
+        } else {
+            Self::Center
+        }
+    }
+
+    fn apply(self, placement: &mut ComponentPropertyPlacement) {
+        match self {
+            Self::Left => {
+                placement.justify_left = true;
+                placement.justify_right = false;
+            }
+            Self::Center => {
+                placement.justify_left = false;
+                placement.justify_right = false;
+            }
+            Self::Right => {
+                placement.justify_left = false;
+                placement.justify_right = true;
+            }
+        }
+    }
+}
+
+/// Vertical text alignment of a placed symbol field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldVerticalAlign {
+    Top,
+    Center,
+    Bottom,
+}
+
+impl FieldVerticalAlign {
+    pub(crate) const ALL: [Self; 3] = [Self::Top, Self::Center, Self::Bottom];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Center => "Center",
+            Self::Bottom => "Bottom",
+        }
+    }
+
+    pub(crate) fn from_placement(placement: &ComponentPropertyPlacement) -> Self {
+        if placement.justify_top && !placement.justify_bottom {
+            Self::Top
+        } else if placement.justify_bottom && !placement.justify_top {
+            Self::Bottom
+        } else {
+            Self::Center
+        }
+    }
+
+    fn apply(self, placement: &mut ComponentPropertyPlacement) {
+        match self {
+            Self::Top => {
+                placement.justify_top = true;
+                placement.justify_bottom = false;
+            }
+            Self::Center => {
+                placement.justify_top = false;
+                placement.justify_bottom = false;
+            }
+            Self::Bottom => {
+                placement.justify_top = false;
+                placement.justify_bottom = true;
+            }
+        }
+    }
+}
+
+/// One field row in the Symbol Properties dialog apply request.
+#[derive(Debug, Clone)]
+pub(crate) struct SymbolPropertiesFieldEdit {
+    pub name: String,
+    pub value: String,
+    pub visible: bool,
+    pub horizontal: FieldHorizontalAlign,
+    pub vertical: FieldVerticalAlign,
+}
+
+/// Complete edit request produced by the Symbol Properties dialog.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SymbolPropertiesDialogEdits {
+    pub fields: Vec<SymbolPropertiesFieldEdit>,
+    pub attributes: Vec<(ComponentAttribute, bool)>,
+    pub rotation: Option<f64>,
+    pub mirror: Option<Option<ComponentMirror>>,
+    pub unit: Option<u32>,
+    pub body_style: Option<u32>,
+    pub pin_numbers_visible: Option<bool>,
+    pub pin_names_visible: Option<bool>,
 }
 
 /// Active pointer tool in the schematic canvas.
@@ -2430,6 +2548,246 @@ impl SchematicDocument {
             return Err(SchematicEditError::SamePoint);
         }
         normalize_auto_junctions(&mut candidate.sheets[root], &[]);
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Move one vertex of the selected wire to `target` as one undoable edit.
+    ///
+    /// `vertex` identifies the current point within epsilon. Other wires and
+    /// markers attached at that point move by the same delta. Automatic
+    /// junctions are normalized after the move. A zero-length segment or
+    /// invalid point fails atomically. A target already at the vertex adds no
+    /// history and returns `false`.
+    pub fn move_selected_wire_vertex(
+        &mut self,
+        vertex: Point,
+        target: Point,
+    ) -> Result<bool, SchematicEditError> {
+        if ![vertex.x, vertex.y, target.x, target.y].iter().all(|value| value.is_finite()) {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let Some(SchematicSelection::Wire(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let old = {
+            let Some(wire) = candidate.sheets[root].wires.iter_mut().find(|wire| wire.id == id)
+            else {
+                return Err(SchematicEditError::MissingWire);
+            };
+            let Some(index) =
+                wire.points.iter().position(|point| point.distance_to(&vertex) <= 1e-6)
+            else {
+                return Err(SchematicEditError::MissingWire);
+            };
+            let old = wire.points[index];
+            if old.distance_to(&target) <= 1e-6 {
+                return Ok(false);
+            }
+            wire.points[index] = target;
+            if wire.points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-6) {
+                return Err(SchematicEditError::SamePoint);
+            }
+            old
+        };
+        let delta = Point::new(target.x - old.x, target.y - old.y);
+        let sheet = &mut candidate.sheets[root];
+        translate_wire_attachments(sheet, id, &[old], delta)?;
+        normalize_auto_junctions(sheet, &[]);
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Move both endpoints of one selected-wire segment by `delta` in one
+    /// undoable edit.
+    ///
+    /// `segment` is the zero-based start point index of the segment. The
+    /// segment moves as one piece, and its two old endpoint points pull
+    /// attached other wire endpoints, labels, directive labels, manual
+    /// junctions, no-connects and bus entries by the same delta. Automatic
+    /// junctions normalize after the move. A zero-length segment result or
+    /// invalid point fails atomically. A zero delta adds no history and
+    /// returns `false`.
+    pub fn move_selected_wire_segment(
+        &mut self,
+        segment: usize,
+        delta: Point,
+    ) -> Result<bool, SchematicEditError> {
+        if !delta.x.is_finite() || !delta.y.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let Some(SchematicSelection::Wire(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let [old_start, old_end] = {
+            let sheet = &mut candidate.sheets[root];
+            let Some(wire) = sheet.wires.iter_mut().find(|wire| wire.id == id) else {
+                return Err(SchematicEditError::MissingWire);
+            };
+            if segment >= wire.points.len().saturating_sub(1) {
+                return Err(SchematicEditError::MissingWire);
+            }
+            let start = wire.points[segment];
+            let end = wire.points[segment + 1];
+            if delta.x == 0.0 && delta.y == 0.0 {
+                return Ok(false);
+            }
+            wire.points[segment] = translated(start, delta)?;
+            wire.points[segment + 1] = translated(end, delta)?;
+            if wire.points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-6) {
+                return Err(SchematicEditError::SamePoint);
+            }
+            [start, end]
+        };
+        let sheet = &mut candidate.sheets[root];
+        translate_wire_attachments(sheet, id, &[old_start, old_end], delta)?;
+        normalize_auto_junctions(sheet, &[]);
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Split the selected wire into two wires at `point` as one undoable edit.
+    ///
+    /// `point` is projected onto the nearest wire segment and must be within
+    /// `tolerance` millimetres. Both wire pieces keep the source style and
+    /// share the split point. A point at an endpoint, or farther than the
+    /// tolerance, adds no edit and returns `false`.
+    pub fn split_selected_wire(
+        &mut self,
+        point: Point,
+        tolerance: f64,
+    ) -> Result<bool, SchematicEditError> {
+        if !point.x.is_finite() || !point.y.is_finite() || !tolerance.is_finite() || tolerance < 0.0
+        {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let Some(SchematicSelection::Wire(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let (wire_index, wire) = {
+            let sheet = &candidate.sheets[root];
+            let Some(index) = sheet.wires.iter().position(|wire| wire.id == id) else {
+                return Err(SchematicEditError::MissingWire);
+            };
+            (index, sheet.wires[index].clone())
+        };
+        if wire.points.len() < 2 {
+            return Err(SchematicEditError::MissingWire);
+        }
+        let Some((segment_index, projected, distance)) =
+            nearest_segment_projection(&wire.points, point)
+        else {
+            return Err(SchematicEditError::MissingWire);
+        };
+        if distance > tolerance + 1e-9 {
+            return Ok(false);
+        }
+        let first = wire.points[0];
+        let last = *wire.points.last().expect("wire has points");
+        if projected.distance_to(&first) <= 1e-6 || projected.distance_to(&last) <= 1e-6 {
+            return Ok(false);
+        }
+        let mut points = wire.points.clone();
+        let split_index = if let Some(index) =
+            points.iter().position(|existing| existing.distance_to(&projected) <= 1e-6)
+        {
+            index
+        } else {
+            let insert_index = segment_index + 1;
+            points.insert(insert_index, projected);
+            if points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-9) {
+                return Ok(false);
+            }
+            insert_index
+        };
+        if split_index == 0 || split_index + 1 >= points.len() {
+            return Ok(false);
+        }
+        let first_points = points[..=split_index].to_vec();
+        let second_points = points[split_index..].to_vec();
+        let mut seed = 0usize;
+        let second_id = loop {
+            let next_id = Uuid::new_v5(
+                &candidate.sheets[root].id,
+                format!(
+                    "kaicad-schematic-wire-split|{}|{}|{}|{}|{}",
+                    wire.id, split_index, projected.x, projected.y, seed
+                )
+                .as_bytes(),
+            );
+            if next_id != id && !candidate.sheets[root].wires.iter().any(|wire| wire.id == next_id)
+            {
+                break next_id;
+            }
+            seed += 1;
+        };
+        let sheet = &mut candidate.sheets[root];
+        sheet.wires[wire_index].points = first_points;
+        sheet.wires.insert(
+            wire_index + 1,
+            Wire { id: second_id, points: second_points, preserved: wire.preserved.clone() },
+        );
+        normalize_auto_junctions(sheet, &[]);
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Insert a 45-degree bend in the selected wire segment nearest `point`.
+    ///
+    /// The nearest segment must lie within `tolerance` millimetres and must
+    /// not already be horizontal, vertical or exactly 45 degrees. The edit
+    /// keeps both endpoints, adds one 45-degree segment and one orthogonal
+    /// segment, and normalizes automatic junctions. A no-op returns `false`.
+    pub fn dogleg_selected_wire(
+        &mut self,
+        point: Point,
+        tolerance: f64,
+    ) -> Result<bool, SchematicEditError> {
+        if !point.x.is_finite() || !point.y.is_finite() || !tolerance.is_finite() || tolerance < 0.0
+        {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let Some(SchematicSelection::Wire(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let (wire_index, wire) = {
+            let sheet = &candidate.sheets[root];
+            let Some(index) = sheet.wires.iter().position(|wire| wire.id == id) else {
+                return Err(SchematicEditError::MissingWire);
+            };
+            (index, sheet.wires[index].clone())
+        };
+        if wire.points.len() < 2 {
+            return Err(SchematicEditError::MissingWire);
+        }
+        let Some((segment_index, _, distance)) = nearest_segment_projection(&wire.points, point)
+        else {
+            return Err(SchematicEditError::MissingWire);
+        };
+        if distance > tolerance + 1e-9 {
+            return Ok(false);
+        }
+        let start = wire.points[segment_index];
+        let end = wire.points[segment_index + 1];
+        let Some(elbow) = dogleg_elbow(start, end) else {
+            return Ok(false);
+        };
+        let mut points = wire.points.clone();
+        points.insert(segment_index + 1, elbow);
+        if points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-9) {
+            return Ok(false);
+        }
+        let sheet = &mut candidate.sheets[root];
+        sheet.wires[wire_index].points = points;
+        normalize_auto_junctions(sheet, &[]);
         self.commit_candidate(candidate);
         Ok(true)
     }
@@ -5491,6 +5849,333 @@ impl SchematicDocument {
         Ok(total)
     }
 
+    /// Apply field value and visibility edits from the Symbol Properties dialog
+    /// to the selected component atomically.
+    ///
+    /// `values` and `visibility` contain `(field_name, value_or_visible)` pairs
+    /// for fields that already exist on the selected component. All edits share
+    /// one undo step. Missing fields fail without changes. Reference edits use
+    /// the normal reference validation rules. An explicit visibility edit on a
+    /// field without a placement creates one. No-op edits return `false` and
+    /// add no history.
+    pub fn apply_selected_component_field_dialog(
+        &mut self,
+        values: &[(String, String)],
+        visibility: &[(String, bool)],
+    ) -> Result<bool, SchematicEditError> {
+        let Some(SchematicSelection::Component(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self
+            .data
+            .components
+            .iter()
+            .position(|component| component.id == id)
+            .ok_or(SchematicEditError::MissingComponent)?;
+        let mut candidate = self.data.clone();
+        let mut changed = false;
+        for (raw_name, value) in values {
+            let name = validate_field_name(raw_name)?;
+            let component = &mut candidate.components[index];
+            let count =
+                component.properties.iter().filter(|property| property.name == name).count();
+            if count == 0 || count > 1 {
+                return Err(SchematicEditError::MissingComponentField);
+            }
+            let stored_value = if name == "Reference" {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > REFERENCE_MAX_LEN
+                    || trimmed.chars().any(char::is_whitespace)
+                {
+                    return Err(SchematicEditError::InvalidReference);
+                }
+                trimmed
+            } else {
+                value.as_str()
+            };
+            let property = component
+                .properties
+                .iter_mut()
+                .find(|property| property.name == name)
+                .expect("validated unique field");
+            if property.value != stored_value {
+                property.value = stored_value.to_string();
+                changed = true;
+            }
+            if name == "Reference" && component.reference_designator != stored_value {
+                component.reference_designator = stored_value.to_string();
+                changed = true;
+            }
+        }
+        for (raw_name, visible) in visibility {
+            let name = validate_field_name(raw_name)?;
+            let component = &mut candidate.components[index];
+            if !component.properties.iter().any(|property| property.name == name) {
+                return Err(SchematicEditError::MissingComponentField);
+            }
+            let placement =
+                component.property_placements.iter_mut().find(|placement| placement.name == name);
+            match placement {
+                Some(placement) => {
+                    if placement.visible != *visible {
+                        placement.visible = *visible;
+                        changed = true;
+                    }
+                }
+                None => {
+                    let base = component.placement.position;
+                    component.property_placements.push(
+                        core::component::ComponentPropertyPlacement {
+                            name: name.to_string(),
+                            position: Point::new(base.x, base.y - COMPONENT_HEIGHT / 2.0 - 1.27),
+                            visible: *visible,
+                            ..Default::default()
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Apply the complete Symbol Properties dialog to the selected component.
+    ///
+    /// Field rows are authoritative: their order becomes the property order,
+    /// and missing optional fields are removed. Mandatory fields cannot be
+    /// removed. New fields get a derived placement. Attribute, orientation,
+    /// mirror, unit, body style and pin visibility edits commit in the same
+    /// undoable step. A no-op adds no history.
+    pub(crate) fn apply_selected_component_properties_dialog(
+        &mut self,
+        edits: &SymbolPropertiesDialogEdits,
+    ) -> Result<bool, SchematicEditError> {
+        let Some(SchematicSelection::Component(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self
+            .data
+            .components
+            .iter()
+            .position(|component| component.id == id)
+            .ok_or(SchematicEditError::MissingComponent)?;
+        let original = self.data.components[index].clone();
+        let mut seen = BTreeSet::new();
+        for field in &edits.fields {
+            let name = validate_field_name(&field.name)?;
+            if !seen.insert(name.to_string()) {
+                return Err(SchematicEditError::InvalidFieldName);
+            }
+        }
+        let mut original_names = BTreeSet::new();
+        for property in &original.properties {
+            if !original_names.insert(property.name.as_str()) {
+                return Err(SchematicEditError::MissingComponentField);
+            }
+        }
+        for property in &original.properties {
+            if matches!(
+                property.name.as_str(),
+                "Reference" | "Value" | "Footprint" | "Datasheet" | "Description"
+            ) && !seen.contains(&property.name)
+            {
+                return Err(SchematicEditError::CannotRemoveCoreField);
+            }
+        }
+        if let Some(reference) = edits.fields.iter().find(|field| field.name == "Reference") {
+            let trimmed = reference.value.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > REFERENCE_MAX_LEN
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(SchematicEditError::InvalidReference);
+            }
+        }
+        if let Some(rotation) = edits.rotation
+            && !matches!(rotation, 0.0 | 90.0 | 180.0 | 270.0)
+        {
+            return Err(SchematicEditError::InvalidComponentPlacement);
+        }
+        if edits.unit == Some(0) || edits.body_style == Some(0) {
+            return Err(SchematicEditError::InvalidSymbol);
+        }
+
+        let mut candidate = self.data.clone();
+        let mut changed = false;
+        let reference_rotation = original
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .map_or(0.0, |placement| placement.rotation);
+        {
+            let component = &mut candidate.components[index];
+            let properties: Vec<ComponentProperty> = edits
+                .fields
+                .iter()
+                .map(|field| ComponentProperty {
+                    name: field.name.clone(),
+                    value: if field.name == "Reference" {
+                        field.value.trim().to_string()
+                    } else {
+                        field.value.clone()
+                    },
+                })
+                .collect();
+            let properties_changed = component.properties.len() != properties.len()
+                || component.properties.iter().zip(&properties).any(|(current, next)| {
+                    current.name != next.name || current.value != next.value
+                });
+            if properties_changed {
+                component.properties = properties;
+                changed = true;
+            }
+            if let Some(reference) =
+                component.properties.iter().find(|property| property.name == "Reference")
+                && component.reference_designator != reference.value
+            {
+                component.reference_designator = reference.value.clone();
+                changed = true;
+            }
+            let placement_count = component.property_placements.len();
+            component.property_placements.retain(|placement| seen.contains(&placement.name));
+            if component.property_placements.len() != placement_count {
+                changed = true;
+            }
+            for field in &edits.fields {
+                let existing_property =
+                    original.properties.iter().any(|property| property.name == field.name);
+                if let Some(placement) = component
+                    .property_placements
+                    .iter_mut()
+                    .find(|placement| placement.name == field.name)
+                {
+                    if placement.visible != field.visible {
+                        placement.visible = field.visible;
+                        changed = true;
+                    }
+                    if FieldHorizontalAlign::from_placement(placement) != field.horizontal {
+                        field.horizontal.apply(placement);
+                        changed = true;
+                    }
+                    if FieldVerticalAlign::from_placement(placement) != field.vertical {
+                        field.vertical.apply(placement);
+                        changed = true;
+                    }
+                    continue;
+                }
+                let base = component.placement.position;
+                if existing_property {
+                    let initial_visible = matches!(field.name.as_str(), "Reference" | "Value");
+                    if field.visible == initial_visible
+                        && field.horizontal == FieldHorizontalAlign::Center
+                        && field.vertical == FieldVerticalAlign::Center
+                    {
+                        continue;
+                    }
+                    let mut placement = ComponentPropertyPlacement {
+                        name: field.name.clone(),
+                        position: Point::new(
+                            base.x,
+                            base.y - COMPONENT_HEIGHT / 2.0 - DEFAULT_PROPERTY_FONT_SIZE,
+                        ),
+                        visible: field.visible,
+                        ..Default::default()
+                    };
+                    field.horizontal.apply(&mut placement);
+                    field.vertical.apply(&mut placement);
+                    component.property_placements.push(placement);
+                } else {
+                    let mut placement = ComponentPropertyPlacement {
+                        name: field.name.clone(),
+                        position: Point::new(
+                            base.x,
+                            base.y + COMPONENT_HEIGHT / 2.0 + DEFAULT_PROPERTY_FONT_SIZE,
+                        ),
+                        rotation: reference_rotation,
+                        visible: field.visible,
+                        ..Default::default()
+                    };
+                    field.horizontal.apply(&mut placement);
+                    field.vertical.apply(&mut placement);
+                    component.property_placements.push(placement);
+                }
+                changed = true;
+            }
+            for (attribute, excluded) in &edits.attributes {
+                if attribute.excluded(component) == *excluded {
+                    continue;
+                }
+                let source = attribute.node_source(*excluded);
+                if let Some(node) =
+                    component.preserved.iter_mut().find(|node| node.head == attribute.token())
+                {
+                    node.source = source;
+                } else {
+                    component
+                        .preserved
+                        .push(PreservedNode { head: attribute.token().to_string(), source });
+                }
+                changed = true;
+            }
+            if let Some(rotation) = edits.rotation
+                && component.placement.rotation != rotation
+            {
+                component.placement.rotation = rotation;
+                changed = true;
+            }
+            if let Some(mirror) = edits.mirror
+                && component.placement.mirror != mirror
+            {
+                component.placement.mirror = mirror;
+                changed = true;
+            }
+            if let Some(unit) = edits.unit
+                && component.placement.unit != unit
+            {
+                component.placement.unit = unit;
+                changed = true;
+            }
+            if let Some(body_style) = edits.body_style
+                && component.placement.body_style != body_style
+            {
+                component.placement.body_style = body_style;
+                changed = true;
+            }
+        }
+        if let Some(symbol) =
+            resolve_schematic_symbol(&candidate, &candidate.components[index]).cloned()
+        {
+            let mut updated = symbol;
+            let mut symbol_changed = false;
+            if let Some(visible) = edits.pin_numbers_visible
+                && updated.pin_numbers_visible != visible
+            {
+                updated.pin_numbers_visible = visible;
+                symbol_changed = true;
+            }
+            if let Some(visible) = edits.pin_names_visible
+                && updated.pin_names_visible != visible
+            {
+                updated.pin_names_visible = visible;
+                symbol_changed = true;
+            }
+            if symbol_changed {
+                kicad_parser::set_embedded_symbol(&mut candidate, &updated);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
     /// Change visibility and/or text style of one field on the selected component.
     pub fn set_selected_component_field_style(
         &mut self,
@@ -6335,6 +7020,111 @@ fn connected_bus_lines(sheet: &Sheet, bus_id: Uuid) -> Vec<&Bus> {
 fn buses_touch(first: &Bus, second: &Bus) -> bool {
     first.points.iter().any(|point| sheet_polyline_distance(&second.points, *point) <= 1e-4)
         || second.points.iter().any(|point| sheet_polyline_distance(&first.points, *point) <= 1e-4)
+}
+
+fn translate_wire_attachments(
+    sheet: &mut Sheet,
+    selected_wire: Uuid,
+    anchors: &[Point],
+    delta: Point,
+) -> Result<(), SchematicEditError> {
+    let anchor_at = |point: Point| anchors.iter().any(|anchor| anchor.distance_to(&point) <= 1e-6);
+    let auto_junctions: BTreeSet<Uuid> = sheet
+        .junctions
+        .iter()
+        .filter(|junction| is_auto_junction(sheet, junction))
+        .map(|junction| junction.id)
+        .collect();
+    for other in &mut sheet.wires {
+        if other.id == selected_wire {
+            continue;
+        }
+        for point in &mut other.points {
+            if anchor_at(*point) {
+                *point = translated(*point, delta)?;
+            }
+        }
+        if other.points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-6) {
+            return Err(SchematicEditError::SamePoint);
+        }
+    }
+    for entry in &mut sheet.bus_entries {
+        if anchor_at(entry.position) || anchor_at(entry.end()) {
+            entry.position = translated(entry.position, delta)?;
+        }
+    }
+    for junction in &mut sheet.junctions {
+        if !auto_junctions.contains(&junction.id) && anchor_at(junction.position) {
+            junction.position = translated(junction.position, delta)?;
+        }
+    }
+    for no_connect in &mut sheet.no_connects {
+        if anchor_at(no_connect.position) {
+            no_connect.position = translated(no_connect.position, delta)?;
+        }
+    }
+    for label in &mut sheet.labels {
+        let position = Point::new(label.position.x, label.position.y);
+        if anchor_at(position) {
+            let next = translated(position, delta)?;
+            label.position.x = next.x;
+            label.position.y = next.y;
+        }
+    }
+    for label in &mut sheet.directive_labels {
+        if anchor_at(label.position) {
+            label.position = translated(label.position, delta)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn nearest_segment_projection(
+    points: &[Point],
+    target: Point,
+) -> Option<(usize, Point, f64)> {
+    if points.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(f64, usize, Point)> = None;
+    for (index, segment) in points.windows(2).enumerate() {
+        let [start, end] = segment else { continue };
+        if ![start.x, start.y, end.x, end.y].iter().all(|value| value.is_finite()) {
+            continue;
+        }
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let length_squared = dx * dx + dy * dy;
+        let closest = if length_squared == 0.0 {
+            *start
+        } else {
+            let projection =
+                ((target.x - start.x) * dx + (target.y - start.y) * dy) / length_squared;
+            let t = projection.clamp(0.0, 1.0);
+            Point::new(start.x + dx * t, start.y + dy * t)
+        };
+        let distance = target.distance_to(&closest);
+        if best.is_none_or(|(best_distance, _, _)| distance < best_distance) {
+            best = Some((distance, index, closest));
+        }
+    }
+    best.map(|(distance, index, point)| (index, point, distance))
+}
+
+fn dogleg_elbow(start: Point, end: Point) -> Option<Point> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let ax = dx.abs();
+    let ay = dy.abs();
+    if ax <= 1e-9 || ay <= 1e-9 || (ax - ay).abs() <= 1e-9 {
+        return None;
+    }
+    let elbow = if ax > ay {
+        Point::new(start.x + dx.signum() * ay, end.y)
+    } else {
+        Point::new(end.x, start.y + dy.signum() * ax)
+    };
+    Some(elbow)
 }
 
 fn nearest_point_on_polyline(points: &[Point], target: Point) -> Option<(f64, Point)> {
@@ -7775,6 +8565,281 @@ mod tests {
     }
 
     #[test]
+    fn selected_wire_vertex_drag_moves_attached_wires_markers_and_junctions() {
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("first start");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("first end");
+        document.finish_wire().expect("finish first");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("branch start");
+        document.wire_click(Point::new(20.32, 20.32), true).expect("branch end");
+        document.finish_wire().expect("finish branch");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("third start");
+        document.wire_click(Point::new(30.48, 10.16), true).expect("third end");
+        document.finish_wire().expect("finish third");
+        let label_id =
+            document.place_label(Point::new(20.32, 10.16), LabelType::Local, "OUT").expect("label");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        let junction = document.root_sheet().expect("root").junctions[0].clone();
+        assert_eq!(junction.position, Point::new(20.32, 10.16));
+        assert_eq!(
+            document.select_at(Point::new(15.24, 10.16), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        let old = Point::new(20.32, 10.16);
+        let target = Point::new(22.86, 12.7);
+        assert!(document.move_selected_wire_vertex(old, target).expect("move vertex"));
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.wires[0].points[0], Point::new(10.16, 10.16));
+        assert_eq!(root.wires[0].points[1], target);
+        for wire in &root.wires[1..] {
+            assert_eq!(wire.points[0], target);
+        }
+        let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+        assert!((label.position.x - target.x).abs() < 1e-6);
+        assert!((label.position.y - target.y).abs() < 1e-6);
+        assert_eq!(root.junctions.len(), 1);
+        assert_eq!(root.junctions[0].position, target);
+        assert_ne!(root.junctions[0].id, junction.id);
+        assert_eq!(document.undo_len(), 5);
+
+        let undo_len = document.undo_len();
+        assert_eq!(
+            document.move_selected_wire_vertex(target, Point::new(10.16, 10.16)),
+            Err(SchematicEditError::SamePoint)
+        );
+        assert_eq!(
+            document.move_selected_wire_vertex(Point::new(0.0, 0.0), target),
+            Err(SchematicEditError::MissingWire)
+        );
+        assert_eq!(
+            document.move_selected_wire_vertex(Point::new(f64::NAN, 0.0), target),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(document.undo_len(), undo_len);
+        assert!(document.undo());
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.wires[0].points[1], old);
+        let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+        assert!((label.position.x - old.x).abs() < 1e-6);
+        assert!((label.position.y - old.y).abs() < 1e-6);
+        assert_eq!(root.junctions.len(), 1);
+        assert_eq!(root.junctions[0].id, junction.id);
+        document.clear_selection();
+        assert_eq!(
+            document.move_selected_wire_vertex(old, target),
+            Err(SchematicEditError::NoSelection)
+        );
+    }
+
+    #[test]
+    fn selected_wire_segment_drag_moves_segment_attachments_and_junctions() {
+        let document = SchematicDocument::empty();
+        let root_id = document.root_sheet().expect("root").id;
+        let a = Point::new(10.16, 10.16);
+        let b = Point::new(20.32, 10.16);
+        let c = Point::new(30.48, 10.16);
+        let d = Point::new(20.32, 20.32);
+        let e = Point::new(40.64, 10.16);
+        let main_id = Uuid::from_u128(0xAC00);
+        let branch_b_id = Uuid::from_u128(0xAC01);
+        let branch_c_id = Uuid::from_u128(0xAC02);
+        let auto_id = auto_junction_id(root_id, b);
+        let manual_id = Uuid::from_u128(0xAC10);
+        let label_id = Uuid::from_u128(0xAC20);
+        let directive_id = Uuid::from_u128(0xAC21);
+        let entry_id = Uuid::from_u128(0xAC22);
+        let mut data = document.data().clone();
+        let sheet = &mut data.sheets[0];
+        sheet.wires.push(Wire { id: main_id, points: vec![a, b, c], preserved: Vec::new() });
+        sheet.wires.push(Wire { id: branch_b_id, points: vec![b, d], preserved: Vec::new() });
+        sheet.wires.push(Wire { id: branch_c_id, points: vec![c, e], preserved: Vec::new() });
+        sheet.junctions.push(Junction { id: auto_id, position: b, preserved: Vec::new() });
+        sheet.junctions.push(Junction { id: manual_id, position: c, preserved: Vec::new() });
+        sheet.labels.push(Label {
+            id: label_id,
+            name: "NET".to_string(),
+            label_type: LabelType::Local,
+            position: LabelPosition { x: b.x, y: b.y, rotation: 0.0 },
+            preserved: Vec::new(),
+        });
+        sheet.directive_labels.push(DirectiveLabel {
+            id: directive_id,
+            position: c,
+            ..DirectiveLabel::default()
+        });
+        sheet.bus_entries.push(BusEntry {
+            id: entry_id,
+            position: b,
+            size: Point::new(2.54, 2.54),
+            preserved: Vec::new(),
+        });
+        let mut document = SchematicDocument::from_data(data);
+        assert_eq!(
+            document.select_at(Point::new(25.4, 10.16), 0.01),
+            Some(SchematicSelection::Wire(main_id))
+        );
+        let undo_len = document.undo_len();
+        assert_eq!(
+            document.move_selected_wire_segment(2, Point::new(1.27, 0.0)),
+            Err(SchematicEditError::MissingWire)
+        );
+        assert_eq!(
+            document.move_selected_wire_segment(0, Point::new(f64::NAN, 0.0)),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert!(!document.move_selected_wire_segment(1, Point::new(0.0, 0.0)).expect("zero delta"));
+        assert_eq!(
+            document.move_selected_wire_segment(1, Point::new(-10.16, 0.0)),
+            Err(SchematicEditError::SamePoint)
+        );
+        assert_eq!(document.undo_len(), undo_len);
+
+        let delta = Point::new(0.0, 5.08);
+        let new_b = Point::new(b.x, b.y + delta.y);
+        let new_c = Point::new(c.x, c.y + delta.y);
+        assert!(document.move_selected_wire_segment(1, delta).expect("drag segment"));
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.wires[0].points, vec![a, new_b, new_c]);
+        assert_eq!(root.wires[1].points, vec![new_b, d]);
+        assert_eq!(root.wires[2].points, vec![new_c, e]);
+        let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+        assert!((label.position.x - new_b.x).abs() < 1e-6);
+        assert!((label.position.y - new_b.y).abs() < 1e-6);
+        let directive = root
+            .directive_labels
+            .iter()
+            .find(|label| label.id == directive_id)
+            .expect("directive label");
+        assert!((directive.position.x - new_c.x).abs() < 1e-6);
+        assert!((directive.position.y - new_c.y).abs() < 1e-6);
+        let entry = root.bus_entries.iter().find(|entry| entry.id == entry_id).expect("bus entry");
+        assert!((entry.position.x - new_b.x).abs() < 1e-6);
+        assert!((entry.position.y - new_b.y).abs() < 1e-6);
+        assert_eq!(root.junctions.len(), 2);
+        let manual = root
+            .junctions
+            .iter()
+            .find(|junction| junction.id == manual_id)
+            .expect("manual junction");
+        assert!((manual.position.x - new_c.x).abs() < 1e-6);
+        assert!((manual.position.y - new_c.y).abs() < 1e-6);
+        let auto =
+            root.junctions.iter().find(|junction| junction.id != manual_id).expect("auto junction");
+        assert_ne!(auto.id, auto_id);
+        assert!((auto.position.x - new_b.x).abs() < 1e-6);
+        assert!((auto.position.y - new_b.y).abs() < 1e-6);
+        assert_eq!(document.undo_len(), undo_len + 1);
+
+        assert!(document.undo());
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.wires[0].points, vec![a, b, c]);
+        assert_eq!(root.wires[1].points, vec![b, d]);
+        assert_eq!(root.wires[2].points, vec![c, e]);
+        assert_eq!(root.junctions.len(), 2);
+        assert!(root.junctions.iter().any(|junction| junction.id == auto_id));
+        assert!(root.junctions.iter().any(|junction| junction.id == manual_id));
+        document.clear_selection();
+        assert_eq!(
+            document.move_selected_wire_segment(0, delta),
+            Err(SchematicEditError::NoSelection)
+        );
+    }
+
+    #[test]
+    fn split_selected_wire_creates_two_pieces_and_preserves_style_and_junctions() {
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("main start");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("main end");
+        document.finish_wire().expect("finish main");
+        document.wire_click(Point::new(15.24, 10.16), true).expect("branch start");
+        document.wire_click(Point::new(15.24, 20.32), true).expect("branch end");
+        document.finish_wire().expect("finish branch");
+        let mut data = document.data().clone();
+        data.sheets[0].wires[0].preserved.push(PreservedNode {
+            head: "stroke".to_string(),
+            source: "(stroke (width 0.5))".to_string(),
+        });
+        let mut document = SchematicDocument::from_data(data);
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        assert_eq!(
+            document.select_at(Point::new(12.7, 10.16), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        let undo_len = document.undo_len();
+        assert!(!document.split_selected_wire(Point::new(40.64, 30.48), 0.5).expect("far point"));
+        assert!(!document.split_selected_wire(Point::new(10.16, 10.16), 0.5).expect("endpoint"));
+        assert_eq!(document.undo_len(), undo_len);
+
+        let split_point = Point::new(14.0, 10.16);
+        assert!(document.split_selected_wire(Point::new(14.0, 10.3), 0.5).expect("split wire"));
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.wires.len(), 3);
+        assert_eq!(root.wires[0].points, vec![Point::new(10.16, 10.16), split_point]);
+        assert_eq!(root.wires[1].points, vec![split_point, Point::new(20.32, 10.16)]);
+        assert_eq!(root.wires[0].id, wire_id);
+        let second_id = root.wires[1].id;
+        assert_eq!(root.wires[0].preserved[0].source, "(stroke (width 0.5))");
+        assert_eq!(root.wires[1].preserved[0].source, "(stroke (width 0.5))");
+        assert_eq!(root.junctions.len(), 1);
+        assert_eq!(root.junctions[0].position, Point::new(15.24, 10.16));
+        assert_eq!(document.undo_len(), undo_len + 1);
+
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").wires.len(), 2);
+        assert!(document.split_selected_wire(Point::new(14.0, 10.3), 0.5).expect("repeat split"));
+        assert_eq!(document.root_sheet().expect("root").wires[1].id, second_id);
+        document.clear_selection();
+        assert_eq!(
+            document.split_selected_wire(split_point, 0.5),
+            Err(SchematicEditError::NoSelection)
+        );
+    }
+
+    #[test]
+    fn dogleg_selected_wire_inserts_a_45_degree_bend() {
+        let mut document = SchematicDocument::empty();
+        let start = Point::new(10.16, 10.16);
+        let end = Point::new(20.32, 15.24);
+        document.wire_click(start, true).expect("start");
+        document.wire_click(end, true).expect("end");
+        document.finish_wire().expect("finish");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        assert_eq!(
+            document.select_at(Point::new(15.24, 12.7), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        let undo_len = document.undo_len();
+        assert!(!document.dogleg_selected_wire(Point::new(45.72, 35.56), 0.5).expect("far point"));
+        assert_eq!(
+            document.dogleg_selected_wire(Point::new(f64::INFINITY, 0.0), 0.5),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert!(document.dogleg_selected_wire(Point::new(15.24, 12.7), 0.5).expect("dogleg"));
+        let points = &document.root_sheet().expect("root").wires[0].points;
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0], start);
+        assert_eq!(points[2], end);
+        let first_dx = (points[1].x - points[0].x).abs();
+        let first_dy = (points[1].y - points[0].y).abs();
+        assert!((first_dx - first_dy).abs() < 1e-9, "first leg is 45 degrees");
+        assert!((points[2].y - points[1].y).abs() < 1e-9, "second leg is horizontal");
+        assert_eq!(document.undo_len(), undo_len + 1);
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").wires[0].points, vec![start, end]);
+
+        let mut horizontal = SchematicDocument::empty();
+        horizontal.wire_click(Point::new(10.16, 10.16), true).expect("horizontal start");
+        horizontal.wire_click(Point::new(20.32, 10.16), true).expect("horizontal end");
+        horizontal.finish_wire().expect("finish horizontal");
+        horizontal.select_at(Point::new(15.24, 10.16), 0.01);
+        assert!(
+            !horizontal
+                .dogleg_selected_wire(Point::new(15.24, 10.16), 0.5)
+                .expect("orthogonal no-op")
+        );
+    }
+
+    #[test]
     fn wire_preview_uses_the_committed_grid_point() {
         let mut document = SchematicDocument::empty();
         document.begin_wire(Point::new(10.1, 9.9)).expect("start");
@@ -8650,6 +9715,114 @@ mod tests {
     }
 
     #[test]
+    fn symbol_properties_dialog_edit_reorders_adds_removes_and_updates_multipart_fields() {
+        let mut document = SchematicDocument::from_data(fixture());
+        let component_id = document.data().components[0].id;
+        assert!(document.select_component(component_id));
+        assert!(document.set_selected_component_field("MPN", "ABC-123").expect("add custom"));
+        let undo_before = document.undo_len();
+        let fields = vec![
+            SymbolPropertiesFieldEdit {
+                name: "Reference".to_string(),
+                value: "R9".to_string(),
+                visible: true,
+                horizontal: FieldHorizontalAlign::Right,
+                vertical: FieldVerticalAlign::Top,
+            },
+            SymbolPropertiesFieldEdit {
+                name: "Value".to_string(),
+                value: "4k7".to_string(),
+                visible: true,
+                horizontal: FieldHorizontalAlign::Center,
+                vertical: FieldVerticalAlign::Center,
+            },
+            SymbolPropertiesFieldEdit {
+                name: "Footprint".to_string(),
+                value: "Resistor_SMD:R_0402".to_string(),
+                visible: false,
+                horizontal: FieldHorizontalAlign::Center,
+                vertical: FieldVerticalAlign::Center,
+            },
+            SymbolPropertiesFieldEdit {
+                name: "Datasheet".to_string(),
+                value: "~".to_string(),
+                visible: false,
+                horizontal: FieldHorizontalAlign::Center,
+                vertical: FieldVerticalAlign::Center,
+            },
+            SymbolPropertiesFieldEdit {
+                name: "QTY".to_string(),
+                value: "4".to_string(),
+                visible: true,
+                horizontal: FieldHorizontalAlign::Left,
+                vertical: FieldVerticalAlign::Bottom,
+            },
+        ];
+        let edits = SymbolPropertiesDialogEdits {
+            fields: fields.clone(),
+            unit: Some(2),
+            body_style: Some(2),
+            ..Default::default()
+        };
+        assert!(document.apply_selected_component_properties_dialog(&edits).expect("apply dialog"));
+        assert_eq!(document.undo_len(), undo_before + 1);
+        {
+            let component = &document.data().components[0];
+            let names: Vec<&str> =
+                component.properties.iter().map(|property| property.name.as_str()).collect();
+            assert_eq!(names, vec!["Reference", "Value", "Footprint", "Datasheet", "QTY"]);
+            assert!(!component.property_placements.iter().any(|p| p.name == "MPN"));
+            let placement = |name: &str| {
+                component
+                    .property_placements
+                    .iter()
+                    .find(|placement| placement.name == name)
+                    .expect("field placement")
+            };
+            let reference = placement("Reference");
+            assert!(reference.justify_right && reference.justify_top);
+            assert!(!reference.justify_left && !reference.justify_bottom);
+            let qty = placement("QTY");
+            assert!(qty.visible && qty.justify_left && qty.justify_bottom);
+            assert_eq!(component.placement.unit, 2);
+            assert_eq!(component.placement.body_style, 2);
+        }
+        let before_invalid = document.undo_len();
+        assert!(!document.apply_selected_component_properties_dialog(&edits).expect("no-op apply"));
+        assert_eq!(document.undo_len(), before_invalid);
+        let snapshot = document.data().clone();
+        let mut invalid_reference = edits.clone();
+        invalid_reference.fields[0].value = "bad reference".to_string();
+        assert_eq!(
+            document.apply_selected_component_properties_dialog(&invalid_reference),
+            Err(SchematicEditError::InvalidReference)
+        );
+        let mut missing_mandatory = edits.clone();
+        missing_mandatory.fields.remove(0);
+        assert_eq!(
+            document.apply_selected_component_properties_dialog(&missing_mandatory),
+            Err(SchematicEditError::CannotRemoveCoreField)
+        );
+        let mut duplicate = edits.clone();
+        duplicate.fields.push(SymbolPropertiesFieldEdit {
+            name: "QTY".to_string(),
+            value: "5".to_string(),
+            visible: true,
+            horizontal: FieldHorizontalAlign::Left,
+            vertical: FieldVerticalAlign::Bottom,
+        });
+        assert_eq!(
+            document.apply_selected_component_properties_dialog(&duplicate),
+            Err(SchematicEditError::InvalidFieldName)
+        );
+        assert_eq!(document.undo_len(), before_invalid);
+        assert_eq!(document.data().components[0].id, snapshot.components[0].id);
+        assert_eq!(document.data().components[0].properties.len(), 5);
+        assert!(document.undo());
+        assert_eq!(document.undo_len(), undo_before);
+    }
+
+    #[test]
     fn wire_snapping_uses_pin_and_wire_anchors_and_adds_auto_junctions() {
         let mut document = SchematicDocument::from_data(fixture());
         let pin = document.resolve_wire_point(Point::new(50.2, 46.3), true).expect("pin snap");
@@ -9477,6 +10650,84 @@ mod tests {
         assert_eq!(wire_bounds, [30.0, 50.0, 40.0, 50.0]);
         assert!(document.zoom_to_selection());
         assert_eq!(document.view().center, Some([35.0, 50.0]));
+    }
+
+    #[test]
+    fn symbol_property_dialog_applies_values_and_visibility_atomically() {
+        let mut document = SchematicDocument::from_data(fixture());
+        let component_id = document.data().components[0].id;
+        assert!(document.select_component(component_id));
+        let placement_visible = |component: &Component, name: &str| {
+            component
+                .property_placements
+                .iter()
+                .find(|placement| placement.name == name)
+                .map(|placement| placement.visible)
+        };
+        let component = &document.data().components[0];
+        assert_eq!(placement_visible(component, "Reference"), Some(true));
+        assert_eq!(placement_visible(component, "Value"), Some(true));
+        assert_eq!(placement_visible(component, "Footprint"), Some(false));
+
+        let undo_before = document.undo_len();
+        assert_eq!(
+            document.apply_selected_component_field_dialog(
+                &[("Reference".to_string(), "bad ref".to_string())],
+                &[("Value".to_string(), false)],
+            ),
+            Err(SchematicEditError::InvalidReference)
+        );
+        assert_eq!(document.undo_len(), undo_before);
+        let component = &document.data().components[0];
+        assert_eq!(component.reference_designator, "R1");
+        assert_eq!(placement_visible(component, "Value"), Some(true));
+
+        let changed = document
+            .apply_selected_component_field_dialog(
+                &[
+                    ("Reference".to_string(), "R7".to_string()),
+                    ("Value".to_string(), "22k".to_string()),
+                ],
+                &[
+                    ("Reference".to_string(), false),
+                    ("Footprint".to_string(), true),
+                    ("Value".to_string(), true),
+                ],
+            )
+            .expect("apply symbol properties");
+        assert!(changed);
+        assert_eq!(document.undo_len(), undo_before + 1);
+        let component = &document.data().components[0];
+        assert_eq!(component.reference_designator, "R7");
+        assert!(component.properties.iter().any(|p| p.name == "Reference" && p.value == "R7"));
+        assert!(component.properties.iter().any(|p| p.name == "Value" && p.value == "22k"));
+        assert_eq!(placement_visible(component, "Reference"), Some(false));
+        assert_eq!(placement_visible(component, "Footprint"), Some(true));
+
+        assert!(
+            !document
+                .apply_selected_component_field_dialog(
+                    &[("Value".to_string(), "22k".to_string())],
+                    &[
+                        ("Reference".to_string(), false),
+                        ("Footprint".to_string(), true),
+                        ("Value".to_string(), true),
+                    ],
+                )
+                .expect("no-op dialog apply")
+        );
+        assert_eq!(document.undo_len(), undo_before + 1);
+        assert_eq!(
+            document.apply_selected_component_field_dialog(&[], &[("Missing".to_string(), true)],),
+            Err(SchematicEditError::MissingComponentField)
+        );
+
+        assert!(document.undo());
+        let component = &document.data().components[0];
+        assert_eq!(component.reference_designator, "R1");
+        assert_eq!(placement_visible(component, "Reference"), Some(true));
+        assert_eq!(placement_visible(component, "Footprint"), Some(false));
+        assert!(component.properties.iter().any(|p| p.name == "Value" && p.value == "10k"));
     }
 
     #[test]

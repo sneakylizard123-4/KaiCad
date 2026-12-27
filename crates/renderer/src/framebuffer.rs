@@ -108,6 +108,21 @@ impl Framebuffer {
         let index = self.index(x, y);
         self.pixels[index..index + 4].copy_from_slice(&[colour.r, colour.g, colour.b, colour.a]);
     }
+
+    /// Fill pixels `x_start..x_end` on one row. The row and span are clipped.
+    pub(crate) fn fill_span(&mut self, y: u32, x_start: u32, x_end: u32, colour: Color) {
+        if y >= self.height || x_start >= x_end || x_start >= self.width {
+            return;
+        }
+        let x_end = x_end.min(self.width);
+        let row_start = y as usize * self.width as usize * 4;
+        let start = row_start + x_start as usize * 4;
+        let end = row_start + x_end as usize * 4;
+        let rgba = [colour.r, colour.g, colour.b, colour.a];
+        for pixel in self.pixels[start..end].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&rgba);
+        }
+    }
 }
 
 pub(crate) fn pixel_count(width: u32, height: u32) -> Option<usize> {

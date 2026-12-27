@@ -20,6 +20,7 @@ mod demo;
 mod document;
 mod editor;
 mod file_picker;
+mod footprint_catalog;
 pub mod icons;
 mod launcher;
 mod launcher_ui;

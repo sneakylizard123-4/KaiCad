@@ -1,4 +1,5 @@
-//! Validated semantic property edits for footprints, pads, tracks and vias.
+//! Validated semantic property edits for footprints, pads, tracks, vias,
+//! outlines, zones and board graphics.
 //!
 //! Every update validates all supplied fields before it mutates the design, so
 //! a rejected edit leaves the board unchanged. Geometry/DRC preflight and undo
@@ -8,7 +9,9 @@ use core::Point;
 use uuid::Uuid;
 
 use crate::PcbDesign;
+use crate::board::{BoardGraphic, BoardGraphicKind, BoardZone};
 use crate::footprint::{PadType, normalize_degrees};
+use crate::geometry::validate_outline_points;
 
 /// Requested footprint property changes. `None` leaves a field untouched.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -74,6 +77,42 @@ pub struct ViaUpdate {
     pub drill: Option<f64>,
 }
 
+/// Requested zone or rule-area property changes. `None` leaves a field untouched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZoneUpdate {
+    /// New user-visible zone name.
+    pub name: Option<String>,
+    /// Outer `Some` changes the net; inner `None` removes it.
+    pub net_id: Option<Option<Uuid>>,
+    /// New layer list.
+    pub layers: Option<Vec<u16>>,
+    /// New outline polygons in board millimetres.
+    pub polygons: Option<Vec<Vec<Point>>>,
+    /// New fill priority.
+    pub priority: Option<i32>,
+    /// Outer `Some` changes the keepout flags; inner `None` makes a copper zone.
+    pub keepout: Option<Option<crate::ZoneKeepout>>,
+    /// Outer `Some` changes the thermal gap; inner `None` uses a solid connection.
+    pub thermal_gap: Option<Option<f64>>,
+    /// Outer `Some` changes the thermal spoke width; inner `None` clears it.
+    pub thermal_bridge_width: Option<Option<f64>>,
+    /// New island-removal mode.
+    pub island_removal: Option<crate::IslandRemoval>,
+}
+
+/// Requested board-graphic property changes. `None` leaves a field untouched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GraphicUpdate {
+    /// New shape, coordinates or text.
+    pub kind: Option<BoardGraphicKind>,
+    /// New layer id.
+    pub layer: Option<u16>,
+    /// New stroke width in millimetres.
+    pub width: Option<f64>,
+    /// New fill mode text.
+    pub fill: Option<String>,
+}
+
 /// Why a semantic board-property edit was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardEditError {
@@ -85,6 +124,18 @@ pub enum BoardEditError {
     MissingTrack(Uuid),
     /// No via has this id.
     MissingVia(Uuid),
+    /// No zone or rule area has this id.
+    MissingZone(Uuid),
+    /// No board graphic has this id.
+    MissingGraphic(Uuid),
+    /// The outline points do not form one simple closed polygon.
+    InvalidOutline,
+    /// A zone field is invalid.
+    InvalidZone(&'static str),
+    /// A board graphic field is invalid.
+    InvalidGraphic(&'static str),
+    /// The layer id does not exist on the board.
+    UnknownBoardLayer(u16),
     /// Reference must be non-empty, unique, single-line and at most 64 characters.
     InvalidReference(String),
     /// Another footprint already uses this reference.
@@ -114,6 +165,17 @@ impl std::fmt::Display for BoardEditError {
             }
             Self::MissingTrack(id) => write!(formatter, "track {id} is not on the board"),
             Self::MissingVia(id) => write!(formatter, "via {id} is not on the board"),
+            Self::MissingZone(id) => write!(formatter, "zone {id} is not on the board"),
+            Self::MissingGraphic(id) => {
+                write!(formatter, "board graphic {id} is not on the board")
+            }
+            Self::InvalidOutline => write!(
+                formatter,
+                "outline must be one simple closed polygon with at least three finite points"
+            ),
+            Self::InvalidZone(reason) => write!(formatter, "invalid zone: {reason}"),
+            Self::InvalidGraphic(reason) => write!(formatter, "invalid board graphic: {reason}"),
+            Self::UnknownBoardLayer(id) => write!(formatter, "layer {id} does not exist"),
             Self::InvalidReference(reason) => write!(formatter, "invalid reference: {reason}"),
             Self::DuplicateReference(reference) => {
                 write!(formatter, "reference `{reference}` is already used on the board")
@@ -385,12 +447,277 @@ impl PcbDesign {
         }
         Ok(())
     }
+
+    /// Replace the board outline after validating one simple closed polygon.
+    pub fn update_outline(&mut self, points: &[Point]) -> Result<(), BoardEditError> {
+        validate_outline_points(points).map_err(|_| BoardEditError::InvalidOutline)?;
+        self.outline = core::PcbOutline::new(points.to_vec());
+        Ok(())
+    }
+
+    /// Add a validated zone or rule area and return its stable id.
+    pub fn add_zone(&mut self, mut zone: BoardZone) -> Result<Uuid, BoardEditError> {
+        validate_zone(self, &zone)?;
+        if zone.id.is_nil() || self.zones.iter().any(|existing| existing.id == zone.id) {
+            let mut salt = 0u32;
+            loop {
+                let id = Uuid::new_v5(
+                    &Uuid::NAMESPACE_OID,
+                    format!("kaicad-zone|{}|{}|{}|{}", self.id, self.zones.len(), zone.name, salt)
+                        .as_bytes(),
+                );
+                if !self.zones.iter().any(|existing| existing.id == id) {
+                    zone.id = id;
+                    break;
+                }
+                salt = salt.saturating_add(1);
+            }
+        }
+        zone.fills.clear();
+        let id = zone.id;
+        self.zones.push(zone);
+        Ok(id)
+    }
+
+    /// Apply validated zone property edits atomically.
+    ///
+    /// A change to the net, layers, outline, priority or keepout flags clears
+    /// stale fills; run a pour to regenerate them.
+    pub fn update_zone(&mut self, id: Uuid, update: &ZoneUpdate) -> Result<(), BoardEditError> {
+        let index = self
+            .zones
+            .iter()
+            .position(|zone| zone.id == id)
+            .ok_or(BoardEditError::MissingZone(id))?;
+        let current = self.zones[index].clone();
+        let keepout = match &update.keepout {
+            Some(keepout) => keepout.clone(),
+            None => current.keepout.clone(),
+        };
+        let next = BoardZone {
+            name: match &update.name {
+                Some(name) => name.trim().to_string(),
+                None => current.name.clone(),
+            },
+            net_id: update.net_id.unwrap_or(current.net_id),
+            layers: update.layers.clone().unwrap_or_else(|| current.layers.clone()),
+            polygons: update.polygons.clone().unwrap_or_else(|| current.polygons.clone()),
+            priority: update.priority.unwrap_or(current.priority),
+            keepout,
+            thermal_gap: update.thermal_gap.unwrap_or(current.thermal_gap),
+            thermal_bridge_width: update
+                .thermal_bridge_width
+                .unwrap_or(current.thermal_bridge_width),
+            island_removal: update.island_removal.unwrap_or(current.island_removal),
+            fills: current.fills.clone(),
+            preserved: current.preserved.clone(),
+            fill_preserved: current.fill_preserved.clone(),
+            id,
+        };
+        validate_zone(self, &next)?;
+        let stale = next.net_id != current.net_id
+            || next.layers != current.layers
+            || next.polygons != current.polygons
+            || next.priority != current.priority
+            || next.keepout != current.keepout
+            || next.thermal_gap != current.thermal_gap
+            || next.thermal_bridge_width != current.thermal_bridge_width
+            || next.island_removal != current.island_removal;
+        self.zones[index] = next;
+        if stale {
+            self.zones[index].fills.clear();
+        }
+        Ok(())
+    }
+
+    /// Add a validated board graphic and return its stable id.
+    pub fn add_graphic(&mut self, mut graphic: BoardGraphic) -> Result<Uuid, BoardEditError> {
+        validate_graphic(self, &graphic)?;
+        if graphic.id.is_nil() || self.graphics.iter().any(|existing| existing.id == graphic.id) {
+            let mut salt = 0u32;
+            loop {
+                let id = Uuid::new_v5(
+                    &Uuid::NAMESPACE_OID,
+                    format!("kaicad-board-graphic|{}|{}|{}", self.id, self.graphics.len(), salt)
+                        .as_bytes(),
+                );
+                if !self.graphics.iter().any(|existing| existing.id == id) {
+                    graphic.id = id;
+                    break;
+                }
+                salt = salt.saturating_add(1);
+            }
+        }
+        let id = graphic.id;
+        self.graphics.push(graphic);
+        Ok(id)
+    }
+
+    /// Apply validated board-graphic property edits atomically.
+    pub fn update_graphic(
+        &mut self,
+        id: Uuid,
+        update: &GraphicUpdate,
+    ) -> Result<(), BoardEditError> {
+        let index = self
+            .graphics
+            .iter()
+            .position(|graphic| graphic.id == id)
+            .ok_or(BoardEditError::MissingGraphic(id))?;
+        let current = self.graphics[index].clone();
+        let next = BoardGraphic {
+            id,
+            kind: update.kind.clone().unwrap_or_else(|| current.kind.clone()),
+            layer: update.layer.unwrap_or(current.layer),
+            width: update.width.unwrap_or(current.width),
+            fill: update.fill.clone().unwrap_or_else(|| current.fill.clone()),
+            preserved: current.preserved.clone(),
+        };
+        validate_graphic(self, &next)?;
+        self.graphics[index] = next;
+        Ok(())
+    }
+}
+
+fn validate_zone(design: &PcbDesign, zone: &BoardZone) -> Result<(), BoardEditError> {
+    if zone.name.chars().count() > 128 || zone.name.chars().any(|character| character.is_control())
+    {
+        return Err(BoardEditError::InvalidZone(
+            "name must be at most 128 characters without control characters",
+        ));
+    }
+    if let Some(net_id) = zone.net_id {
+        if net_id.is_nil() || !design.nets.iter().any(|net| net.id == net_id) {
+            return Err(BoardEditError::UnknownNet(net_id));
+        }
+    }
+    if zone.layers.is_empty() {
+        return Err(BoardEditError::InvalidZone("choose at least one layer"));
+    }
+    for layer in &zone.layers {
+        let Some(defined) = design.layers.iter().find(|candidate| candidate.id == *layer) else {
+            return Err(BoardEditError::UnknownBoardLayer(*layer));
+        };
+        if zone.keepout.is_none() && !defined.is_copper() {
+            return Err(BoardEditError::InvalidZone("copper zones need copper layers"));
+        }
+    }
+    if zone.polygons.is_empty() {
+        return Err(BoardEditError::InvalidZone("outline needs at least one polygon"));
+    }
+    for polygon in &zone.polygons {
+        if polygon.len() < 3
+            || polygon.iter().any(|point| !point.x.is_finite() || !point.y.is_finite())
+        {
+            return Err(BoardEditError::InvalidZone(
+                "each polygon needs at least three finite points",
+            ));
+        }
+    }
+    if let Some(gap) = zone.thermal_gap {
+        if !gap.is_finite() || gap <= 0.0 {
+            return Err(BoardEditError::InvalidZone("thermal gap must be finite and positive"));
+        }
+    }
+    if let Some(width) = zone.thermal_bridge_width {
+        if !width.is_finite() || width <= 0.0 {
+            return Err(BoardEditError::InvalidZone(
+                "thermal spoke width must be finite and positive",
+            ));
+        }
+    }
+    if let crate::IslandRemoval::BelowArea { area_min } = zone.island_removal {
+        if !area_min.is_finite() || area_min <= 0.0 {
+            return Err(BoardEditError::InvalidZone(
+                "island area limit must be finite and positive",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_graphic(design: &PcbDesign, graphic: &BoardGraphic) -> Result<(), BoardEditError> {
+    if !design.layers.iter().any(|layer| layer.id == graphic.layer) {
+        return Err(BoardEditError::UnknownBoardLayer(graphic.layer));
+    }
+    if !graphic.width.is_finite() || graphic.width < 0.0 {
+        return Err(BoardEditError::InvalidGraphic("stroke width must be finite and non-negative"));
+    }
+    if graphic.fill.chars().count() > 32
+        || graphic.fill.chars().any(|character| character.is_control())
+    {
+        return Err(BoardEditError::InvalidGraphic("fill mode is invalid"));
+    }
+    let finite = |point: &Point| point.x.is_finite() && point.y.is_finite();
+    let reason = match &graphic.kind {
+        BoardGraphicKind::Line { start, end } => {
+            if !finite(start) || !finite(end) || start.distance_to(end) <= 1e-9 {
+                Some("line needs two different finite points")
+            } else {
+                None
+            }
+        }
+        BoardGraphicKind::Rectangle { start, end } => {
+            if !finite(start)
+                || !finite(end)
+                || (start.x - end.x).abs() <= 1e-9
+                || (start.y - end.y).abs() <= 1e-9
+            {
+                Some("rectangle needs finite, non-zero width and height")
+            } else {
+                None
+            }
+        }
+        BoardGraphicKind::Circle { center, end } => {
+            if !finite(center) || !finite(end) || center.distance_to(end) <= 1e-9 {
+                Some("circle needs a finite center and positive radius")
+            } else {
+                None
+            }
+        }
+        BoardGraphicKind::Arc { start, mid, end } => {
+            if !finite(start)
+                || !finite(mid)
+                || !finite(end)
+                || (start.distance_to(end) <= 1e-9 && mid.distance_to(start) <= 1e-9)
+            {
+                Some("arc needs finite start, mid and end points")
+            } else {
+                None
+            }
+        }
+        BoardGraphicKind::Polygon { points } => {
+            if points.len() < 3 || points.iter().any(|point| !finite(point)) {
+                Some("polygon needs at least three finite points")
+            } else {
+                None
+            }
+        }
+        BoardGraphicKind::Text { text, position, rotation } => {
+            if !finite(position)
+                || !rotation.is_finite()
+                || text.chars().count() > 256
+                || text.chars().any(|character| character == '\n' || character == '\r')
+            {
+                Some("text needs a finite position, rotation and up to 256 single-line characters")
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(reason) = reason {
+        return Err(BoardEditError::InvalidGraphic(reason));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BoardEditError, FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
-    use crate::{PcbDesign, Track, Via};
+    use super::{
+        BoardEditError, FootprintUpdate, GraphicUpdate, PadUpdate, TrackUpdate, ViaUpdate,
+        ZoneUpdate,
+    };
+    use crate::{BoardGraphic, BoardGraphicKind, BoardZone, PcbDesign, Track, Via, ZoneKeepout};
     use core::Point;
 
     fn sample() -> PcbDesign {
@@ -555,5 +882,160 @@ mod tests {
         assert_eq!(design.vias[0].position, Point::new(6.0, 7.0));
         assert_eq!((design.vias[0].diameter, design.vias[0].drill), (0.8, 0.4));
         assert_eq!(design.vias[0].net_id, Some(net));
+    }
+
+    #[test]
+    fn outline_zone_and_graphic_edits_are_validated_and_clear_stale_fills() {
+        let mut design = sample();
+        let before = design.clone();
+        assert_eq!(
+            design.update_outline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)]),
+            Err(BoardEditError::InvalidOutline)
+        );
+        // A bow-tie outline crosses itself.
+        assert_eq!(
+            design.update_outline(&[
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 10.0),
+                Point::new(10.0, 0.0),
+                Point::new(0.0, 10.0),
+            ]),
+            Err(BoardEditError::InvalidOutline)
+        );
+        assert_eq!(design, before);
+        design
+            .update_outline(&[
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 0.0),
+                Point::new(20.0, 10.0),
+                Point::new(0.0, 10.0),
+            ])
+            .expect("outline");
+        assert_eq!(design.outline.points.len(), 4);
+
+        let net = design.nets[0].id;
+        let zone_id = design
+            .add_zone(BoardZone {
+                net_id: Some(net),
+                layers: vec![0],
+                polygons: vec![vec![
+                    Point::new(1.0, 1.0),
+                    Point::new(5.0, 1.0),
+                    Point::new(5.0, 5.0),
+                ]],
+                ..BoardZone::default()
+            })
+            .expect("zone");
+        assert!(design.zones[0].id == zone_id);
+        design.zones[0].fills.push(crate::ZoneFill {
+            layer: Some(0),
+            points: vec![Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 1.0)],
+            island: false,
+        });
+        design
+            .update_zone(
+                zone_id,
+                &ZoneUpdate { name: Some("Ground".into()), ..ZoneUpdate::default() },
+            )
+            .expect("rename");
+        assert_eq!(design.zones[0].name, "Ground");
+        assert_eq!(design.zones[0].fills.len(), 1, "rename keeps fills");
+        design
+            .update_zone(zone_id, &ZoneUpdate { priority: Some(3), ..ZoneUpdate::default() })
+            .expect("priority");
+        assert!(design.zones[0].fills.is_empty(), "shape change clears fills");
+        design.zones[0].fills.push(crate::ZoneFill {
+            layer: Some(0),
+            points: vec![Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 1.0)],
+            island: false,
+        });
+        design
+            .update_zone(
+                zone_id,
+                &ZoneUpdate {
+                    thermal_gap: Some(Some(0.5)),
+                    thermal_bridge_width: Some(Some(0.4)),
+                    island_removal: Some(crate::IslandRemoval::Always),
+                    ..ZoneUpdate::default()
+                },
+            )
+            .expect("thermal and island settings");
+        assert_eq!(design.zones[0].thermal_gap, Some(0.5));
+        assert_eq!(design.zones[0].thermal_bridge_width, Some(0.4));
+        assert_eq!(design.zones[0].island_removal, crate::IslandRemoval::Always);
+        assert!(design.zones[0].fills.is_empty(), "thermal change clears fills");
+        assert!(matches!(
+            design.update_zone(
+                zone_id,
+                &ZoneUpdate { thermal_gap: Some(Some(0.0)), ..ZoneUpdate::default() }
+            ),
+            Err(BoardEditError::InvalidZone(_))
+        ));
+        assert_eq!(design.zones[0].thermal_gap, Some(0.5));
+        assert!(matches!(
+            design.update_zone(
+                zone_id,
+                &ZoneUpdate {
+                    island_removal: Some(crate::IslandRemoval::BelowArea { area_min: -1.0 }),
+                    ..ZoneUpdate::default()
+                }
+            ),
+            Err(BoardEditError::InvalidZone(_))
+        ));
+        assert!(matches!(
+            design.update_zone(
+                zone_id,
+                &ZoneUpdate { layers: Some(vec![99]), ..ZoneUpdate::default() }
+            ),
+            Err(BoardEditError::UnknownBoardLayer(99))
+        ));
+        assert_eq!(design.zones[0].layers, vec![0]);
+        assert!(matches!(
+            design.update_zone(
+                zone_id,
+                &ZoneUpdate {
+                    keepout: Some(Some(ZoneKeepout { tracks: true, ..ZoneKeepout::default() })),
+                    ..ZoneUpdate::default()
+                }
+            ),
+            Ok(())
+        ));
+        assert!(design.zones[0].keepout.is_some());
+
+        let graphic_id = design
+            .add_graphic(BoardGraphic {
+                kind: BoardGraphicKind::Line {
+                    start: Point::new(1.0, 1.0),
+                    end: Point::new(4.0, 1.0),
+                },
+                layer: 0,
+                width: 0.15,
+                ..BoardGraphic::default()
+            })
+            .expect("graphic");
+        assert!(matches!(
+            design.update_graphic(
+                graphic_id,
+                &GraphicUpdate { width: Some(-1.0), ..GraphicUpdate::default() }
+            ),
+            Err(BoardEditError::InvalidGraphic(_))
+        ));
+        assert_eq!(design.graphics[0].width, 0.15);
+        design
+            .update_graphic(
+                graphic_id,
+                &GraphicUpdate {
+                    kind: Some(BoardGraphicKind::Text {
+                        text: "TOP".into(),
+                        position: Point::new(3.0, 3.0),
+                        rotation: 0.0,
+                    }),
+                    width: Some(0.2),
+                    ..GraphicUpdate::default()
+                },
+            )
+            .expect("text");
+        assert!(matches!(design.graphics[0].kind, BoardGraphicKind::Text { .. }));
+        assert_eq!(design.graphics[0].width, 0.2);
     }
 }

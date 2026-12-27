@@ -17,11 +17,16 @@ management slice, the UI-20 schematic annotation dialog slice, the UI-21
 connectivity ERC slice, the UI-24 bus/graphics/reused-sheet-instance slice,
 the UI-25 bus/graphics editing and bus-aware ERC slice, the UI-26 bus alias,
 unfolding and bus-net synthesis slice, the UI-27 directive-label/rule-area and
-class-resolution slice, and the UI-28 connectivity-safe drag, wire endpoint
-editing and automatic junction normalization slice are implemented and verified
-(645 workspace tests). Editing global/system library tables and user/third-party
-global libraries, full library/symbol editing, wire segment drag/split and
-T-interior connection handling, full class-assignment inspection
+class-resolution slice, the UI-28 connectivity-safe drag, wire endpoint editing
+and automatic junction normalization slice, the UI-29 wire vertex drag,
+split and 45-degree dogleg slice, the UI-30 whole wire segment drag with
+junction maintenance slice, the UI-31 per-field Show checkbox and Symbol
+Properties (E) dialog slice, the UI-32 KiCad-style tabbed Symbol Properties
+dialog slice, and the UI-33 footprint chooser and schematic color themes slice
+are implemented and verified (702 workspace tests). Editing global/system
+library tables and user/third-party
+global libraries, full library/symbol editing, T-interior connection handling,
+full class-assignment inspection
 and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic
 tool dialogs and text boxes/tables/images, reused-sheet annotation tables,
 lasso/pin selection, remaining ERC providers and output workflows and a bounded
@@ -94,7 +99,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 645.
+the current verified workspace total is 702.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -491,7 +496,7 @@ no-op/undo/redo, selection-bounds/zoom, Find focus/action and headless app tests
   hierarchy/canvas sheet switching, Back/Up/Forward history, breadcrumb path
   display, child creation, hierarchical-label placement and atomic sheet-pin
   synchronization are implemented.
-- Properties add field visibility/font/angle/X/Y controls and label renaming;
+- Properties add field visibility/font/angle/X/Y controls and label renaming (UI-31 later added per-field Show checkboxes and the E Symbol Properties dialog; UI-32 expanded the dialog to KiCad's tabbed fields/General/Attributes layout);
   the Symbol Fields Table edits Value/Footprint in bulk; Find and Replace does
   literal replace-all; right-click canvas context menus select the object
   under the pointer and offer transform/edit/highlight/delete/sheet actions;
@@ -557,8 +562,8 @@ layout and shortcut descriptions for current behavior.**
   APIs support the new actions.
 - **Still open:** AUI drag/detach/close/panel ordering and saved sizes; variant
   add/remove; IPC plugin toolbar; selectable schematic grid pitches; full
-  collision-aware field autoplace; modal E/U/V/F dialogs (Properties focus is
-  used); wire segment drag/split and T-interior connected endpoints; net-item tab navigation; Pins/
+  collision-aware field autoplace; modal U/V/F dialogs (E opens Symbol
+  Properties in UI-31; U/V/F focus Properties); T-interior connected endpoints; net-item tab navigation; Pins/
   Graphics/Images/Text/Locked/Rule Area selection/lock models; Copy as Text
   beyond simple tab text; configurable hotkeys/mouse preferences; net-class
   message details.
@@ -587,8 +592,8 @@ grid and dock-size/close notes for current behavior.**
   and selection cancellation when nothing else is active.
 - **Still open:** AUI drag/detach and panel ordering; custom/user grid pitches
   and grid overrides; variant add/remove; IPC plugin toolbar; full
-  collision-aware field autoplace; modal E/U/V/F dialogs; wire segment drag/split and
-  connected endpoints; net-item `Tab`/`Shift+Tab` navigation; Pins/Graphics/
+  collision-aware field autoplace; modal U/V/F dialogs (E opens Symbol
+  Properties since UI-31); T-interior connected endpoints; net-item `Tab`/`Shift+Tab` navigation; Pins/Graphics/
   Images/Text/Locked/Rule Area selection/lock models; configurable hotkeys/mouse
   preferences; net-class message details.
 
@@ -977,16 +982,169 @@ tests: 636 (historical at UI-27).
   wire capture, endpoint edits, wire/connected moves, wire/no-connect deletion
   and no-connect placement/removal while preserving manual junctions and
   user-deleted junction positions.
-- **Still open:** wire segment/vertex dragging, splitting and 45-degree dogleg
-  rerouting, T-interior junction reshaping, attached-wire preview before
-  commit, drag-net collision handling, bus/shape connectivity and hierarchy
-  junction maintenance.
+- **Still open:** whole wire segment dragging, T-interior junction reshaping,
+  attached-wire preview before commit, drag-net collision handling, bus/shape
+  connectivity and hierarchy junction maintenance.
 
 **Verified evidence:** schematic document tests cover component-pin connected
   drag with wire/label attachment, shared-endpoint wire drag, automatic
   junction add/remove/delete protection and endpoint-edit errors/undo; app
   headless tests cover `M`/`G` flags, connected drag notice, Properties panel
-  rendering and endpoint editing. Total workspace tests: 645.
+  rendering and endpoint editing. Total workspace tests: 645 (historical at UI-28).
+
+### UI-29 — Wire vertex drag, wire splitting and 45-degree dogleg
+
+**Status: complete for the documented subset.**
+
+- `SchematicDocument::move_selected_wire_vertex` moves one selected-wire
+  vertex atomically and moves attached other wire endpoints, labels, directive
+  labels, manual junctions, no-connects and bus entries at that point.
+  Automatic junctions normalize after the move. Studio pointer drag on a
+  selected wire vertex previews the moved vertex with grid snap (Shift
+  bypasses) and commits on release in one undoable edit; attached objects
+  update on commit.
+- `SchematicDocument::split_selected_wire` splits the selected wire into two
+  same-style wires at a projected point with deterministic IDs; the wire
+  context menu offers Split Wire Here.
+- `SchematicDocument::dogleg_selected_wire` inserts one 45-degree plus
+  orthogonal elbow in the selected segment nearest the cursor; the wire
+  context menu offers 45° Dogleg Here.
+- **Still open:** whole wire segment dragging, T-interior junction reshaping,
+  attached-wire and label live preview during drag, multi-bend dogleg routing,
+  drag-net collision handling, bus/shape connectivity and hierarchy junction
+  maintenance.
+
+**Verified evidence:** schematic tests cover attached wire/marker/junction
+  vertex moves, split style preservation/deterministic IDs/no-ops, dogleg
+  angles/no-ops/undo; app headless tests cover pointer vertex drag
+  preview/commit/undo and split/dogleg action notices. Total workspace tests:
+  662 (historical at UI-29).
+
+### UI-30 — Whole wire segment drag with junction maintenance
+
+**Status: complete for the documented subset.**
+
+- `SchematicDocument::move_selected_wire_segment` moves both endpoints of one
+  selected-wire segment by a delta in one undo step. The segment translates as
+  one piece, neighboring segments stay attached, and attached other wire
+  endpoints, labels, directive labels, manual junctions, no-connects and bus
+  entries at both old endpoints move by the same delta. Automatic junctions
+  normalize after the move. Invalid points, zero-length results and out-of-range
+  segments fail atomically; zero deltas add no history.
+- Studio pointer drag on a selected wire segment away from a vertex previews
+  the moved segment endpoints with 1.27 mm grid snap (Shift bypasses) and
+  commits on release with one undoable edit and junction maintenance.
+- **Still open:** T-interior junction reshaping, attached-wire and label live
+  preview during drag, multi-bend dogleg routing, drag-net collision handling,
+  bus/shape connectivity and hierarchy junction maintenance.
+
+**Verified evidence:** schematic tests cover segment endpoint/attachment/junction
+moves, zero-delta/error/no-op handling and undo; app headless tests cover
+pointer segment drag preview/commit/undo with an attached label. Total workspace
+tests: 674.
+
+### UI-31 — Per-field Show checkboxes and Symbol Properties dialog
+
+**Status: complete for the documented subset.**
+
+- `SchematicDocument::apply_selected_component_field_dialog` applies field
+  value and visibility edits atomically in one undo step, validates Reference
+  edits, creates a placement for explicit visibility changes, rejects missing
+  fields without changes and treats no-op edits as no history.
+- The Properties dock shows a Show checkbox on every Reference, Value,
+  Footprint and custom field row; changing it updates and redraws the field.
+  Pressing `E` or choosing Properties... in the symbol canvas context menu opens
+  a Symbol Properties window with Name, Value and Show columns, OK/Cancel,
+  Enter-to-apply and inline validation errors; edits commit in one undo step and
+  selection changes close the dialog.
+- Visible custom fields render with the field color; hidden Reference, Value,
+  Footprint and custom fields stay hidden unless View → Show Hidden Fields is
+  enabled, then render with the hidden-field color.
+- **Still open after UI-31 (dialog add/remove, H/V alignment and general/attribute
+  controls landed in UI-32):** Show Name/Italic/Bold style flags, renaming
+  existing custom fields, direct field dragging, modal U/V/F dialogs and a full
+  field autoplace dialog.
+
+**Verified evidence:** schematic tests cover atomic value/visibility edits,
+Reference validation, missing-field rejection, no-op handling and undo; app
+headless tests cover dialog rendering/labels, apply/undo, hiding and showing
+Reference/Value/custom fields, hidden-field rendering and Show Hidden Fields.
+Total workspace tests: 676.
+
+### UI-32 — KiCad-style Symbol Properties dialog
+
+**Status: complete for the documented subset.**
+
+- `SchematicDocument::apply_selected_component_properties_dialog` applies field
+  order, values, Show visibility and H/V alignment, custom-field add/remove,
+  unit/body style, angle, mirror, pin-number/name visibility and five attributes
+  atomically in one undo step; it validates unique field names and Reference,
+  rejects mandatory-field removal without changes and treats no-op edits as no
+  history.
+- `E` and the symbol context Properties... action open a resizable KiCad-style
+  Symbol Properties window with General, Pin Functions and Embedded Files
+  tabs, the Name/Value/Show/Show Name/H Align/V Align/Italic/Bold fields grid,
+  add/up/down/delete custom rows, Unit/Body style/Angle/Mirror and pin-visibility
+  controls, five exclusion attributes, Pin Functions table, read-only Library
+  link, action buttons and Cancel/OK; errors show inline and selection changes
+  close the dialog.
+- **Still open:** Show Name/Italic/Bold style flags are disabled, existing custom
+  field names cannot be renamed in the dialog, Edit Symbol/Edit Library
+  Symbol/Simulation Model show not-implemented notices, Embedded Files is a
+  placeholder, and direct field dragging, modal U/V/F dialogs and full field
+  autoplace remain open.
+
+**Verified evidence:** schematic tests cover dialog field add/reorder/remove,
+H/V alignment, unit/body style, validation, no-op handling and undo; app
+headless tests cover tab/page rendering, labels, controls, apply and undo.
+Total workspace tests: 681.
+
+### UI-33 — Footprint chooser and schematic color themes
+
+**Status: complete for the documented subset.**
+
+- `FootprintCatalog` resolves project `fp-lib-table`, the user global KiCad
+  table and installed stock footprint tables, follows `type "Table"` includes
+  with a depth limit, expands `${KIPRJMOD}`/environment variables, lets project
+  libraries shadow user/stock entries and lists disabled/missing tables as
+  warnings without failing. Footprint names come from `.kicad_mod` directory
+  entries; description, tags, pin count and pad preview geometry are read
+  lazily.
+- The Symbol Properties General-tab Footprint value cell shows a KiCad
+  `small_library`-style book button while the Footprint row is selected. It
+  opens a modal Footprint Chooser with search (case-insensitive substring terms
+  and `*`/`?` wildcards), library list, virtualized footprint list, metadata
+  and pad preview, "Filter by pin count (N)" using KiCad's unique numbered
+  copper-pad count, "Apply footprint filters (patterns)" from the symbol's
+  `ki_fp_filters`, double-click/Enter/OK accept and Cancel/Escape/close.
+- Choosing a footprint writes only the Footprint field of the still-open Symbol
+  Properties dialog; OK commits all dialog edits atomically in one undo step
+  and Cancel discards the choice.
+- `theme::SchematicColors` keys the 37 KiCad schematic color slots, with
+  built-in KiCad Default and KiCad Classic palettes (legacy KiBitmap colors).
+  Preferences/Schematic Setup has a live Color theme section listing built-ins,
+  discovered installed KiCad theme JSON (read-only, CSS `rgb()`/`rgba()` parsed)
+  and editable KaiCad theme files saved under `~/.config/kaicad/colors` (or
+  XDG config); New Theme... copies the current palette into a named user theme,
+  editable palette color pickers auto-save, and the selected theme id persists
+  as `kaicad.schematic_theme` in `.kicad_pro`. Schematic canvas painting uses
+  the active palette for background, grid, worksheet, wires, buses, symbols,
+  pins, fields, labels, sheets, note/rule-area fills, ERC markers and
+  directive labels.
+- **Still open:** a standalone Assign Footprints/CvPcb-style batch tool with
+  auto-association/equ files, footprint library management/editor, forward
+  annotation to PCB, theme editing of non-schematic (PCB/3D) colors, theme
+  import/export UI, color-picker presets and per-item color overrides.
+
+**Verified evidence:** footprint catalog tests cover table resolution,
+shadowing/includes/disabled entries, environment expansion, metadata/pin-count
+scanning (gated pins and `A1_B12`), previews, filters and wildcards; theme
+tests cover CSS parsing, classic/default palettes, KiCad JSON loading with
+fallbacks, malformed theme rejection and saving/collision handling; app
+headless tests cover the book button click opening the chooser, chooser
+rendering/filtering/applying into the dialog and undo, live theme rendering,
+new-theme creation/error handling and project theme persistence.
+Total workspace tests: 702.
 
 ### M2 — Real library symbol graphics, pin geometry and component transforms
 
@@ -1049,7 +1207,11 @@ correct netlist.
 
 ### M4 — Geometry-derived connectivity and integrated ERC
 
-**Status: partial; UI-14 delivered the core slice and UI-21 expanded ERC.**
+**Status: partial; UI-14 delivered the core slice, UI-21 expanded ERC, and
+UI-28/UI-29/UI-30 added connected drag, wire endpoint editing, wire vertex drag,
+split, 45-degree dogleg and whole wire segment drag with junction maintenance,
+and UI-31 added per-field Show checkboxes and the E Symbol Properties dialog,
+expanded to KiCad's tabbed layout in UI-32.**
 Deterministic connection points and net identity cover component pins, wires,
 junctions, labels, power symbols and sheet pins, with a netlist adapter, Net
 Navigator highlight, ERC window/markers/navigation and 30 KiCad-keyed rules
@@ -1121,7 +1283,7 @@ test creates a blank 100×80 board, places two explicit-file footprints,
 assigns GND and VCC pad nets, routes a clean GND connection, and checks
 independent undo/redo for placement, pad-net assignment and routing. Save and
 reopen preserve footprint UUIDs, references R1/R2, net names and pad nets,
-routed geometry and preserved `fp_line` source; a headless Studio UI test also
+routed geometry and modeled footprint `fp_line` graphics; a headless Studio UI test also
 exercises file placement, Escape cancel and board-shell rendering. This gate
 does not require a schematic netlist or a native window.
 
@@ -1192,12 +1354,48 @@ gate does not require a native window.
 
 ### PCB-3 — Board shapes and constrained copper
 
+**Status: complete on 2026-12-24 for the bounded standalone gate.** Zone thermal
+relief and island removal followed as a bounded increment. Dimensions,
+teardrops, special copper, pad connection overrides, coupled differential
+routing, length/skew tuning and physical stackup editing remain open.
+
+Landed: validated simple-polygon board outline editing with Edge.Cuts arc
+sampling on import; board line, rectangle, circle, arc, polygon and text tools
+plus properties, selection, clipboard and delete; zone/keepout polygon drawing,
+properties and clipboard; deterministic grid pour in `pcb::pour` that handles
+board containment, keepouts, priority, same/foreign-net tracks, arcs, vias and
+pads, replaces retained fills and runs as one undoable, DRC-preflighted edit;
+net classes, custom rules and differential pairs in `pcb::constraints` with
+unit-aware `parse_length_mm` inputs (mm, mil, in, cm); effective clearance,
+track-width, via-drill and annular-ring limits in DRC plus rule-setup,
+differential-pair gap and length-delta checks; zone thermal relief (4-axis
+spokes on same-net vias, optional gap and bridge width) and island removal
+(`Always`, `Never`, `BelowArea` for unanchored components) with parser/writer
+round-trip and preservation of unknown `fill` children; precomputed pour
+obstacles, bounds and shapes; Studio outline/zones/rules controls with thermal
+and island settings in zone properties and a board rules window; and 2D/3D
+rendering of fills, zone outlines and board graphics (2D text is an outline
+box).
+
 - Add outline/text/zone/property editing and actual copper pouring/clearance
   integration with DRC. Do not call retained zone fill polygons a new pour.
 - Add keepouts, net classes, differential pairs and custom constraints with
   unit-aware validated inputs; retain rules Studio does not yet expose.
 - Treat physical stackup editing as a separate data-model increment: ordered
   copper layer IDs alone are not dielectric/material/thickness/finish support.
+
+**Gate passed:** engine tests cover polygon outline validation, zone/graphic
+bounds and hit tests, semantic zone/graphic updates with fill invalidation,
+grid pouring with foreign-net clearance, keepouts, priority and stale-fill
+replacement, thermal spokes and island removal, net-class/custom-rule
+precedence, length parsing and diff-pair DRC findings. Editor tests cover draw
+tools, zone/keepout creation, pour and no-op repour, property updates including
+thermal/island validation and fill invalidation, clipboard/filter behavior,
+outline validation and atomic board-setup edits with undo. Parser tests cover
+sampled Edge.Cuts arcs, zone thermal/island round-trip with unknown fill-child
+preservation and round-trip export. Headless Studio tests exercise zone/keepout/graphic
+tools, Enter/Escape handling, pour and rules-window UI, and render the new
+panels and overlays. This gate does not require a native window.
 
 ### M7 — Fabrication and project outputs
 

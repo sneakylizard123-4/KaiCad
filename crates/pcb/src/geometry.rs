@@ -6,8 +6,11 @@
 
 use core::Point;
 
+use crate::board::{
+    BoardGraphic, BoardGraphicKind, BoardZone, polygon_contains, polygon_distance_to_point,
+};
 use crate::footprint::{Footprint, OutlineShape, rotate_board_xy};
-use crate::{PcbDesign, Track, Via};
+use crate::{PcbDesign, Track, Via, sample_arc};
 
 /// Axis-aligned bounds `[min_x, min_y, max_x, max_y]` in board millimetres.
 pub type Bounds = [f64; 4];
@@ -221,6 +224,291 @@ pub fn bounds_inside_rect(bounds: Bounds, first: Point, second: Point) -> bool {
     bounds[0] >= min_x && bounds[1] >= min_y && bounds[2] <= max_x && bounds[3] <= max_y
 }
 
+/// Axis-aligned bounds of a zone outline and its fills.
+///
+pub fn zone_bounds(zone: &BoardZone) -> Option<Bounds> {
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut any = false;
+    for polygon in zone.polygons.iter().chain(zone.fills.iter().map(|fill| &fill.points)) {
+        for point in polygon {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                continue;
+            }
+            bounds[0] = bounds[0].min(point.x);
+            bounds[1] = bounds[1].min(point.y);
+            bounds[2] = bounds[2].max(point.x);
+            bounds[3] = bounds[3].max(point.y);
+            any = true;
+        }
+    }
+    any.then_some(bounds)
+}
+
+/// Whether a point hits a zone outline or fill within `tolerance` millimetres.
+///
+/// Copper zones are also hit inside filled polygons. Keepout and rule areas are
+/// selected through their polygon outline so they do not block clicks on the
+/// whole area.
+pub fn zone_hit(zone: &BoardZone, point: &Point, tolerance: f64) -> bool {
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return false;
+    }
+    let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
+    if zone
+        .polygons
+        .iter()
+        .any(|polygon| polygon.len() >= 2 && polygon_distance_to_point(polygon, point) <= tolerance)
+    {
+        return true;
+    }
+    if zone.keepout.is_some() {
+        return false;
+    }
+    zone.fills.iter().any(|fill| fill.points.len() >= 3 && polygon_contains(&fill.points, point))
+}
+
+/// Axis-aligned bounds of a board graphic, including half its stroke width.
+///
+/// Text bounds are an approximation from the stroke width and character count
+/// because the graphic model does not keep font metrics.
+pub fn board_graphic_bounds(graphic: &BoardGraphic) -> Option<Bounds> {
+    if !graphic.width.is_finite() || graphic.width < 0.0 {
+        return None;
+    }
+    let half = graphic.width / 2.0;
+    let from_points = |points: &[Point], margin: f64| -> Option<Bounds> {
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut any = false;
+        for point in points {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return None;
+            }
+            bounds[0] = bounds[0].min(point.x);
+            bounds[1] = bounds[1].min(point.y);
+            bounds[2] = bounds[2].max(point.x);
+            bounds[3] = bounds[3].max(point.y);
+            any = true;
+        }
+        any.then(|| {
+            bounds[0] -= margin;
+            bounds[1] -= margin;
+            bounds[2] += margin;
+            bounds[3] += margin;
+            bounds
+        })
+    };
+    match &graphic.kind {
+        BoardGraphicKind::Line { start, end } => from_points(&[*start, *end], half),
+        BoardGraphicKind::Rectangle { start, end } => from_points(&[*start, *end], half),
+        BoardGraphicKind::Circle { center, end } => {
+            if !center.x.is_finite()
+                || !center.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                return None;
+            }
+            let radius = center.distance_to(end);
+            if !radius.is_finite() || radius <= 0.0 {
+                return None;
+            }
+            let reach = radius + half;
+            Some([center.x - reach, center.y - reach, center.x + reach, center.y + reach])
+        }
+        BoardGraphicKind::Arc { start, mid, end } => {
+            if !start.x.is_finite()
+                || !start.y.is_finite()
+                || !mid.x.is_finite()
+                || !mid.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                return None;
+            }
+            let points = sample_arc(*start, *mid, *end, 16);
+            from_points(&points, half)
+        }
+        BoardGraphicKind::Polygon { points } => {
+            if points.is_empty() {
+                return None;
+            }
+            from_points(points, half)
+        }
+        BoardGraphicKind::Text { text, position, .. } => {
+            if !position.x.is_finite() || !position.y.is_finite() {
+                return None;
+            }
+            let height = graphic.width.max(0.5);
+            let width = height * 0.6 * text.chars().count().max(1) as f64;
+            Some([
+                position.x - width / 2.0,
+                position.y - height / 2.0,
+                position.x + width / 2.0,
+                position.y + height / 2.0,
+            ])
+        }
+    }
+}
+
+/// Whether a point hits a board graphic within `tolerance` millimetres.
+///
+pub fn board_graphic_hit(graphic: &BoardGraphic, point: &Point, tolerance: f64) -> bool {
+    if !point.x.is_finite()
+        || !point.y.is_finite()
+        || !graphic.width.is_finite()
+        || graphic.width < 0.0
+    {
+        return false;
+    }
+    let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
+    let reach = graphic.width / 2.0 + tolerance;
+    let path_hit = |path: &[Point]| -> bool {
+        match path {
+            [] => false,
+            [single] => {
+                finite_point(single).is_some_and(|single| single.distance_to(point) <= reach)
+            }
+            _ => path.windows(2).any(|segment| {
+                finite_point(&segment[0])
+                    .zip(finite_point(&segment[1]))
+                    .is_some_and(|(start, end)| point.distance_to_segment(&start, &end) <= reach)
+            }),
+        }
+    };
+    match &graphic.kind {
+        BoardGraphicKind::Line { start, end } => path_hit(&[*start, *end]),
+        BoardGraphicKind::Rectangle { start, end } => {
+            if !start.x.is_finite()
+                || !start.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                return false;
+            }
+            let corners =
+                [*start, Point::new(end.x, start.y), *end, Point::new(start.x, end.y), *start];
+            if path_hit(&corners) {
+                return true;
+            }
+            graphic.is_filled()
+                && point.x >= start.x.min(end.x)
+                && point.x <= start.x.max(end.x)
+                && point.y >= start.y.min(end.y)
+                && point.y <= start.y.max(end.y)
+        }
+        BoardGraphicKind::Circle { center, end } => {
+            if !center.x.is_finite()
+                || !center.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                return false;
+            }
+            let radius = center.distance_to(end);
+            if !radius.is_finite() || radius <= 0.0 {
+                return false;
+            }
+            let distance = center.distance_to(point);
+            (distance - radius).abs() <= reach || (graphic.is_filled() && distance <= radius)
+        }
+        BoardGraphicKind::Arc { start, mid, end } => {
+            if !start.x.is_finite()
+                || !start.y.is_finite()
+                || !mid.x.is_finite()
+                || !mid.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                return false;
+            }
+            path_hit(&sample_arc(*start, *mid, *end, 24))
+        }
+        BoardGraphicKind::Polygon { points } => {
+            if points.len() < 2 {
+                return false;
+            }
+            if path_hit(points)
+                || (points.len() >= 3
+                    && (points.first().zip(points.last()).is_some_and(|(first, last)| {
+                        point.distance_to_segment(last, first) <= reach
+                    })))
+            {
+                return true;
+            }
+            graphic.is_filled() && polygon_contains(points, point)
+        }
+        BoardGraphicKind::Text { .. } => board_graphic_bounds(graphic).is_some_and(|bounds| {
+            point.x >= bounds[0] - tolerance
+                && point.x <= bounds[2] + tolerance
+                && point.y >= bounds[1] - tolerance
+                && point.y <= bounds[3] + tolerance
+        }),
+    }
+}
+
+/// Validate that `points` form one simple, closed, finite board outline.
+///
+/// The last point connects back to the first. Repeated points, zero area and
+/// crossing edges are rejected. Returns a short reason when invalid.
+pub fn validate_outline_points(points: &[Point]) -> Result<(), &'static str> {
+    if points.len() < 3 {
+        return Err("outline needs at least three points");
+    }
+    if points.iter().any(|point| !point.x.is_finite() || !point.y.is_finite()) {
+        return Err("outline points must be finite");
+    }
+    let count = points.len();
+    for index in 0..count {
+        let next = (index + 1) % count;
+        if points[index].distance_to(&points[next]) <= 1e-9 {
+            return Err("outline points must not repeat");
+        }
+    }
+    let mut area = 0.0;
+    for index in 0..count {
+        let next = (index + 1) % count;
+        area += points[index].x * points[next].y - points[next].x * points[index].y;
+    }
+    if area.abs() <= 1e-9 {
+        return Err("outline must enclose an area");
+    }
+    for first in 0..count {
+        let first_start = &points[first];
+        let first_end = &points[(first + 1) % count];
+        for second in first + 2..count {
+            if first == 0 && second == count - 1 {
+                continue;
+            }
+            let second_start = &points[second];
+            let second_end = &points[(second + 1) % count];
+            if segments_intersect(first_start, first_end, second_start, second_end) {
+                return Err("outline must not cross itself");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn segments_intersect(a: &Point, b: &Point, c: &Point, d: &Point) -> bool {
+    let cross = |start: &Point, end: &Point, point: &Point| -> f64 {
+        (end.x - start.x) * (point.y - start.y) - (end.y - start.y) * (point.x - start.x)
+    };
+    let o1 = cross(a, b, c);
+    let o2 = cross(a, b, d);
+    let o3 = cross(c, d, a);
+    let o4 = cross(c, d, b);
+    let epsilon = 1e-9;
+    if ((o1 > epsilon && o2 < -epsilon) || (o1 < -epsilon && o2 > epsilon))
+        && ((o3 > epsilon && o4 < -epsilon) || (o3 < -epsilon && o4 > epsilon))
+    {
+        return true;
+    }
+    let on_segment = |start: &Point, end: &Point, point: &Point| -> bool {
+        point.distance_to_segment(start, end) <= epsilon
+    };
+    on_segment(a, b, c) || on_segment(a, b, d) || on_segment(c, d, a) || on_segment(c, d, b)
+}
+
 fn footprint_local_point(footprint: &Footprint, point: &Point) -> Option<Point> {
     if !point.x.is_finite()
         || !point.y.is_finite()
@@ -258,7 +546,7 @@ fn path_point_distance(path: &[Point], point: &Point) -> f64 {
         [single] => single.distance_to(point),
         _ => path
             .windows(2)
-            .map(|window| window[0].distance_to_segment(&window[1], point))
+            .map(|window| point.distance_to_segment(&window[0], &window[1]))
             .fold(f64::INFINITY, f64::min),
     }
 }

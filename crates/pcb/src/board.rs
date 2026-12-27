@@ -50,6 +50,21 @@ impl ZoneKeepout {
     }
 }
 
+/// How a copper zone treats isolated copper islands during a pour.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum IslandRemoval {
+    /// Remove every island not connected to same-net copper.
+    Always,
+    /// Keep every island.
+    #[default]
+    Never,
+    /// Remove unconnected islands smaller than the area limit.
+    BelowArea {
+        /// Minimum island area in square millimetres.
+        area_min: f64,
+    },
+}
+
 /// A copper zone, rule area or keepout.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BoardZone {
@@ -77,9 +92,21 @@ pub struct BoardZone {
     /// Zone priority; higher-priority zones win where fills overlap.
     #[serde(default)]
     pub priority: i32,
+    /// Thermal-relief gap in millimetres, or `None` for solid connections.
+    #[serde(default)]
+    pub thermal_gap: Option<f64>,
+    /// Thermal-relief spoke width in millimetres; the pour uses 0.5 when unset.
+    #[serde(default)]
+    pub thermal_bridge_width: Option<f64>,
+    /// How the pour removes isolated copper islands.
+    #[serde(default)]
+    pub island_removal: IslandRemoval,
     /// Unmodelled zone children retained for export.
     #[serde(default)]
     pub preserved: Vec<PreservedNode>,
+    /// Unmodelled children inside the `fill` node, retained for export.
+    #[serde(default)]
+    pub fill_preserved: Vec<PreservedNode>,
 }
 
 impl BoardZone {

@@ -23,15 +23,18 @@
 > file interchange, semantic zones/arcs/graphics/keepouts, library tables and
 > shape-aware DRC, and a KiCad-style schematic workspace with parsed symbol
 > arcs/text and pin decorations, body/pin-aware selection, component pointer
-> drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint editing, source-aligned
+> drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint/custom-field editing
+> with per-field Show checkboxes and the KiCad-style E Symbol Properties dialog
+> (General, Pin Functions and Embedded Files tabs), source-aligned
 > KiCad schematic menus with Properties/Search/Schematic Hierarchy/Net Navigator/
 > automatic Selection Filter panes, connected drag with automatic junction
-> normalization, editable wire endpoints, wire/junction/no-connect/label placement,
+> normalization, editable wire endpoints, wire vertex and whole-segment drag with live preview,
+> split and 45-degree dogleg context actions, wire/junction/no-connect/label placement,
 > project-library symbol and power placement, child-sheet hierarchy editing and
 > sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
 > persisted severities and exclusions, label orientation editing, find/replace,
 > Symbol Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 645 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 702 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -138,7 +141,8 @@ Studio (`crates/gui/`): a KiCad 10-style native eframe window for board viewing,
 inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
 schematic editor with parsed symbol graphics and hit testing, project-library
 symbol/power placement, recursive child-sheet editing, component transforms and
-deletion, field editing with style controls, editable label text and
+deletion, field editing with Show checkboxes, the KiCad-style E Symbol Properties
+dialog (General, Pin Functions and Embedded Files tabs) and style controls, editable label text and
 orientation, child-sheet properties/rename/delete/sibling reorder, Symbol Fields Table,
 find/replace, right-click context menus,
 geometry-derived connectivity with Net Navigator and ERC markers with
@@ -257,7 +261,8 @@ Dependencies: `core`, `serde`, `uuid`. Modules:
 
 Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
 
-- `board` — `BoardZone`, `ZoneFill`, `ZoneKeepout`, `BoardArc`,
+- `board` — `BoardZone` (with thermal gap/bridge and `IslandRemoval`),
+  `ZoneFill`, `ZoneKeepout`, `BoardArc`,
   `BoardGraphic`/`BoardGraphicKind`, arc sampling and polygon-distance helpers
   used by DRC and the KiCad parser.
 - `footprint` — `Footprint` (with a stable `id`, board `position`, `rotation`
@@ -281,9 +286,11 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
 - `drc` — `DrcRules` (validated, serde-friendly, stored on the design),
   `DrcRulesError`, `DrcSeverity`, `DrcViolation`, `DrcReport` and `run_drc`, a
   pure function implementing clearance, track, via, pad, pad-rotation,
-  zone-fill and keepout rules plus rule-set validation. Via spans may be
-  through, blind or buried as long as both endpoints are copper; same-layer
-  and non-copper spans are errors.
+  zone-fill and keepout rules plus rule-set validation and differential-pair
+  gap/length checks. Effective limits include net classes and custom rules;
+  invalid rule sets report `rule-setup`. Via spans may be through, blind or
+  buried as long as both endpoints are copper; same-layer and non-copper spans
+  are errors.
 - `routing` — `Router`, `RoutingAlgorithm::{PushAndShove, LengthMatching,
   Hybrid}`, `RoutingOptimization`, `RouterConfig` (grid, bend cost, expansion
   limit, `allow_vias`, via cost/limit/dimensions, `allow_blind_buried`,
@@ -308,22 +315,48 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
   `Arc` splits tracks around circular fillets stored as `BoardArc` copper.
 - `geometry` — bounds, hit testing and measurement predicates shared by the
   GUI and engine: `Bounds`, `footprint_bounds`, `track_bounds`, `via_bounds`,
-  `footprint_hit`, `track_hit`, `via_hit`, `footprint_inside_board`,
-  `bounds_inside_rect`, `track_length` and `measure`.
+  `zone_bounds`, `board_graphic_bounds`, `footprint_hit`, `track_hit`,
+  `via_hit`, `zone_hit`, `board_graphic_hit`, `footprint_inside_board`,
+  `bounds_inside_rect`, `track_length`, `measure` and simple-polygon
+  `validate_outline_points`.
 - `edit` — validated semantic property edits (`FootprintUpdate`, `PadUpdate`,
-  `TrackUpdate`, `ViaUpdate`, `BoardEditError`) and atomic `PcbDesign` methods
-  `update_footprint`, `update_pad`, `update_track` and `update_via`.
+  `TrackUpdate`, `ViaUpdate`, `ZoneUpdate`, `GraphicUpdate`, `BoardEditError`)
+  and atomic `PcbDesign` methods `update_footprint`, `update_pad`,
+  `update_track`, `update_via`, `update_outline`, `add_zone`, `update_zone`,
+  `add_graphic` and `update_graphic`; stale fills clear when a zone's net,
+  layers, polygons, priority, keepout flags, thermal settings or island mode
+  change.
+- `constraints` — `NetClass`, `CustomRule`, `DifferentialPair`,
+  `ConstraintError`, `LengthParseError` and unit-aware `parse_length_mm`
+  (mm/mil/in/cm); `PcbDesign` setters validate all input before changing the
+  design, and effective clearance/width/via/annular limits resolve global
+  rules, custom rules and net classes.
+- `pour` — `PourConfig`, `PourError` and `fill_zones`, a deterministic grid
+  pour that precomputes bounds, obstacles, pad copper, keepout shapes and
+  thermal/island shapes, replaces retained fills, clips cells to the zone and
+  board outlines, merges vertical runs into `ZoneFill` rectangles per copper
+  layer, samples copper arcs finely, accounts for keepouts, priority,
+  same/foreign nets, tracks, arcs, vias and pads, adds four-axis thermal spokes
+  around same-net pads and vias and removes unanchored islands according to
+  `IslandRemoval` when the zone has a same-net anchor.
 - `lib.rs` — `PcbDesign` (`outline`, `layers`, `stackup`, `footprints`,
-  `tracks`, `vias`, `zones`, `arcs`, `graphics`, `rules`) built on
+  `tracks`, `vias`, `zones`, `arcs`, `graphics`, `rules`, `net_classes`,
+  `custom_rules`, `differential_pairs`) built on
   `core::PcbOutline`/`core::PcbLayer`/`core::Stackup`/`core::Point`, plus
   `Track` (copper `width`, default `0.25` mm), `Via` (optional `net_id`,
   `diameter`/`drill`, defaults `0.6`/`0.3` mm) and the semantic zone/arc/
   graphic types in `pcb::board`. Footprint ids are preserved or assigned
   deterministically by `ensure_footprint_ids`; `footprint_by_id`,
   `placed_pads`, `create_net` and `assign_pad_net` provide PCB-1 board APIs;
-  `Footprint.value` is semantic and KiCad export rewrites preserved Reference
-  and Value properties/`fp_text` nodes. Missing fields load with their
-  defaults, so older documents still open.
+  `Footprint.value` is semantic. `Footprint.graphics` stores footprint-local
+  `fp_line`/`fp_rect`/`fp_circle`/`fp_arc`/`fp_poly` shapes on their layer
+  ids; `reference_text` and `value_text` store Reference/Value field
+  placement, size, layer and visibility parsed from `property`/`fp_text`.
+  Flipping a footprint mirrors local `y` and swaps standard top/bottom layer
+  ids on its graphics and field text. KiCad export writes the modeled
+  graphics and field placements and rewrites preserved Reference/Value
+  `property`/`fp_text` nodes. Missing fields load with their defaults, so
+  older documents still open.
 
 `PcbDesign::copper_layer_count` is implemented and honours the stackup.
 `copper_layer_ids` exposes stackup order and `net_ids` returns sorted, unique
@@ -349,21 +382,43 @@ modules: `window`, `framebuffer`, `device`, `swapchain`, `render_pass`,
 - `Color` is RGBA8. `Framebuffer` owns tightly packed RGBA rows, supports
   `pixel`/`clear` and writes binary PPM with `save_ppm`.
 - `ViewMode::{TwoD, ThreeD}` selects the projection.
-- `BoardView { center, zoom }` and `BoardTransform::for_view` add explicit 2D
-  zoom and pan; `Renderer::render_pcb_view` renders that view, while
-  `render_pcb` keeps the automatically fitted framing.
-- `Renderer::new` allocates the framebuffer and depth buffer and rejects zero
-  or oversized images. `render` clears the background; `render_pcb` and
+- `BoardView { center, zoom, visible_layers }` and `BoardTransform::for_view`
+  add explicit 2D zoom and pan; `Renderer::render_pcb_view` renders that 2D
+  view, `render_pcb_with_view` renders either projection with the same layer
+  filter, and `render_pcb` keeps the automatically fitted framing with every
+  layer visible. An empty `visible_layers` list shows all layers; non-copper
+  layer ids filter graphics, the outline and keepout/zone outlines as well as
+  copper.
+- `Renderer::new` allocates the framebuffer and rejects zero or oversized
+  images; the depth buffer is allocated on the first 3D render. `render`
+  clears the background; `render_pcb`, `render_pcb_with_view` and
   `render_pcb_with_camera` rasterize a `PcbDesign` synchronously.
 - `Camera` stores eye/target/up, vertical field of view and near plane;
   `Camera::fit` frames the board automatically for 3D.
 
-The 2D view fills the outline, draws copper in stackup order, rotated pad
-copper and vias, then outlines the board. The 3D view extrudes the outline,
-draws copper, pads and via prisms, projects them through the camera and uses
-a depth buffer with flat shading. Output is deterministic for a given design,
-camera and size. The renderer itself uses no window, GPU or Vulkan loader; the
-Studio GUI presents the resulting texture in an eframe window.
+The 2D view clears to the board background (the same colour as the unfilled
+board), draws copper and copper zone fills in stackup order, then pads, vias,
+zone outlines, board graphics, footprint graphics and field text, and the
+board outline; surface-mount pads follow their footprint copper layer,
+through-hole pads stay visible while any copper layer is visible, and hiding
+`Edge.Cuts` hides the outline. Footprint graphics rotate with the footprint
+and follow local `y` mirroring when the footprint is flipped. Silkscreen uses
+KiCad-like pale yellow (`F.SilkS`) and pink (`B.SilkS`) colours; fabrication
+lines are grey, courtyards magenta and other graphics light grey. Board
+`gr_text` and visible Reference/Value field text are drawn with a built-in
+3×5 stroke font in board space. The 3D view extrudes the
+outline sides, draws flat board and zone-fill top faces with scanline fills and
+exact plane depth, draws copper, pads and via prisms, projects them through the
+camera and uses a depth buffer with flat shading. The layer filter applies to
+both views, and the 3D view shows a "Rendering 3D view…" label while the
+worker prepares the first 3D image. The 2D zoom range is `0.01..=32.0`.
+Output is deterministic for a given design, camera and size. The
+renderer itself uses no window, GPU or Vulkan loader; the Studio GUI presents
+the resulting texture in an eframe window. The GUI rasterizes on a background
+worker that drops older requests, renders a half-size preview while the view
+moves, replaces the preview with a full-size image after 60 ms without view
+changes, and scales the previous texture on screen during that delay so pan
+and zoom do not block the UI thread.
 `BoardTransform::for_board` exposes the same 2D fit as a board↔pixel mapping,
 so viewport clicks and the rasterizer use identical coordinates. `BoardView`
 stores the zoom and optional board centre; `BoardTransform::for_view` applies
@@ -585,7 +640,12 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   menu bar mirrors `eeschema/menubar.cpp` and the standard Help menu, and pane
   toggles and `Ctrl+H`/`Ctrl+G` shortcuts update menu checks and toolbar
   buttons. Selection Filter visibility follows Schematic Hierarchy or Properties. Board Appearance controls grid display/pitch and
-  copper-layer visibility; DRC locations navigate the board. The board image is
+  visibility for every board layer (copper, silkscreen, fabrication,
+  courtyard, mask, edge and others), applied to both the 2D and 3D views; DRC
+  locations navigate the board. A "Show DRC markers" checkbox controls the
+  violation markers. Markers start hidden when a board opens or is replaced,
+  and appear after Run DRC (Properties button, Inspect menu, or `F5`) or for
+  the selected violation. The board image is
   a texture populated from `renderer::Renderer` output at a size capped by
   `MAX_VIEWPORT_SIDE` (2048 px). Renders are cached by size, view, layer
   visibility and design revision, so idle frames do not rasterize again.
@@ -673,8 +733,16 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   `common/eda_base_frame.cpp`. Entries map to shared `schematic_ui` actions,
   menu-only commands, session-local Open Recent and panel toggles with explicit
   support flags so unsupported commands render disabled.
-- `theme` — compact KiCad 10-style dark egui chrome and the exact default
-  schematic/PCB canvas colour constants.
+- `footprint_catalog` — resolves project, user global and installed KiCad
+  footprint library tables (including included `Table` entries and variable
+  expansion, with project shadowing), lazily scans `.kicad_mod` metadata and
+  pad previews, and implements KiCad-compatible numbered-pad pin counts,
+  `ki_fp_filters` matching and wildcard/substring search for the Footprint
+  Chooser.
+- `theme` — compact KiCad 10-style dark egui chrome, default schematic/PCB
+  canvas colour constants, and schematic colour themes: KiCad Default/Classic
+  palettes, discovered installed KiCad theme JSON (read-only) and editable
+  KaiCad theme files saved under the user config `colors` directory.
 - `icons` — self-contained vector toolbar and tool-palette icons; no external
   image assets or KiCad bitmaps are loaded.
 - `workspace` — headless grid presets, unit formatting and copper-layer
@@ -696,7 +764,8 @@ and `L`/`Ctrl+L` for Local/Global Label. Wire clicks append vertices,
 double-click/Enter/End finishes the chain, Backspace removes a fixed vertex and
 Shift bypasses snapping. Dragging the selected schematic object moves it with
 1.27 mm grid snap (Shift bypasses), live preview, Esc cancel and one undoable
-commit; dragging elsewhere pans. Double-click in another placement tool returns to
+commit; a selected wire vertex or whole wire segment drags with live preview,
+and the wire context menu splits it or adds a 45-degree dogleg. Dragging elsewhere pans. Double-click in another placement tool returns to
 Select. `Delete` removes a selected component or active-sheet wire, junction,
 no-connect or label. In the schematic, arrow keys nudge the selection by one
 1.27 mm grid step, `R`/`Shift+R` rotate a selected component and `X`/`Y` mirror
@@ -711,9 +780,10 @@ severities and exclusions, continuous bus and text tools, typed
 bus/bus-entry/sheet-graphic rendering, Bus Alias Definitions editing, bus
 unfolding from `C`/the context menu, bus-net member synthesis, directive
 labels/rule areas with class assignments, connected pointer/`G` drag that keeps
-attached wire ends and markers, Properties wire start/end editing and automatic
-junction normalization. Footprint/pad/via placement, wire segment drag/split
-and T-interior connection handling, full class-assignment inspection and
+attached wire ends and markers, Properties wire start/end editing, wire vertex
+drag with split and 45-degree dogleg context actions, and automatic junction
+normalization, and whole-segment drag with live preview and junction maintenance.
+Footprint/pad/via placement and T-interior connection handling, full class-assignment inspection and
 schematic-to-PCB rule transfer, complete rule-area semantics, full graphic tool
 dialogs, a full library manager/editor, reused-sheet annotation tables, general
 preferences and cross-probing remain unimplemented. The window uses eframe/glow for presentation but the board image
@@ -970,7 +1040,7 @@ semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
 bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading and
 opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
-coverage job), and documentation. The workspace has **645 passing tests**.
+coverage job), and documentation. The workspace has **702 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 
