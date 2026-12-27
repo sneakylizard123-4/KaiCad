@@ -17,7 +17,7 @@ paths in this guide use the new `crates/<package>/...` layout.
 >
 > **Current state:** Weeks 1–15, the Phase 2 PCB/renderer scope, the first
 > Studio editing increment and the P2 KiCad interoperability milestone are
-> complete (645 tests, clippy/fmt/doc clean). Week 16 release
+> complete (702 tests, clippy/fmt/doc clean). Week 16 release
 > hardening is described in the [Week 16 brief](TODO.md#week-16--foundation-release-readiness);
 > full KiCad parity is tracked separately in the
 > [KiCad parity program](TODO.md#kicad-parity-program).
@@ -151,18 +151,18 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **645 tests**, all passing:
+`cargo test --workspace` currently runs **702 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 208 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 68 |
-| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 103 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 245 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 70 |
+| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 120 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
-| `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 24 |
+| `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 25 |
 | `schematic` (`src/lib.rs` and modules) | 54 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
@@ -259,7 +259,15 @@ dock, and an independent **Search** bottom pane hidden by default; `Ctrl+H`
 toggles Schematic Hierarchy and `Ctrl+G` toggles Search. The PCB
 canvas uses KiCad's default near-black palette; the schematic retains its light
 worksheet. The board Appearance dock controls the visible grid, grid pitch and
-copper-layer visibility. Properties contains the document path, routing,
+visibility of every board layer (copper first, then silkscreen, fabrication,
+courtyard, mask, edge and other layers); the same filter applies to the 2D and
+3D views, and the 3D view shows "Rendering 3D view…" while its image is
+prepared. The Appearance dock also has a "Show DRC markers" checkbox; markers
+stay hidden until a DRC run (Properties Run DRC, Inspect menu, or `F5`) or a
+violation is selected, and they reset when a board opens or is replaced.
+Footprint silkscreen/fabrication/courtyard graphics and visible
+Reference/Value field text are drawn in the 2D view with KiCad-like layer
+colours and a small built-in stroke font. Properties contains the document path, routing,
 selection, summary, rules and DRC controls. Board nets can be created by name as undoable edits;
 DRC locations can be clicked to centre the canvas on the violation. The centre
 panel is a live texture rendered by the deterministic software rasterizer. The
@@ -279,8 +287,10 @@ parsed KiCad placements (position, rotation, font size and justification).
 Unresolved symbols use placeholders. Text and text offsets use millimetre sizes
 and scale with zoom, with wheel zoom, drag panning and `+`/`-`/`0` controls.
 Dragging the selected schematic object previews a 1.27 mm grid-snapped move
-(Shift bypasses snap) and commits one undoable edit on release; dragging
-elsewhere pans and Esc cancels an active drag. `V`
+(Shift bypasses snap) and commits one undoable edit on release; dragging a
+selected wire vertex previews the moved vertex and commits the edit with
+attached objects on release. The wire context menu splits the wire or inserts a
+45-degree dogleg. Dragging elsewhere pans and Esc cancels an active drag. `V`
 opens Edit Value for a selected component, `W` draws continuous wire chains, `J`
 places junctions, `Q` places or removes no-connects, and `L`/`Ctrl+L` place
 local/global labels using the editable label-name field. In Wire mode each
@@ -332,9 +342,10 @@ wire and local label in one undo step and continues wiring; bus-net synthesis
 and 30 bus-aware ERC rules cover member and conflict checks, directive labels
 and rule areas resolve net/component classes, and project net settings drive
 `undefined_netclass` ERC. Connected drag keeps attached wire ends and markers,
-wire start/end points edit in Properties, and automatic junctions normalize
-after edits. Lasso/pin selection, wire segment drag/split and T-interior
-connection handling, full class-assignment inspection and schematic-to-PCB rule
+wire start/end points edit in Properties, selected wire vertices drag with live
+preview, split and 45° dogleg context actions edit wire geometry, and automatic
+junctions normalize after edits, and whole wire segments drag with live preview and junction maintenance. Lasso/pin selection
+and T-interior connection handling, full class-assignment inspection and schematic-to-PCB rule
 transfer, complete rule-area semantics, remaining graphic tool dialogs and
 text boxes/tables/images, a full symbol library manager/editor, reused-sheet
 annotation/instance tables and cross-probing are not implemented.
@@ -399,7 +410,7 @@ inside schematics or project-wide file navigation yet.
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
-wire segment drag/split and T-interior connection handling, remaining graphic
+T-interior connection handling, remaining graphic
 tool dialogs and text boxes/tables/images, full
 class-assignment inspection and schematic-to-PCB rule transfer, complete
 rule-area semantics, lasso/pin selection, a full symbol library manager/editor,
@@ -584,9 +595,11 @@ Import warnings on stderr are part of the result, not noise. Known limits:
   semantically. DRC checks copper arcs, zone fills and keepouts and applies
   project `min_clearance`, `min_track_width` and `min_via_annular_width`.
 - Custom pad primitives, dimensions, groups, images, targets, some setup fields,
-  footprint graphics, properties and 3D models are retained in the source
-  document and re-emitted. DRC uses a custom pad's bounding rectangle, and
-  routing still uses each pad's rectangle.
+  footprint properties and 3D models are retained in the source document and
+  re-emitted. Footprint line/rect/circle/arc/polygon graphics and Reference/Value
+  field placements are modeled and round-trip; the 2D view draws them with a
+  simplified 3×5 stroke font and without field justification. DRC uses a custom
+  pad's bounding rectangle, and routing still uses each pad's rectangle.
 - Pad numbers, net names, layer tables and track/via UUIDs are preserved where
   KiCad supplies them. Net UUIDs are derived from net names because KiCad's net
   table has no UUID. KiCad 9 integer net codes and KiCad 10 name-only net

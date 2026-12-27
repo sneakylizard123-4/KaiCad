@@ -1,21 +1,29 @@
 //! KaiCad PCB engine — board outline, layers, stackup, routing and design rules.
 
 pub mod board;
+pub mod constraints;
 pub mod drc;
 pub mod edit;
 pub mod footprint;
 pub mod geometry;
 pub mod layer;
+pub mod pour;
 pub mod routing;
 
 pub use board::{
-    BoardArc, BoardGraphic, BoardGraphicKind, BoardZone, ZoneFill, ZoneKeepout, sample_arc,
+    BoardArc, BoardGraphic, BoardGraphicKind, BoardZone, IslandRemoval, ZoneFill, ZoneKeepout,
+    sample_arc,
+};
+pub use constraints::{
+    ConstraintError, CustomRule, DifferentialPair, LengthParseError, NetClass, parse_length_mm,
 };
 pub use drc::{DrcReport, DrcRules, DrcRulesError, DrcSeverity, DrcViolation, run_drc};
-pub use edit::{BoardEditError, FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
+pub use edit::{
+    BoardEditError, FootprintUpdate, GraphicUpdate, PadUpdate, TrackUpdate, ViaUpdate, ZoneUpdate,
+};
 pub use footprint::{
-    Footprint, FootprintLibrary, FootprintLibraryError, PadPosition, PadShape, PadType, PlacedPad,
-    normalize_degrees, rotate_board_point, rotate_board_xy,
+    Footprint, FootprintLibrary, FootprintLibraryError, FootprintText, PadPosition, PadShape,
+    PadType, PlacedPad, normalize_degrees, rotate_board_point, rotate_board_xy,
 };
 pub use geometry::{
     Bounds, bounds_center, bounds_inside_rect, bounds_union, footprint_bounds, footprint_hit,
@@ -23,6 +31,7 @@ pub use geometry::{
     point_to_via_distance, track_bounds, track_hit, track_length, via_bounds, via_hit,
 };
 pub use layer::{LayerIssue, LayerIssueKind, LayerStack};
+pub use pour::{PourConfig, PourError, fill_zones};
 
 /// A complete PCB design.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -52,6 +61,15 @@ pub struct PcbDesign {
     /// Design-rule limits used when checking this design.
     #[serde(default)]
     pub rules: drc::DrcRules,
+    /// Named net classes with optional stricter limits.
+    #[serde(default)]
+    pub net_classes: Vec<constraints::NetClass>,
+    /// Named custom constraints scoped to a net class and optional copper layer.
+    #[serde(default)]
+    pub custom_rules: Vec<constraints::CustomRule>,
+    /// Differential pair definitions and their routing constraints.
+    #[serde(default)]
+    pub differential_pairs: Vec<constraints::DifferentialPair>,
     /// Opaque source constructs retained for lossless KiCad interchange.
     #[serde(default)]
     pub source: Option<core::SourceDocument>,
@@ -131,6 +149,9 @@ impl Default for PcbDesign {
             graphics: Vec::new(),
             nets: Vec::new(),
             rules: drc::DrcRules::default(),
+            net_classes: Vec::new(),
+            custom_rules: Vec::new(),
+            differential_pairs: Vec::new(),
             source: None,
         }
     }

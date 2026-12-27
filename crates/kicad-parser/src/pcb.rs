@@ -8,18 +8,18 @@
 //! lossless.
 //!
 //! The writer emits the modeled data plus preserved source nodes in a form KiCad
-//! can open. Custom pad primitives still use their bounding rectangle for DRC,
-//! and Edge.Cuts arcs remain source-preserved because KaiCad's outline model is
-//! polygonal.
+//! can open. Custom pad primitives still use their bounding rectangle for DRC.
+//! Edge.Cuts arcs are sampled into the polygon outline, so exported outlines use
+//! exact coordinates and no longer keep the original arc node.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use core::{Point, PreservedNode, SourceDocument};
-use pcb::footprint::{Outline, OutlineShape, PadPosition, PadType};
+use pcb::footprint::{FootprintText, Outline, OutlineShape, PadPosition, PadType};
 use pcb::{
-    BoardArc, BoardGraphic, BoardGraphicKind, BoardZone, Footprint, PcbDesign, PcbNet, Track, Via,
-    ZoneFill, ZoneKeepout,
+    BoardArc, BoardGraphic, BoardGraphicKind, BoardZone, Footprint, IslandRemoval, PcbDesign,
+    PcbNet, Track, Via, ZoneFill, ZoneKeepout, sample_arc,
 };
 use uuid::Uuid;
 
@@ -100,6 +100,7 @@ pub fn parse_pcb(input: &str) -> Result<PcbImport, ParseError> {
             Some("footprint") | Some("module") => {
                 design.footprints.push(parse_footprint_node(
                     item,
+                    &layer_ids,
                     &mut nets,
                     footprint_index,
                     &mut warnings,
@@ -107,14 +108,7 @@ pub fn parse_pcb(input: &str) -> Result<PcbImport, ParseError> {
                 footprint_index += 1;
             }
             Some("net" | "layers" | "version" | "generator" | "uuid") => {}
-            Some("gr_line" | "gr_rect" | "gr_poly") if is_edge_cuts(item) => {}
-            Some("gr_arc") if is_edge_cuts(item) => {
-                // Edge.Cuts arcs remain source-preserved until the outline
-                // model gains native arc segments; parse_outline warns once.
-                if let Some(node) = preserved_node(item) {
-                    source.preserved.push(node);
-                }
-            }
+            Some("gr_line" | "gr_rect" | "gr_poly" | "gr_arc") if is_edge_cuts(item) => {}
             Some("gr_line" | "gr_rect" | "gr_circle" | "gr_arc" | "gr_poly" | "gr_text") => {
                 design.graphics.push(parse_graphic(item, &layer_ids, &mut warnings)?);
             }
@@ -181,7 +175,7 @@ pub fn parse_footprint(input: &str) -> Result<FootprintImport, ParseError> {
     }
     let mut warnings = Warnings::default();
     let mut nets = NetTable::default();
-    let footprint = parse_footprint_node(&root, &mut nets, 0, &mut warnings)?;
+    let footprint = parse_footprint_node(&root, &BTreeMap::new(), &mut nets, 0, &mut warnings)?;
     Ok(FootprintImport { footprint, warnings: warnings.finish() })
 }
 
@@ -226,6 +220,15 @@ pub fn write_footprint(footprint: &Footprint) -> Result<String, ParseError> {
                 write_node(&mut output, &node.source, 2);
             }
         }
+    }
+    for graphic in &footprint.graphics {
+        let layer = canonical_layer_name(graphic.layer).ok_or_else(|| {
+            ParseError::Unsupported(format!(
+                "footprint graphic references unsupported layer {}",
+                graphic.layer
+            ))
+        })?;
+        write_footprint_graphic(&mut output, graphic, &layer, 2);
     }
     if !preserved_has_field(&footprint.preserved, "Reference", "reference") {
         let _ = writeln!(
@@ -500,7 +503,13 @@ fn parse_outline(
                 }
             }
             Some("arc" | "gr_arc") => {
-                warnings.note("preserved an Edge.Cuts arc; KaiCad's outline model is polygonal");
+                let start = parse_point(item, "start")?;
+                let mid = parse_point(item, "mid")?;
+                let end = parse_point(item, "end")?;
+                let sampled = sample_arc(start, mid, end, 16);
+                for pair in sampled.windows(2) {
+                    segments.push((pair[0], pair[1]));
+                }
             }
             _ => {}
         }
@@ -510,43 +519,72 @@ fn parse_outline(
         return Ok(core::PcbOutline::default());
     }
 
-    let mut points = vec![segments[0].0, segments[0].1];
     let mut used = vec![false; segments.len()];
-    used[0] = true;
-    loop {
-        let first = points.first().copied().unwrap_or_default();
-        let last = points.last().copied().unwrap_or_default();
-        if same_point(first, last) {
-            points.pop();
-            break;
+    let mut chains: Vec<(Vec<Point>, bool)> = Vec::new();
+    for start in 0..segments.len() {
+        if used[start] {
+            continue;
         }
-        let current = *points.last().unwrap_or(&Point::default());
-        let next = segments.iter().enumerate().find_map(|(index, (start, end))| {
-            if used[index] {
-                return None;
-            }
-            if same_point(*start, current) {
-                Some((index, *end))
-            } else if same_point(*end, current) {
-                Some((index, *start))
-            } else {
-                None
-            }
-        });
-        match next {
-            Some((index, point)) => {
-                used[index] = true;
-                points.push(point);
-            }
-            None => {
-                warnings.note("Edge.Cuts outline is not closed; imported its open chain");
+        used[start] = true;
+        let mut points = vec![segments[start].0, segments[start].1];
+        let mut closed = false;
+        loop {
+            if points.len() >= 3
+                && same_point(points[0], *points.last().unwrap_or(&Point::default()))
+            {
+                points.pop();
+                closed = true;
                 break;
             }
+            let current = *points.last().unwrap_or(&Point::default());
+            let next = segments.iter().enumerate().find_map(|(index, (start, end))| {
+                if used[index] {
+                    return None;
+                }
+                if same_point(*start, current) {
+                    Some((index, *end))
+                } else if same_point(*end, current) {
+                    Some((index, *start))
+                } else {
+                    None
+                }
+            });
+            match next {
+                Some((index, point)) => {
+                    used[index] = true;
+                    points.push(point);
+                }
+                None => break,
+            }
+        }
+        if points.len() >= 2 {
+            chains.push((points, closed));
         }
     }
 
-    if used.iter().any(|used| !used) {
-        warnings.note("skipped additional Edge.Cuts loops; imported the first chain");
+    if chains.is_empty() {
+        return Ok(core::PcbOutline::default());
+    }
+    let area = |points: &[Point]| {
+        let doubled: f64 = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(start, end)| start.x * end.y - end.x * start.y)
+            .sum();
+        doubled.abs() / 2.0
+    };
+    let mut best = 0usize;
+    for index in 1..chains.len() {
+        if area(&chains[index].0) > area(&chains[best].0) {
+            best = index;
+        }
+    }
+    let (points, closed) = chains[best].clone();
+    if chains.len() > 1 {
+        warnings.note("skipped additional Edge.Cuts loops; imported the largest chain");
+    }
+    if !closed {
+        warnings.note("Edge.Cuts outline is not closed; imported its open chain");
     }
 
     Ok(core::PcbOutline::new(points))
@@ -824,6 +862,37 @@ fn parse_zone(
     let priority = child_atom(node, "priority")
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or_default();
+    let mut thermal_gap = None;
+    let mut thermal_bridge_width = None;
+    let mut island_removal = IslandRemoval::Never;
+    let mut fill_preserved = Vec::new();
+    if let Some(fill_node) = node.child("fill") {
+        thermal_gap = nested_number(fill_node, "thermal_gap").filter(|value| *value > 0.0);
+        thermal_bridge_width =
+            nested_number(fill_node, "thermal_bridge_width").filter(|value| *value > 0.0);
+        if let Some(mode) = nested_number(fill_node, "island_removal_mode") {
+            match mode as i64 {
+                0 => island_removal = IslandRemoval::Always,
+                1 => island_removal = IslandRemoval::Never,
+                2 => {
+                    let area_min = nested_number(fill_node, "island_area_min")
+                        .filter(|value| *value > 0.0)
+                        .unwrap_or(5.0);
+                    island_removal = IslandRemoval::BelowArea { area_min };
+                }
+                _ => warnings.note(format!("unknown zone island removal mode {mode}")),
+            }
+        }
+        let mut excluded = vec!["thermal_gap", "thermal_bridge_width", "island_removal_mode"];
+        if matches!(island_removal, IslandRemoval::BelowArea { .. }) {
+            excluded.push("island_area_min");
+        }
+        fill_preserved = fill_node
+            .iter()
+            .filter(|child| child.head().is_none_or(|head| !excluded.contains(&head)))
+            .filter_map(preserved_node)
+            .collect();
+    }
     let id = parse_uuid(node).unwrap_or_else(|| {
         let mut seed = String::from("kicad-zone");
         for layer in &zone_layers {
@@ -849,6 +918,7 @@ fn parse_zone(
             "keepout",
             "name",
             "priority",
+            "fill",
         ],
     );
     Ok(BoardZone {
@@ -860,7 +930,11 @@ fn parse_zone(
         keepout,
         name,
         priority,
+        thermal_gap,
+        thermal_bridge_width,
+        island_removal,
         preserved,
+        fill_preserved,
     })
 }
 
@@ -931,24 +1005,24 @@ fn parse_graphic(
         .unwrap_or_default();
     let fill = fill_mode(node).unwrap_or_default();
     let kind = match head {
-        "gr_line" => BoardGraphicKind::Line {
+        "gr_line" | "fp_line" => BoardGraphicKind::Line {
             start: parse_point(node, "start")?,
             end: parse_point(node, "end")?,
         },
-        "gr_rect" => BoardGraphicKind::Rectangle {
+        "gr_rect" | "fp_rect" => BoardGraphicKind::Rectangle {
             start: parse_point(node, "start")?,
             end: parse_point(node, "end")?,
         },
-        "gr_circle" => BoardGraphicKind::Circle {
+        "gr_circle" | "fp_circle" => BoardGraphicKind::Circle {
             center: parse_point(node, "center")?,
             end: parse_point(node, "end")?,
         },
-        "gr_arc" => BoardGraphicKind::Arc {
+        "gr_arc" | "fp_arc" => BoardGraphicKind::Arc {
             start: parse_point(node, "start")?,
             mid: parse_point(node, "mid")?,
             end: parse_point(node, "end")?,
         },
-        "gr_poly" => BoardGraphicKind::Polygon { points: parse_polygon(node)? },
+        "gr_poly" | "fp_poly" => BoardGraphicKind::Polygon { points: parse_polygon(node)? },
         "gr_text" => {
             let text = node
                 .items()
@@ -1007,6 +1081,7 @@ fn preserved_children(node: &SExpr, excluded: &[&str]) -> Vec<PreservedNode> {
 
 fn parse_footprint_node(
     node: &SExpr,
+    layers: &BTreeMap<String, u16>,
     nets: &mut NetTable,
     index: usize,
     warnings: &mut Warnings,
@@ -1041,10 +1116,32 @@ fn parse_footprint_node(
     });
 
     let mut preserved = Vec::new();
+    let mut graphics = Vec::new();
+    let mut reference_text = None;
+    let mut value_text = None;
     for child in node.items().unwrap_or_default() {
         match child.head() {
             Some("layer" | "at" | "pad" | "uuid") => {}
+            Some("fp_line" | "fp_rect" | "fp_circle" | "fp_arc" | "fp_poly") => {
+                graphics.push(parse_graphic(child, layers, warnings)?);
+            }
             Some(head) => {
+                if matches!(head, "property" | "fp_text") {
+                    let field = child
+                        .items()
+                        .and_then(|items| items.get(1))
+                        .and_then(SExpr::atom)
+                        .map(str::to_ascii_lowercase);
+                    if matches!(field.as_deref(), Some("reference" | "value"))
+                        && let Some(text) = parse_footprint_text(child, layers)
+                    {
+                        if field.as_deref() == Some("reference") {
+                            reference_text = Some(text);
+                        } else {
+                            value_text = Some(text);
+                        }
+                    }
+                }
                 if let Some(node) = preserved_node(child) {
                     preserved.push(node);
                     warnings.note(format!(
@@ -1072,8 +1169,40 @@ fn parse_footprint_node(
         layer,
         pad_positions: pads,
         outline,
+        graphics,
+        reference_text,
+        value_text,
         preserved,
     })
+}
+
+fn parse_footprint_text(node: &SExpr, layers: &BTreeMap<String, u16>) -> Option<FootprintText> {
+    let (position, rotation) = parse_at(node).ok()?;
+    let layer_name = node.child("layer")?.get(1)?.atom()?;
+    let layer = layers.get(layer_name).copied().or_else(|| canonical_layer_id(layer_name))?;
+    let hidden =
+        node.child("hide").is_some_and(|hide| hide.get(1).and_then(SExpr::atom) != Some("no"))
+            || node.child("effects").is_some_and(holds_hide_atom);
+    let size = node
+        .child("effects")
+        .and_then(|effects| nested_items(effects, "font"))
+        .and_then(|font| nested_items(font, "size"))
+        .and_then(|size| size.get(1))
+        .and_then(SExpr::atom)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.27);
+    Some(FootprintText { position, rotation, size, layer, hidden })
+}
+
+fn nested_items<'a>(items: &'a [SExpr], head: &str) -> Option<&'a [SExpr]> {
+    items.iter().find(|item| item.head() == Some(head))?.items()
+}
+
+fn holds_hide_atom(items: &[SExpr]) -> bool {
+    items
+        .iter()
+        .any(|item| item.atom() == Some("hide") || item.items().is_some_and(holds_hide_atom))
 }
 
 fn parse_pad(
@@ -1306,12 +1435,17 @@ impl Exporter {
             }
         }
         for graphic in &design.graphics {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                layer_names.entry(graphic.layer)
+            ensure_export_layer(&mut layers, &mut layer_names, graphic.layer);
+        }
+        for footprint in &design.footprints {
+            for graphic in &footprint.graphics {
+                ensure_export_layer(&mut layers, &mut layer_names, graphic.layer);
+            }
+            for text in [footprint.reference_text.as_ref(), footprint.value_text.as_ref()]
+                .into_iter()
+                .flatten()
             {
-                if let Some(name) = layers.get(&graphic.layer) {
-                    entry.insert(name.clone());
-                }
+                ensure_export_layer(&mut layers, &mut layer_names, text.layer);
             }
         }
 
@@ -1441,6 +1575,41 @@ impl Exporter {
                         "pad on '{}' has invalid geometry",
                         footprint.reference_designator
                     )));
+                }
+            }
+            for graphic in &footprint.graphics {
+                if !layer_names.contains_key(&graphic.layer) {
+                    return Err(ParseError::Unsupported(format!(
+                        "footprint graphic references undeclared layer {}",
+                        graphic.layer
+                    )));
+                }
+                if !graphic.width.is_finite() {
+                    return Err(ParseError::Unsupported(
+                        "footprint graphic width must be finite".to_string(),
+                    ));
+                }
+            }
+            for (field, text) in
+                [("Reference", &footprint.reference_text), ("Value", &footprint.value_text)]
+            {
+                if let Some(text) = text {
+                    if !layer_names.contains_key(&text.layer) {
+                        return Err(ParseError::Unsupported(format!(
+                            "footprint {field} text references undeclared layer {}",
+                            text.layer
+                        )));
+                    }
+                    if !text.position.x.is_finite()
+                        || !text.position.y.is_finite()
+                        || !text.rotation.is_finite()
+                        || !text.size.is_finite()
+                        || text.size <= 0.0
+                    {
+                        return Err(ParseError::Unsupported(format!(
+                            "footprint {field} text has invalid geometry"
+                        )));
+                    }
                 }
             }
         }
@@ -1707,6 +1876,11 @@ impl Exporter {
                     quote(silk)
                 );
             }
+            for graphic in &footprint.graphics {
+                if let Some(layer) = self.layer_names.get(&graphic.layer) {
+                    write_footprint_graphic(output, graphic, layer, 4);
+                }
+            }
             for (pad_index, pad) in footprint.pad_positions.iter().enumerate() {
                 let pad_number = if pad.number.is_empty() {
                     (pad_index + 1).to_string()
@@ -1917,6 +2091,34 @@ impl Exporter {
                 }
                 output.push_str(")\n");
             }
+            let has_fill_settings = zone.thermal_gap.is_some()
+                || zone.thermal_bridge_width.is_some()
+                || zone.island_removal != IslandRemoval::Never
+                || !zone.fill_preserved.is_empty();
+            if has_fill_settings {
+                output.push_str("    (fill yes");
+                if let Some(gap) = zone.thermal_gap {
+                    let _ = write!(output, " (thermal_gap {})", number(gap));
+                }
+                if let Some(width) = zone.thermal_bridge_width {
+                    let _ = write!(output, " (thermal_bridge_width {})", number(width));
+                }
+                match zone.island_removal {
+                    IslandRemoval::Always => output.push_str(" (island_removal_mode 0)"),
+                    IslandRemoval::Never => {}
+                    IslandRemoval::BelowArea { area_min } => {
+                        let _ = write!(
+                            output,
+                            " (island_removal_mode 2) (island_area_min {})",
+                            number(area_min)
+                        );
+                    }
+                }
+                for node in &zone.fill_preserved {
+                    write_node(output, &node.source, 6);
+                }
+                output.push_str(")\n");
+            }
             for node in &zone.preserved {
                 write_node(output, &node.source, 4);
             }
@@ -2101,6 +2303,75 @@ fn write_node_inline(output: &mut String, source: &str) {
     output.push_str(source);
 }
 
+fn write_footprint_graphic(
+    output: &mut String,
+    graphic: &BoardGraphic,
+    layer: &str,
+    indent: usize,
+) {
+    let head = match &graphic.kind {
+        BoardGraphicKind::Line { .. } => "fp_line",
+        BoardGraphicKind::Rectangle { .. } => "fp_rect",
+        BoardGraphicKind::Circle { .. } => "fp_circle",
+        BoardGraphicKind::Arc { .. } => "fp_arc",
+        BoardGraphicKind::Polygon { .. } => "fp_poly",
+        BoardGraphicKind::Text { .. } => return,
+    };
+    let pad = " ".repeat(indent);
+    let _ = write!(output, "{pad}({head}");
+    match &graphic.kind {
+        BoardGraphicKind::Line { start, end } | BoardGraphicKind::Rectangle { start, end } => {
+            let _ = write!(
+                output,
+                " (start {} {}) (end {} {})",
+                number(start.x),
+                number(start.y),
+                number(end.x),
+                number(end.y)
+            );
+        }
+        BoardGraphicKind::Circle { center, end } => {
+            let _ = write!(
+                output,
+                " (center {} {}) (end {} {})",
+                number(center.x),
+                number(center.y),
+                number(end.x),
+                number(end.y)
+            );
+        }
+        BoardGraphicKind::Arc { start, mid, end } => {
+            let _ = write!(
+                output,
+                " (start {} {}) (mid {} {}) (end {} {})",
+                number(start.x),
+                number(start.y),
+                number(mid.x),
+                number(mid.y),
+                number(end.x),
+                number(end.y)
+            );
+        }
+        BoardGraphicKind::Polygon { points } => {
+            output.push_str(" (pts");
+            for point in points {
+                let _ = write!(output, " (xy {} {})", number(point.x), number(point.y));
+            }
+            output.push(')');
+        }
+        BoardGraphicKind::Text { .. } => unreachable!(),
+    }
+    let _ = write!(output, " (stroke (width {}) (type solid))", number(graphic.width));
+    if !graphic.fill.is_empty() {
+        let _ = write!(output, " (fill {})", graphic.fill);
+    }
+    let _ = writeln!(output, " (layer {}) (uuid {})", quote(layer), quote(&graphic.id.to_string()));
+    for node in &graphic.preserved {
+        write_node(output, &node.source, indent + 2);
+    }
+    let _ = writeln!(output, "{pad})");
+}
+
 fn parse_at(node: &SExpr) -> Result<(Point, f64), ParseError> {
     let at = node
         .child("at")
@@ -2136,9 +2407,56 @@ fn resolve_layer(node: &SExpr, layers: &BTreeMap<String, u16>) -> Result<u16, Pa
         .and_then(|layer| layer.get(1))
         .and_then(SExpr::atom)
         .ok_or_else(|| ParseError::Syntax("object is missing its layer".to_string()))?;
-    layers.get(name).copied().ok_or_else(|| {
+    layers.get(name).copied().or_else(|| canonical_layer_id(name)).ok_or_else(|| {
         ParseError::Unsupported(format!("object references undeclared layer '{name}'"))
     })
+}
+
+fn canonical_layer_name(id: u16) -> Option<String> {
+    if (1..=30).contains(&id) {
+        return Some(format!("In{id}.Cu"));
+    }
+    let name = match id {
+        0 => "F.Cu",
+        31 => "B.Cu",
+        32 => "B.Adhes",
+        33 => "F.Adhes",
+        34 => "B.Paste",
+        35 => "F.Paste",
+        36 => "B.SilkS",
+        37 => "F.SilkS",
+        38 => "B.Mask",
+        39 => "F.Mask",
+        40 => "Dwgs.User",
+        41 => "Cmts.User",
+        42 => "Eco1.User",
+        43 => "Eco2.User",
+        44 => "Edge.Cuts",
+        45 => "Margin",
+        46 => "B.CrtYd",
+        47 => "F.CrtYd",
+        48 => "B.Fab",
+        49 => "F.Fab",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
+/// Add a layer referenced by a footprint graphic or text to the export maps.
+fn ensure_export_layer(
+    layers: &mut BTreeMap<u16, String>,
+    layer_names: &mut BTreeMap<u16, String>,
+    id: u16,
+) {
+    if layer_names.contains_key(&id) {
+        return;
+    }
+    if let Some(name) = layers.get(&id).cloned().or_else(|| canonical_layer_name(id)) {
+        if canonical_layer_id(&name) == Some(id) {
+            layers.entry(id).or_insert_with(|| name.clone());
+        }
+        layer_names.insert(id, name);
+    }
 }
 
 fn number_in_child(node: &SExpr, child: &str) -> Result<f64, ParseError> {
@@ -2254,7 +2572,7 @@ fn quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{load_pcb, parse_footprint, parse_pcb, save_pcb, write_footprint, write_pcb};
-    use pcb::{PcbDesign, PcbNet, Track};
+    use pcb::{IslandRemoval, PcbDesign, PcbNet, Track};
     use uuid::Uuid;
 
     const LEGACY_ROOT_UUID: &str = "33333333-3333-3333-3333-333333333333";
@@ -2394,6 +2712,35 @@ mod tests {
     }
 
     #[test]
+    fn zone_fill_thermal_island_and_unknown_fill_children_round_trip() {
+        let document = FIXTURE.replace(
+            "  (footprint",
+            "  (zone (net 1) (net_name \"GND\") (layer \"F.Cu\")\n    (fill yes (thermal_gap 0.75) (thermal_bridge_width 0.5) (island_removal_mode 2) (island_area_min 12.5) (keep_custom yes))\n    (polygon (pts (xy 2 2) (xy 18 2) (xy 18 18) (xy 2 18))))\n  (footprint",
+        );
+        let imported = parse_pcb(&document).expect("fixture imports");
+        let zone = &imported.design.zones[0];
+        assert_eq!(zone.thermal_gap, Some(0.75));
+        assert_eq!(zone.thermal_bridge_width, Some(0.5));
+        assert_eq!(zone.island_removal, IslandRemoval::BelowArea { area_min: 12.5 });
+        assert_eq!(zone.fill_preserved.len(), 1);
+        assert!(zone.fill_preserved[0].source.contains("keep_custom"));
+
+        let exported = write_pcb(&imported.design).expect("board exports");
+        assert!(exported.contains(
+            "(fill yes (thermal_gap 0.75) (thermal_bridge_width 0.5) (island_removal_mode 2) (island_area_min 12.5)"
+        ));
+        assert!(exported.contains("(keep_custom yes)"));
+        let restored = parse_pcb(&exported).expect("exported board reimports");
+        assert_eq!(restored.design.zones[0].thermal_gap, Some(0.75));
+        assert_eq!(restored.design.zones[0].thermal_bridge_width, Some(0.5));
+        assert_eq!(
+            restored.design.zones[0].island_removal,
+            IslandRemoval::BelowArea { area_min: 12.5 }
+        );
+        assert_eq!(restored.design.zones[0].fill_preserved.len(), 1);
+    }
+
+    #[test]
     fn write_then_parse_round_trips_supported_board() {
         let legacy = parse_pcb(FIXTURE).expect("legacy board imports");
         let repaired = write_pcb(&legacy.design).expect("legacy board rewrites");
@@ -2519,6 +2866,33 @@ mod tests {
     }
 
     #[test]
+    fn edge_cuts_arcs_are_sampled_into_the_outline_and_round_trip() {
+        const ROUNDED: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers
+    (0 "F.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (gr_line (start 2 0) (end 8 0) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+  (gr_arc (start 8 0) (mid 9 1) (end 8 2) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+  (gr_line (start 8 2) (end 2 2) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+  (gr_line (start 2 2) (end 2 0) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+)"#;
+        let imported = parse_pcb(ROUNDED).expect("rounded outline imports");
+        assert!(imported.design.outline.points.len() > 4);
+        assert!(imported.design.outline.is_closed());
+        assert!(imported.design.outline.points.iter().any(|point| point.x > 8.5));
+        assert!(!imported.warnings.iter().any(|warning| warning.contains("arc")));
+        assert!(
+            !imported.design.source.as_ref().expect("source").contains("gr_arc"),
+            "sampled arc should not also be preserved"
+        );
+
+        let document = write_pcb(&imported.design).expect("rounded outline exports");
+        let restored = parse_pcb(&document).expect("exported rounded outline reimports");
+        assert_eq!(restored.design.outline.points, imported.design.outline.points);
+    }
+
+    #[test]
     fn file_helpers_round_trip_and_create_parent_directories() {
         let directory =
             std::env::temp_dir().join(format!("kaicad-kicad-pcb-test-{}", Uuid::new_v4()));
@@ -2590,7 +2964,14 @@ mod tests {
         assert_eq!(imported.footprint.layer, "F.Cu");
         assert_eq!(imported.footprint.pad_positions[0].shape, "roundrect");
         assert_eq!(imported.footprint.pad_positions[1].kind, "thru_hole");
-        assert!(imported.footprint.preserved.iter().any(|node| node.head == "fp_line"));
+        assert!(
+            imported
+                .footprint
+                .graphics
+                .iter()
+                .any(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Line { .. }))
+        );
+        assert!(!imported.footprint.preserved.iter().any(|node| node.head == "fp_line"));
 
         let document = write_footprint(&imported.footprint).expect("footprint writes");
         assert!(document.starts_with("(footprint \"R_0603\""));
@@ -2659,7 +3040,12 @@ mod tests {
         assert!(!document.contains("REF**"));
         let restored = parse_footprint(&document).expect("footprint reparses").footprint;
         assert_eq!(restored.reference_designator, "R7");
-        assert!(restored.preserved.iter().any(|node| node.head == "fp_line"));
+        assert!(
+            restored
+                .graphics
+                .iter()
+                .any(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Line { .. }))
+        );
 
         let board_source = format!(
             "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers\n    (0 \"F.Cu\" signal)\n    (31 \"B.Cu\" signal)\n    (37 \"F.SilkS\" user)\n  )\n  {MOD}\n)"
@@ -2674,7 +3060,12 @@ mod tests {
         assert!(!document.contains("REF**"));
         let restored = parse_pcb(&document).expect("board reparses").design;
         assert_eq!(restored.footprints[0].reference_designator, "R8");
-        assert!(restored.footprints[0].preserved.iter().any(|node| node.head == "fp_line"));
+        assert!(
+            restored.footprints[0]
+                .graphics
+                .iter()
+                .any(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Line { .. }))
+        );
     }
 
     #[test]
@@ -2719,5 +3110,41 @@ mod tests {
         assert!(!document.contains("\"10k\""), "{document}");
         let restored = parse_pcb(&document).expect("board reparses").design;
         assert_eq!(restored.footprints[0].value, "33k");
+    }
+
+    #[test]
+    fn footprint_graphics_and_field_text_round_trip() {
+        const MOD: &str = r#"(footprint "R_0603" (version 20240108) (generator pcbnew)
+          (layer "F.Cu")
+          (property "Reference" "R1" (at 0 -2 90) (layer "F.SilkS") (effects (font (size 1.5 1.5))))
+          (property "Value" "10k" (at 0 2 0) (layer "F.Fab") (effects (font (size 1.27 1.27)) hide))
+          (fp_line (start -1 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+          (fp_circle (center 0 0) (end 0.5 0) (stroke (width 0.15) (type solid)) (layer "F.SilkS"))
+          (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))
+        )"#;
+        let footprint = parse_footprint(MOD).expect("footprint parses").footprint;
+        assert_eq!(footprint.graphics.len(), 2);
+        assert!(footprint.preserved.iter().all(|node| !node.head.starts_with("fp_")));
+        let reference = footprint.reference_text.as_ref().expect("reference text");
+        assert_eq!(reference.position, core::Point::new(0.0, -2.0));
+        assert_eq!(reference.rotation, 90.0);
+        assert_eq!(reference.size, 1.5);
+        assert_eq!(reference.layer, 37);
+        assert!(!reference.hidden);
+        let value = footprint.value_text.as_ref().expect("value text");
+        assert_eq!(value.layer, 49);
+        assert!(value.hidden);
+
+        let document = write_footprint(&footprint).expect("footprint writes");
+        assert_eq!(document.matches("(fp_line").count(), 1, "{document}");
+        assert_eq!(document.matches("(fp_circle").count(), 1, "{document}");
+        assert!(
+            document.contains("(property \"Reference\" \"R1\" (at 0 -2 90) (layer \"F.SilkS\")"),
+            "{document}"
+        );
+        let restored = parse_footprint(&document).expect("footprint reparses").footprint;
+        assert_eq!(restored.graphics.len(), 2);
+        assert_eq!(restored.reference_text, footprint.reference_text);
+        assert_eq!(restored.value_text, footprint.value_text);
     }
 }

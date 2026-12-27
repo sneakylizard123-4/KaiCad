@@ -17,7 +17,7 @@ KaiCad?** It is a source-inventory companion to the
 - **KaiCad reference:** current workspace on 2026-12-20: `crates/core`,
   `gui`, `schematic`, `pcb`, `renderer`, `kicad-parser`, `kai-cad`, `plugin`,
   `store`, `ai`, `collab`, current tests and documentation. Verified baseline:
-  **645 passing workspace tests**.
+  **702 passing workspace tests**.
 - **Method:** walked the KiCad top-level application and `common/` source trees,
   counted source/dialog/CLI command units, inspected key source files where
   behavior mattered, and checked each area against KaiCad code, tests and docs.
@@ -35,11 +35,11 @@ KaiCad?** It is a source-inventory companion to the
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic opening, dirty prompts, native file dialogs, schematic autosave/backup, per-project display settings | Templates/import, jobsets, local history, update manager, PCM, general project settings, diff/merge |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, menus/panels | Full library manager/editor, full class-assignment inspector and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and text boxes/tables/images, lasso/pin selection, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, menus/panels | Full library manager/editor, full class-assignment inspector and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and text boxes/tables/images, lasso/pin selection, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
-| CvPcb footprint assignment | `cvpcb/` (20 cpp) | **Missing** | Entire symbol-to-footprint association application and auto-association/equ files |
+| CvPcb footprint assignment | `cvpcb/` (20 cpp) | **Partial:** in-editor Footprint Chooser from the Symbol Properties General tab backed by project/user/installed KiCad footprint tables (search, pin-count and `ki_fp_filters` filters, metadata/multi-layer preview, atomic field assignment) | Standalone CvPcb application, batch Assign Footprints workflow, auto-association/equ files, footprint library editor and forward annotation |
 | Gerber viewer | `gerbview/` (55 cpp) | **Missing** | Entire Gerber/Excellon viewer, X2 attributes, layer mapping, diff/export-to-PCB |
 | 3D viewer | `3d-viewer/` (116 cpp), `plugins/` 3D loaders | **Partial:** basic software 3D extrusion preview | STEP/VRML/IDF/X3D cache/import, model viewer, raytracing/PBR/OpenGL, navlib/spacemouse, lighting/display controls, image export |
 | Drawing sheet editor | `pagelayout_editor/` (28 cpp), `common/drawing_sheet` | **Missing** | `.kicad_wks` parser/editor, custom worksheet editing/applying to plots |
@@ -79,8 +79,13 @@ implemented foundations:
   no-connect toggling, component geometry hit testing, Shift/Ctrl and rectangle
   multi-selection, Select All/Unselect, Cut/Copy/Paste/Duplicate with fresh
   UUIDs, pointer drag-to-move, arrow nudge, rotate/mirror, deletion, atomic
-  Reference/Value/Footprint/custom-field editing, field style/position/
-  visibility controls, reference annotation, Find select-and-center, find/
+  Reference/Value/Footprint/custom-field editing, the KiCad-style tabbed E Symbol
+  Properties dialog with a Footprint book-button chooser backed by
+  project/user/installed KiCad `fp-lib-table` libraries (search, pin-count and
+  `ki_fp_filters` filters, pad preview), schematic color themes (KiCad
+  Default/Classic, read-only installed KiCad theme JSON and editable KaiCad
+  theme files), field style/position/visibility controls, reference annotation,
+  Find select-and-center, find/
   replace, Symbol Fields Table, zoom-to-selection, parsed Reference/Value
   placement with rotation/justify/font size/zoom scaling and symbol-transform
   effects, eight source-aligned schematic menus, project `sym-lib-table`
@@ -122,9 +127,13 @@ Unported workflows include:
 
 - **Symbol capture:** KaiCad has a project `sym-lib-table`/local `.kicad_sym`
   chooser with search, power filtering, unit/body-style selection, deterministic
-  references, embedded `lib_symbols` and repeatable placement. Unported:
+  references, embedded `lib_symbols` and repeatable placement; the Symbol
+  Properties General-tab Footprint row also opens an in-editor Footprint
+  Chooser backed by project/user/installed KiCad footprint tables (see the
+  CvPcb row above). Unported:
   global/system library discovery, library manager UI, symbol sync/update/
-  change/rescue/remap, validation and footprint-association workflows
+  change/rescue/remap, validation and the standalone batch footprint-association
+  workflows
   (`picksymbol.cpp`, `symbol_chooser_frame.cpp`,
   `symbol_library_manager.cpp`, `symbol_checker.cpp`, `project_rescue.cpp`,
   `import_local_symbol_libs.cpp`, `link_imported_footprints.cpp`).
@@ -147,15 +156,23 @@ Unported workflows include:
   types, unconnected-pin markers, text variables and hyperlinks. Source: `sch_bus_entry.cpp`, `sch_netchain.cpp`,
   `sch_rule_area.cpp`, `variant_symbol_utils.cpp`, and the Search/Net Navigator
   and bus/netclass dialogs.
-- **Drawing and annotation:** KaiCad edits field visibility/font size/angle/
-  X/Y position, Symbol Fields Table Value/Footprint values, selected label names
-  and literal find/replace-all. Unported: lines, polylines, rectangles,
-  circles, ellipses, arcs, Bezier curves, text/text boxes, tables, bitmap
-  images, groups, align/distribute, arrays, lock/override, general
-  wire/label/shape property dialogs, general text/graphics bulk editing, field
-  autoplacement, multi-object property editing, full Find & Replace (find
-  next/previous, hidden/metadata search, wildcard/regex, cross-sheet search) and
-  custom Symbol Fields Table columns (`sch_find_replace_tool.cpp`,
+- **Drawing and annotation:** KaiCad edits field visibility with Show
+  checkboxes in Properties, and edits field value, visibility, H/V alignment,
+  custom-field add/reorder/remove, unit/body style, angle, mirror,
+  pin-number/name visibility and exclusion attributes in the KiCad-style E
+  Symbol Properties dialog with General, Pin Functions and Embedded Files tabs;
+  it also edits font size/angle/X/Y position, Symbol Fields Table
+  Value/Footprint values, selected label names and literal find/replace-all;
+  sheet lines, polylines, rectangles, circles, arcs and text exist. Unported:
+  dialog Show Name/Italic/Bold font-style flags, renaming existing custom fields
+  in the dialog, pin-function assignment editing, embedded-file management,
+  Edit Symbol/Edit Library Symbol/Simulation Model actions, ellipses, Bezier
+  curves, text boxes, tables, bitmap images, groups, align/distribute, arrays,
+  lock/override, general wire/label/shape property dialogs, general
+  text/graphics bulk editing, field autoplacement, multi-object property
+  editing, full Find & Replace (find next/previous, hidden/metadata search,
+  wildcard/regex, cross-sheet search) and custom Symbol Fields Table columns
+  (`sch_find_replace_tool.cpp`,
   `fields_grid_table.cpp`, `autoplace_fields.cpp`, `sch_table.cpp`,
   `sch_shape.cpp`, `sch_textbox.cpp`, `sch_bitmap.cpp`,
   `dialog_global_edit_text_and_graphics`, etc.).
@@ -164,10 +181,13 @@ Unported workflows include:
   Navigator highlights nets and the ERC window reports 29 rules with markers
   and go-to-sheet links; bus aliases, unfolding and bus-member net synthesis
   cover bus connectivity across sheet scopes. Connected pointer/`G` drag pulls
-  attached wire ends and markers, wire start/end points edit in Properties, and
-  automatic junctions normalize after edits. Unported: wire segment/vertex
-  drag, split and dogleg editing, T-interior junction reshaping, drag-net
-  collision handling, full KiCad net-name priority and sheet-pin/global-label
+  attached wire ends and markers, selected wire vertices drag with live preview
+  and move attached endpoints, markers and junctions on commit, wire start/end
+  points edit in Properties, Split Wire Here creates two same-style pieces,
+  45° Dogleg Here adds a 45-degree plus orthogonal elbow, and automatic
+  junctions normalize after edits, and whole wire segments drag with live
+  preview while moving attached wire ends and markers. Unported: T-interior junction reshaping, multi-bend dogleg routing, drag-net collision
+  handling, full KiCad net-name priority and sheet-pin/global-label
   connectivity beyond the modeled subset.
 - **Reusable design:** schematic design blocks (`sch_design_block_utils.cpp`),
   design variants, library-table configuration/import, and Managed Design

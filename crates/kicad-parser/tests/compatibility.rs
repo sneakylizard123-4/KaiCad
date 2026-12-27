@@ -102,9 +102,11 @@ fn board_corpus_round_trip_keeps_zones_arcs_graphics_and_models() {
             .any(|graphic| { matches!(graphic.kind, pcb::BoardGraphicKind::Text { .. }) }),
         "missing typed board text"
     );
+    assert_eq!(imported.design.outline.points.len(), 4);
     assert!(
-        imported.design.source.as_ref().expect("source metadata").contains("gr_arc"),
-        "missing preserved Edge.Cuts arc"
+        imported.warnings.iter().any(|warning| warning.contains("additional Edge.Cuts")),
+        "standalone Edge.Cuts arc should be reported as an additional loop: {:?}",
+        imported.warnings
     );
     assert!(
         imported.design.footprints[0].preserved.iter().any(|node| node.head == "model"),
@@ -113,7 +115,7 @@ fn board_corpus_round_trip_keeps_zones_arcs_graphics_and_models() {
 
     let document = write_pcb(&imported.design).expect("PCB exports");
     assert!(document.contains("(zone "));
-    assert!(document.contains("(gr_arc "));
+    assert!(!document.contains("(gr_arc "));
     assert!(document.contains("(model "));
     assert!(document.contains("(at 10 10 90)"));
 
@@ -157,7 +159,16 @@ fn footprint_corpus_round_trip_keeps_graphics_text_and_pad_shapes() {
         .expect("footprint fixture imports");
     assert_eq!(imported.footprint.pad_positions.len(), 2);
     assert_eq!(imported.footprint.pad_positions[0].shape, "roundrect");
-    assert!(imported.footprint.preserved.iter().any(|node| node.head == "fp_line"));
+    assert!(
+        imported
+            .footprint
+            .graphics
+            .iter()
+            .any(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Line { .. })),
+        "fp_line should be a modeled footprint graphic"
+    );
+    assert!(!imported.footprint.preserved.iter().any(|node| node.head == "fp_line"));
+    assert!(imported.footprint.reference_text.is_some(), "reference text placement");
     assert!(imported.footprint.preserved.iter().any(|node| node.head == "model"));
 
     let document = write_footprint(&imported.footprint).expect("footprint exports");
@@ -169,6 +180,8 @@ fn footprint_corpus_round_trip_keeps_graphics_text_and_pad_shapes() {
     let restored = parse_footprint(&document).expect("exported footprint reimports");
     assert_eq!(restored.footprint.pad_positions.len(), 2);
     assert_eq!(restored.footprint.reference_designator, "REF**");
+    assert_eq!(restored.footprint.graphics.len(), imported.footprint.graphics.len());
+    assert_eq!(restored.footprint.reference_text, imported.footprint.reference_text);
 }
 #[test]
 fn project_json_round_trip_keeps_unknown_settings() {

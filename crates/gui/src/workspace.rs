@@ -71,11 +71,14 @@ impl LayerVisibility {
     ///
     /// `available` supplies the complete ordered layer list. When no layer is
     /// hidden this returns an empty vector, preserving the renderer fast path.
+    /// When every available layer is hidden, the result contains `u16::MAX`,
+    /// an id no board layer uses, so no layer is drawn instead of all layers.
     pub fn visible_layers(&self, available: impl IntoIterator<Item = u16>) -> Vec<u16> {
         if self.hidden.is_empty() {
             return Vec::new();
         }
-        available.into_iter().filter(|id| self.is_visible(*id)).collect()
+        let visible: Vec<u16> = available.into_iter().filter(|id| self.is_visible(*id)).collect();
+        if visible.is_empty() { vec![u16::MAX] } else { visible }
     }
 }
 
@@ -274,6 +277,17 @@ mod tests {
         assert_eq!(visibility.visible_layers([0, 1]), vec![1]);
         assert!(visibility.toggle(0));
         assert!(visibility.visible_layers([0, 1]).is_empty());
+    }
+
+    #[test]
+    fn hiding_every_layer_does_not_show_all_layers_again() {
+        let mut visibility = LayerVisibility::all_visible();
+        visibility.toggle(0);
+        visibility.toggle(1);
+        let visible = visibility.visible_layers([0, 1]);
+        assert!(!visible.is_empty());
+        assert!(!visible.contains(&0));
+        assert!(!visible.contains(&1));
     }
 
     #[test]

@@ -11,14 +11,16 @@ use std::fmt;
 use std::collections::HashSet;
 
 use core::Point;
-use pcb::edit::{FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
+use pcb::board::{BoardGraphic, BoardGraphicKind, BoardZone, ZoneKeepout};
+use pcb::constraints::{CustomRule, DifferentialPair, NetClass};
+use pcb::edit::{FootprintUpdate, GraphicUpdate, PadUpdate, TrackUpdate, ViaUpdate, ZoneUpdate};
 use pcb::footprint::Footprint;
 use pcb::geometry::{self, Bounds, bounds_center, bounds_inside_rect, bounds_union};
 use pcb::routing::{
     RouteCornerStyle, RouteError, RouteRequest, RouteResult, RouterConfig, delete_and_reroute,
     route_multilayer,
 };
-use pcb::{PcbDesign, Track, Via, run_drc};
+use pcb::{DrcRules, PcbDesign, PourConfig, Track, Via, fill_zones, run_drc};
 use uuid::Uuid;
 
 /// Distance within which a click snaps to a pad centre, in millimetres.
@@ -38,6 +40,10 @@ pub enum BoardSelection {
     Track(Uuid),
     /// Via id.
     Via(Uuid),
+    /// Board graphic id.
+    Graphic(Uuid),
+    /// Copper zone or rule-area id.
+    Zone(Uuid),
 }
 
 impl BoardSelection {
@@ -47,6 +53,65 @@ impl BoardSelection {
             Self::Footprint(_) => "footprint",
             Self::Track(_) => "track",
             Self::Via(_) => "via",
+            Self::Graphic(_) => "graphic",
+            Self::Zone(_) => "zone",
+        }
+    }
+}
+
+/// Shape or zone tool that collects board clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardDrawTool {
+    /// Copper zone polygon.
+    Zone,
+    /// Keepout rule-area polygon.
+    Keepout,
+    /// Straight board line.
+    Line,
+    /// Axis-aligned board rectangle.
+    Rectangle,
+    /// Board circle.
+    Circle,
+    /// Board arc through three points.
+    Arc,
+    /// Closed board polygon graphic.
+    Polygon,
+    /// Board text anchor.
+    Text,
+}
+
+impl BoardDrawTool {
+    /// Short tool name for notices and status messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zone => "zone",
+            Self::Keepout => "keepout",
+            Self::Line => "line",
+            Self::Rectangle => "rectangle",
+            Self::Circle => "circle",
+            Self::Arc => "arc",
+            Self::Polygon => "polygon",
+            Self::Text => "text",
+        }
+    }
+
+    /// Whether the tool collects a free polygon finished with Enter.
+    pub fn is_polygon(self) -> bool {
+        matches!(self, Self::Zone | Self::Keepout | Self::Polygon)
+    }
+
+    /// Whether the tool creates a zone or rule area instead of a graphic.
+    pub fn is_zone(self) -> bool {
+        matches!(self, Self::Zone | Self::Keepout)
+    }
+
+    /// Number of clicks used by point-pair, arc and text tools; zero for polygons.
+    pub fn click_count(self) -> usize {
+        match self {
+            Self::Line | Self::Rectangle | Self::Circle => 2,
+            Self::Text => 1,
+            Self::Arc => 3,
+            Self::Zone | Self::Keepout | Self::Polygon => 0,
         }
     }
 }
@@ -72,6 +137,12 @@ pub enum SelectionEditError {
     BoardEdit(pcb::BoardEditError),
     /// The edit would introduce new DRC findings.
     DrcRejected { violations: usize },
+    /// The active draw tool needs more points before it can finish.
+    IncompleteShape,
+    /// A zone pour failed.
+    Pour(pcb::PourError),
+    /// A net class, custom rule, differential pair or rule limit was rejected.
+    Constraint(pcb::ConstraintError),
 }
 
 impl fmt::Display for SelectionEditError {
@@ -95,11 +166,22 @@ impl fmt::Display for SelectionEditError {
                     "the edit was rejected because it introduces {violations} DRC violation(s)"
                 )
             }
+            Self::IncompleteShape => {
+                write!(formatter, "the shape needs more points before it can finish")
+            }
+            Self::Pour(error) => write!(formatter, "zone pour failed: {error}"),
+            Self::Constraint(error) => write!(formatter, "{error}"),
         }
     }
 }
 
 impl std::error::Error for SelectionEditError {}
+
+impl From<pcb::BoardEditError> for SelectionEditError {
+    fn from(error: pcb::BoardEditError) -> Self {
+        Self::BoardEdit(error)
+    }
+}
 
 /// What a viewport click did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,11 +347,13 @@ pub struct BoardSelectionFilter {
     pub footprints: bool,
     pub tracks: bool,
     pub vias: bool,
+    pub graphics: bool,
+    pub zones: bool,
 }
 
 impl Default for BoardSelectionFilter {
     fn default() -> Self {
-        Self { footprints: true, tracks: true, vias: true }
+        Self { footprints: true, tracks: true, vias: true, graphics: true, zones: true }
     }
 }
 
@@ -280,6 +364,8 @@ impl BoardSelectionFilter {
             BoardSelection::Footprint(_) => self.footprints,
             BoardSelection::Track(_) => self.tracks,
             BoardSelection::Via(_) => self.vias,
+            BoardSelection::Graphic(_) => self.graphics,
+            BoardSelection::Zone(_) => self.zones,
         }
     }
 }
@@ -308,17 +394,27 @@ pub struct BoardClipboard {
     footprints: Vec<Footprint>,
     tracks: Vec<Track>,
     vias: Vec<Via>,
+    graphics: Vec<BoardGraphic>,
+    zones: Vec<BoardZone>,
 }
 
 impl BoardClipboard {
     /// True when no objects are stored.
     pub fn is_empty(&self) -> bool {
-        self.footprints.is_empty() && self.tracks.is_empty() && self.vias.is_empty()
+        self.footprints.is_empty()
+            && self.tracks.is_empty()
+            && self.vias.is_empty()
+            && self.graphics.is_empty()
+            && self.zones.is_empty()
     }
 
     /// Number of stored objects.
     pub fn len(&self) -> usize {
-        self.footprints.len() + self.tracks.len() + self.vias.len()
+        self.footprints.len()
+            + self.tracks.len()
+            + self.vias.len()
+            + self.graphics.len()
+            + self.zones.len()
     }
 }
 
@@ -360,6 +456,8 @@ pub struct TrackEditor {
     drag: Option<BoardDrag>,
     live_route: Option<LiveRoute>,
     clipboard: BoardClipboard,
+    draw_tool: Option<BoardDrawTool>,
+    draw_points: Vec<Point>,
     undo_stack: Vec<PcbDesign>,
     redo_stack: Vec<PcbDesign>,
 }
@@ -385,6 +483,8 @@ impl TrackEditor {
             drag: None,
             live_route: None,
             clipboard: BoardClipboard::default(),
+            draw_tool: None,
+            draw_points: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -402,6 +502,7 @@ impl TrackEditor {
         self.selections.clear();
         self.drag = None;
         self.live_route = None;
+        self.draw_points.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -838,6 +939,7 @@ impl TrackEditor {
         self.pending_start = None;
         self.live_route = None;
         self.drag = None;
+        self.draw_points.clear();
         let current = std::mem::replace(design, previous);
         self.redo_stack.push(current);
         self.prune_selection(design);
@@ -852,6 +954,7 @@ impl TrackEditor {
         self.pending_start = None;
         self.live_route = None;
         self.drag = None;
+        self.draw_points.clear();
         let current = std::mem::replace(design, next);
         push_bounded(&mut self.undo_stack, current);
         self.prune_selection(design);
@@ -932,6 +1035,21 @@ impl TrackEditor {
                 .find(|track| geometry::track_hit(track, &point, tolerance))
         {
             return Some(BoardSelection::Track(track.id));
+        }
+        if self.selection_filter.graphics
+            && let Some(graphic) = design
+                .graphics
+                .iter()
+                .rev()
+                .find(|graphic| geometry::board_graphic_hit(graphic, &point, tolerance))
+        {
+            return Some(BoardSelection::Graphic(graphic.id));
+        }
+        if self.selection_filter.zones
+            && let Some(zone) =
+                design.zones.iter().rev().find(|zone| geometry::zone_hit(zone, &point, tolerance))
+        {
+            return Some(BoardSelection::Zone(zone.id));
         }
         None
     }
@@ -1030,6 +1148,24 @@ impl TrackEditor {
                 }
             }
         }
+        if self.selection_filter.graphics {
+            for graphic in &design.graphics {
+                if let Some(bounds) = geometry::board_graphic_bounds(graphic)
+                    && bounds_inside_rect(bounds, first, second)
+                {
+                    selected.push(BoardSelection::Graphic(graphic.id));
+                }
+            }
+        }
+        if self.selection_filter.zones {
+            for zone in &design.zones {
+                if let Some(bounds) = geometry::zone_bounds(zone)
+                    && bounds_inside_rect(bounds, first, second)
+                {
+                    selected.push(BoardSelection::Zone(zone.id));
+                }
+            }
+        }
         selected
     }
 
@@ -1047,6 +1183,13 @@ impl TrackEditor {
         }
         if self.selection_filter.vias {
             self.selections.extend(design.vias.iter().map(|via| BoardSelection::Via(via.id)));
+        }
+        if self.selection_filter.graphics {
+            self.selections
+                .extend(design.graphics.iter().map(|graphic| BoardSelection::Graphic(graphic.id)));
+        }
+        if self.selection_filter.zones {
+            self.selections.extend(design.zones.iter().map(|zone| BoardSelection::Zone(zone.id)));
         }
         self.selections.len()
     }
@@ -1070,6 +1213,15 @@ impl TrackEditor {
                     .iter()
                     .filter(|via| via.net_id == Some(net_id))
                     .map(|via| BoardSelection::Via(via.id)),
+            );
+        }
+        if self.selection_filter.zones {
+            self.selections.extend(
+                design
+                    .zones
+                    .iter()
+                    .filter(|zone| zone.net_id == Some(net_id))
+                    .map(|zone| BoardSelection::Zone(zone.id)),
             );
         }
         self.selections.len()
@@ -1271,6 +1423,18 @@ impl TrackEditor {
                         design.vias.remove(position);
                     }
                 }
+                BoardSelection::Graphic(id) => {
+                    if let Some(position) =
+                        design.graphics.iter().position(|graphic| graphic.id == id)
+                    {
+                        design.graphics.remove(position);
+                    }
+                }
+                BoardSelection::Zone(id) => {
+                    if let Some(position) = design.zones.iter().position(|zone| zone.id == id) {
+                        design.zones.remove(position);
+                    }
+                }
             }
         }
         self.record_edit(before);
@@ -1334,6 +1498,257 @@ impl TrackEditor {
         let mut candidate = design.clone();
         candidate.update_via(id, &update).map_err(SelectionEditError::BoardEdit)?;
         self.apply_candidate(design, candidate)
+    }
+
+    /// Active board drawing tool, if any.
+    pub fn draw_tool(&self) -> Option<BoardDrawTool> {
+        self.draw_tool
+    }
+
+    /// Points already clicked with the active drawing tool.
+    pub fn draw_points(&self) -> &[Point] {
+        &self.draw_points
+    }
+
+    /// Choose the active drawing tool, or `None` to leave drawing mode.
+    ///
+    /// Changing the tool clears unfinished points. Pending routes, drags and
+    /// footprint placements are cancelled so only one tool is active.
+    pub fn set_draw_tool(&mut self, tool: Option<BoardDrawTool>) {
+        if self.draw_tool != tool {
+            self.draw_points.clear();
+        }
+        self.draw_tool = tool;
+        self.pending_start = None;
+        self.live_route = None;
+        self.drag = None;
+    }
+
+    /// Discard unfinished points but keep the active drawing tool.
+    pub fn cancel_draw(&mut self) {
+        self.draw_points.clear();
+    }
+
+    /// Handle one drawing-tool click at `point` in board millimetres.
+    ///
+    /// Polygon tools add a point and return `None`. Point-pair, arc and text
+    /// tools commit their graphic as one undoable edit and return its
+    /// selection. The board is unchanged until a shape finishes.
+    pub fn draw_click(
+        &mut self,
+        design: &mut PcbDesign,
+        point: Point,
+    ) -> Result<Option<BoardSelection>, SelectionEditError> {
+        let Some(tool) = self.draw_tool else {
+            return Err(SelectionEditError::IncompleteShape);
+        };
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(SelectionEditError::InvalidDelta);
+        }
+        match tool {
+            BoardDrawTool::Zone | BoardDrawTool::Keepout | BoardDrawTool::Polygon => {
+                if self.draw_points.last().is_none_or(|last| last.distance_to(&point) > 1e-9) {
+                    self.draw_points.push(point);
+                }
+                Ok(None)
+            }
+            BoardDrawTool::Text => {
+                self.draw_points.clear();
+                self.commit_graphic(
+                    design,
+                    BoardGraphicKind::Text {
+                        text: "TEXT".to_string(),
+                        position: point,
+                        rotation: 0.0,
+                    },
+                )
+                .map(Some)
+            }
+            BoardDrawTool::Line | BoardDrawTool::Rectangle | BoardDrawTool::Circle => {
+                if self.draw_points.is_empty() {
+                    self.draw_points.push(point);
+                    return Ok(None);
+                }
+                let first = self.draw_points.remove(0);
+                self.draw_points.clear();
+                let kind = match tool {
+                    BoardDrawTool::Line => BoardGraphicKind::Line { start: first, end: point },
+                    BoardDrawTool::Rectangle => {
+                        BoardGraphicKind::Rectangle { start: first, end: point }
+                    }
+                    BoardDrawTool::Circle => BoardGraphicKind::Circle { center: first, end: point },
+                    _ => unreachable!(),
+                };
+                self.commit_graphic(design, kind).map(Some)
+            }
+            BoardDrawTool::Arc => {
+                if self.draw_points.len() < 2 {
+                    self.draw_points.push(point);
+                    return Ok(None);
+                }
+                let start = self.draw_points[0];
+                let mid = self.draw_points[1];
+                self.draw_points.clear();
+                self.commit_graphic(design, BoardGraphicKind::Arc { start, mid, end: point })
+                    .map(Some)
+            }
+        }
+    }
+
+    /// Finish the active polygon or zone tool with its collected points.
+    ///
+    /// At least three points are required. The new zone or graphic becomes the
+    /// selection and is one undoable, DRC-preflighted edit.
+    pub fn finish_draw(
+        &mut self,
+        design: &mut PcbDesign,
+    ) -> Result<BoardSelection, SelectionEditError> {
+        let Some(tool) = self.draw_tool else {
+            return Err(SelectionEditError::IncompleteShape);
+        };
+        if !tool.is_polygon() || self.draw_points.len() < 3 {
+            return Err(SelectionEditError::IncompleteShape);
+        }
+        let points = self.draw_points.clone();
+        let selection = if tool.is_zone() {
+            let mut candidate = design.clone();
+            let layers = if tool == BoardDrawTool::Keepout {
+                let copper = candidate.copper_layer_ids();
+                if copper.is_empty() {
+                    candidate.layers.iter().map(|layer| layer.id).collect()
+                } else {
+                    copper
+                }
+            } else {
+                vec![self.layer]
+            };
+            let net_id = if tool == BoardDrawTool::Zone
+                && !self.net_id.is_nil()
+                && candidate.nets.iter().any(|net| net.id == self.net_id)
+            {
+                Some(self.net_id)
+            } else {
+                None
+            };
+            let zone = BoardZone {
+                net_id,
+                layers,
+                polygons: vec![points],
+                keepout: (tool == BoardDrawTool::Keepout).then_some(ZoneKeepout {
+                    tracks: true,
+                    vias: true,
+                    pads: true,
+                    copper_pour: true,
+                    footprints: false,
+                }),
+                ..BoardZone::default()
+            };
+            let id = candidate.add_zone(zone).map_err(SelectionEditError::BoardEdit)?;
+            self.apply_candidate(design, candidate)?;
+            BoardSelection::Zone(id)
+        } else {
+            self.commit_graphic(design, BoardGraphicKind::Polygon { points })?
+        };
+        self.draw_points.clear();
+        self.selections = vec![selection];
+        Ok(selection)
+    }
+
+    fn commit_graphic(
+        &mut self,
+        design: &mut PcbDesign,
+        kind: BoardGraphicKind,
+    ) -> Result<BoardSelection, SelectionEditError> {
+        let layer = default_graphic_layer(design);
+        let graphic = BoardGraphic {
+            kind,
+            layer,
+            width: 0.15,
+            fill: String::new(),
+            ..BoardGraphic::default()
+        };
+        let mut candidate = design.clone();
+        let id = candidate.add_graphic(graphic).map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)?;
+        let selection = BoardSelection::Graphic(id);
+        self.selections = vec![selection];
+        Ok(selection)
+    }
+
+    /// Repour every copper zone and replace its fills as one undoable edit.
+    ///
+    /// Returns the number of filled zones, or zero when the fills did not
+    /// change. Clearance evidence comes from the DRC preflight, so a pour that
+    /// adds new violations is rejected.
+    pub fn pour_zones(&mut self, design: &mut PcbDesign) -> Result<usize, SelectionEditError> {
+        let mut candidate = design.clone();
+        let count =
+            fill_zones(&mut candidate, PourConfig::default()).map_err(SelectionEditError::Pour)?;
+        if candidate == *design {
+            return Ok(0);
+        }
+        self.apply_candidate(design, candidate)?;
+        Ok(count)
+    }
+
+    /// Update a zone or rule area with validated semantic edits.
+    pub fn update_zone_properties(
+        &mut self,
+        design: &mut PcbDesign,
+        id: Uuid,
+        update: ZoneUpdate,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_zone(id, &update).map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Update a board graphic with validated semantic edits.
+    pub fn update_graphic_properties(
+        &mut self,
+        design: &mut PcbDesign,
+        id: Uuid,
+        update: GraphicUpdate,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_graphic(id, &update).map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Replace the board outline with one validated simple polygon.
+    pub fn update_outline(
+        &mut self,
+        design: &mut PcbDesign,
+        points: &[Point],
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_outline(points).map_err(SelectionEditError::BoardEdit)?;
+        self.apply_candidate(design, candidate)
+    }
+
+    /// Replace global DRC rules, net classes, custom rules and differential pairs.
+    ///
+    /// Constraint edits are not blocked by the DRC preflight because stricter
+    /// rules are expected to reveal new findings in the report instead.
+    pub fn update_board_setup(
+        &mut self,
+        design: &mut PcbDesign,
+        rules: DrcRules,
+        net_classes: Vec<NetClass>,
+        custom_rules: Vec<CustomRule>,
+        differential_pairs: Vec<DifferentialPair>,
+    ) -> Result<(), SelectionEditError> {
+        let mut candidate = design.clone();
+        candidate.update_rules(rules).map_err(SelectionEditError::Constraint)?;
+        candidate
+            .set_constraints(net_classes, custom_rules, differential_pairs)
+            .map_err(SelectionEditError::Constraint)?;
+        if candidate == *design {
+            return Ok(());
+        }
+        self.record_edit(design.clone());
+        *design = candidate;
+        Ok(())
     }
 
     /// Copy the selected objects into the editor clipboard.
@@ -1538,6 +1953,23 @@ impl TrackEditor {
             let id = copy.id;
             candidate.vias.push(copy);
             pasted.push(BoardSelection::Via(id));
+        }
+        for graphic in &clipboard.graphics {
+            let mut copy = graphic.clone();
+            copy.id = fresh_id(&candidate.id, graphic.id, "graphic", &mut ids);
+            translate_graphic_kind(&mut copy.kind, offset.x, offset.y)?;
+            let id = copy.id;
+            candidate.graphics.push(copy);
+            pasted.push(BoardSelection::Graphic(id));
+        }
+        for zone in &clipboard.zones {
+            let mut copy = zone.clone();
+            copy.id = fresh_id(&candidate.id, zone.id, "zone", &mut ids);
+            translate_zone(&mut copy, offset.x, offset.y)?;
+            copy.fills.clear();
+            let id = copy.id;
+            candidate.zones.push(copy);
+            pasted.push(BoardSelection::Zone(id));
         }
 
         self.apply_candidate(design, candidate)?;
@@ -1763,6 +2195,7 @@ impl TrackEditor {
         self.pending_start = None;
         self.live_route = None;
         self.drag = None;
+        self.draw_points.clear();
     }
 }
 
@@ -1788,6 +2221,18 @@ fn selection_bounds(
                 .iter()
                 .find(|via| via.id == *id)
                 .and_then(geometry::via_bounds)
+                .ok_or(SelectionEditError::MissingObject),
+            BoardSelection::Graphic(id) => design
+                .graphics
+                .iter()
+                .find(|graphic| graphic.id == *id)
+                .and_then(geometry::board_graphic_bounds)
+                .ok_or(SelectionEditError::MissingObject),
+            BoardSelection::Zone(id) => design
+                .zones
+                .iter()
+                .find(|zone| zone.id == *id)
+                .and_then(geometry::zone_bounds)
                 .ok_or(SelectionEditError::MissingObject),
         })
         .collect()
@@ -1856,8 +2301,94 @@ fn translate_object(
             }
             via.position = next;
         }
+        BoardSelection::Graphic(id) => {
+            let graphic = design
+                .graphics
+                .iter_mut()
+                .find(|graphic| graphic.id == id)
+                .ok_or(SelectionEditError::MissingObject)?;
+            translate_graphic_kind(&mut graphic.kind, dx, dy)?;
+        }
+        BoardSelection::Zone(id) => {
+            let zone = design
+                .zones
+                .iter_mut()
+                .find(|zone| zone.id == id)
+                .ok_or(SelectionEditError::MissingObject)?;
+            translate_zone(zone, dx, dy)?;
+        }
     }
     Ok(())
+}
+
+fn shifted(point: Point, dx: f64, dy: f64) -> Result<Point, SelectionEditError> {
+    let next = Point::new(point.x + dx, point.y + dy);
+    if !next.x.is_finite() || !next.y.is_finite() {
+        return Err(SelectionEditError::InvalidDelta);
+    }
+    Ok(next)
+}
+
+fn translate_graphic_kind(
+    kind: &mut BoardGraphicKind,
+    dx: f64,
+    dy: f64,
+) -> Result<(), SelectionEditError> {
+    match kind {
+        BoardGraphicKind::Line { start, end } | BoardGraphicKind::Rectangle { start, end } => {
+            *start = shifted(*start, dx, dy)?;
+            *end = shifted(*end, dx, dy)?;
+        }
+        BoardGraphicKind::Circle { center, end } => {
+            *center = shifted(*center, dx, dy)?;
+            *end = shifted(*end, dx, dy)?;
+        }
+        BoardGraphicKind::Arc { start, mid, end } => {
+            *start = shifted(*start, dx, dy)?;
+            *mid = shifted(*mid, dx, dy)?;
+            *end = shifted(*end, dx, dy)?;
+        }
+        BoardGraphicKind::Polygon { points } => {
+            let mut moved = Vec::with_capacity(points.len());
+            for point in points.iter() {
+                moved.push(shifted(*point, dx, dy)?);
+            }
+            *points = moved;
+        }
+        BoardGraphicKind::Text { position, .. } => {
+            *position = shifted(*position, dx, dy)?;
+        }
+    }
+    Ok(())
+}
+
+fn translate_zone(zone: &mut BoardZone, dx: f64, dy: f64) -> Result<(), SelectionEditError> {
+    let mut polygons = Vec::with_capacity(zone.polygons.len());
+    for polygon in &zone.polygons {
+        let mut moved = Vec::with_capacity(polygon.len());
+        for point in polygon {
+            moved.push(shifted(*point, dx, dy)?);
+        }
+        polygons.push(moved);
+    }
+    for fill in &mut zone.fills {
+        for point in &mut fill.points {
+            *point = shifted(*point, dx, dy)?;
+        }
+    }
+    zone.polygons = polygons;
+    Ok(())
+}
+
+fn default_graphic_layer(design: &PcbDesign) -> u16 {
+    design
+        .layers
+        .iter()
+        .find(|layer| layer.name == "F.SilkS")
+        .or_else(|| design.layers.iter().find(|layer| !layer.is_copper()))
+        .or_else(|| design.layers.first())
+        .map(|layer| layer.id)
+        .unwrap_or(0)
 }
 
 fn snapshot_selection(design: &PcbDesign, selections: &[BoardSelection]) -> BoardClipboard {
@@ -1879,6 +2410,16 @@ fn snapshot_selection(design: &PcbDesign, selections: &[BoardSelection]) -> Boar
                     clipboard.vias.push(via.clone());
                 }
             }
+            BoardSelection::Graphic(id) => {
+                if let Some(graphic) = design.graphics.iter().find(|graphic| graphic.id == *id) {
+                    clipboard.graphics.push(graphic.clone());
+                }
+            }
+            BoardSelection::Zone(id) => {
+                if let Some(zone) = design.zones.iter().find(|zone| zone.id == *id) {
+                    clipboard.zones.push(zone.clone());
+                }
+            }
         }
     }
     clipboard
@@ -1889,6 +2430,8 @@ fn all_ids(design: &PcbDesign) -> HashSet<Uuid> {
     ids.extend(design.footprints.iter().map(|footprint| footprint.id));
     ids.extend(design.tracks.iter().map(|track| track.id));
     ids.extend(design.vias.iter().map(|via| via.id));
+    ids.extend(design.graphics.iter().map(|graphic| graphic.id));
+    ids.extend(design.zones.iter().map(|zone| zone.id));
     ids
 }
 
@@ -1917,6 +2460,8 @@ fn selection_exists(design: &PcbDesign, selection: BoardSelection) -> bool {
         BoardSelection::Footprint(id) => design.footprint_index(id).is_some(),
         BoardSelection::Track(id) => design.tracks.iter().any(|track| track.id == id),
         BoardSelection::Via(id) => design.vias.iter().any(|via| via.id == id),
+        BoardSelection::Graphic(id) => design.graphics.iter().any(|graphic| graphic.id == id),
+        BoardSelection::Zone(id) => design.zones.iter().any(|zone| zone.id == id),
     }
 }
 
@@ -2043,12 +2588,15 @@ fn allocated_reference(
 #[cfg(test)]
 mod tests {
     use super::{
-        BoardAlign, BoardDistribute, BoardSelection, BoardSelectionFilter, MOVE_GRID,
-        PadNetEditError, PlacementError, RouteClick, RouteCornerStyle, RouteEditError,
+        BoardAlign, BoardDistribute, BoardDrawTool, BoardSelection, BoardSelectionFilter,
+        MOVE_GRID, PadNetEditError, PlacementError, RouteClick, RouteCornerStyle, RouteEditError,
         SelectionEditError, TrackEditor, footprint_board_bounds,
     };
     use core::{LayerKind, PcbLayer, PcbOutline, Point, Stackup};
-    use pcb::edit::{FootprintUpdate, PadUpdate, TrackUpdate, ViaUpdate};
+    use pcb::constraints::{CustomRule, DifferentialPair, NetClass};
+    use pcb::edit::{
+        FootprintUpdate, GraphicUpdate, PadUpdate, TrackUpdate, ViaUpdate, ZoneUpdate,
+    };
     use pcb::footprint::{Footprint, PadPosition, PadType};
     use pcb::{DrcRules, PcbDesign, run_drc};
     use uuid::Uuid;
@@ -3020,5 +3568,283 @@ mod tests {
         assert!(reroute_editor.undo(&mut reroute_design));
         assert_eq!(snapshot(&reroute_design), snapshot(&before_reroute));
         let _ = net;
+    }
+
+    #[test]
+    fn draw_tools_create_graphics_zones_and_keepouts_as_undoable_edits() {
+        let mut design = design();
+        let mut editor = TrackEditor::new(&design);
+        let before = design.clone();
+
+        editor.set_draw_tool(Some(BoardDrawTool::Line));
+        assert_eq!(editor.draw_click(&mut design, Point::new(2.0, 2.0)).expect("point"), None);
+        let selected =
+            editor.draw_click(&mut design, Point::new(8.0, 2.0)).expect("line").expect("selection");
+        assert!(matches!(selected, BoardSelection::Graphic(_)));
+        assert_eq!(design.graphics.len(), 1);
+        assert!(editor.undo(&mut design));
+        assert_eq!(snapshot(&design), snapshot(&before));
+
+        editor.set_draw_tool(Some(BoardDrawTool::Text));
+        let selected =
+            editor.draw_click(&mut design, Point::new(4.0, 4.0)).expect("text").expect("selection");
+        let BoardSelection::Graphic(text_id) = selected else {
+            panic!("text graphic should be selected");
+        };
+        let text = design.graphics.iter().find(|graphic| graphic.id == text_id).expect("text");
+        assert!(matches!(&text.kind, pcb::BoardGraphicKind::Text { text, .. } if text == "TEXT"));
+        assert!(editor.undo(&mut design));
+
+        editor.set_draw_tool(Some(BoardDrawTool::Arc));
+        assert_eq!(editor.draw_click(&mut design, Point::new(2.0, 2.0)).expect("a"), None);
+        assert_eq!(editor.draw_click(&mut design, Point::new(5.0, 5.0)).expect("b"), None);
+        let selected =
+            editor.draw_click(&mut design, Point::new(8.0, 2.0)).expect("arc").expect("selection");
+        assert!(matches!(selected, BoardSelection::Graphic(_)));
+        assert!(editor.undo(&mut design));
+
+        editor.set_draw_tool(Some(BoardDrawTool::Zone));
+        editor.draw_click(&mut design, Point::new(2.0, 2.0)).expect("z1");
+        editor.draw_click(&mut design, Point::new(18.0, 2.0)).expect("z2");
+        editor.draw_click(&mut design, Point::new(18.0, 18.0)).expect("z3");
+        editor.draw_click(&mut design, Point::new(2.0, 18.0)).expect("z4");
+        let zone = editor.finish_draw(&mut design).expect("zone");
+        let BoardSelection::Zone(zone_id) = zone else {
+            panic!("zone should be selected");
+        };
+        let created = design.zones.iter().find(|zone| zone.id == zone_id).expect("zone");
+        assert!(!created.is_keepout());
+        assert_eq!(created.layers, vec![0]);
+        assert_eq!(created.polygons[0].len(), 4);
+        assert!(editor.undo(&mut design));
+        assert!(design.zones.is_empty());
+
+        editor.set_draw_tool(Some(BoardDrawTool::Keepout));
+        editor.draw_click(&mut design, Point::new(4.0, 4.0)).expect("k1");
+        editor.draw_click(&mut design, Point::new(8.0, 4.0)).expect("k2");
+        editor.draw_click(&mut design, Point::new(8.0, 8.0)).expect("k3");
+        let keepout = editor.finish_draw(&mut design).expect("keepout");
+        let BoardSelection::Zone(keepout_id) = keepout else {
+            panic!("keepout should be selected");
+        };
+        let created = design.zones.iter().find(|zone| zone.id == keepout_id).expect("keepout");
+        assert!(created.is_keepout());
+        assert_eq!(created.layers, vec![0, 1]);
+        let flags = created.keepout.clone().expect("keepout flags");
+        assert!(flags.tracks && flags.vias && flags.pads && flags.copper_pour);
+        assert!(editor.undo(&mut design));
+
+        editor.set_draw_tool(Some(BoardDrawTool::Polygon));
+        editor.draw_click(&mut design, Point::new(5.0, 5.0)).expect("p1");
+        editor.draw_click(&mut design, Point::new(9.0, 5.0)).expect("p2");
+        assert_eq!(editor.finish_draw(&mut design), Err(SelectionEditError::IncompleteShape));
+        editor.draw_click(&mut design, Point::new(9.0, 9.0)).expect("p3");
+        assert!(matches!(editor.finish_draw(&mut design), Ok(BoardSelection::Graphic(_))));
+        assert_eq!(design.graphics.len(), 1);
+        editor.cancel_draw();
+        editor.set_draw_tool(Some(BoardDrawTool::Line));
+        editor.draw_click(&mut design, Point::new(1.0, 1.0)).expect("l1");
+        editor.cancel_draw();
+        assert!(editor.draw_points().is_empty());
+        assert_eq!(editor.finish_draw(&mut design), Err(SelectionEditError::IncompleteShape));
+    }
+
+    #[test]
+    fn zone_pour_and_property_updates_are_undoable_and_previews_do_not_mutate() {
+        let mut design = design();
+        let net = Uuid::from_u128(5);
+        design.nets.push(pcb::PcbNet { id: net, name: "GND".into() });
+        let mut editor = TrackEditor::new(&design);
+        editor.set_net(net);
+        editor.set_draw_tool(Some(BoardDrawTool::Zone));
+        editor.draw_click(&mut design, Point::new(2.0, 2.0)).expect("z1");
+        editor.draw_click(&mut design, Point::new(18.0, 2.0)).expect("z2");
+        editor.draw_click(&mut design, Point::new(18.0, 18.0)).expect("z3");
+        editor.draw_click(&mut design, Point::new(2.0, 18.0)).expect("z4");
+        let BoardSelection::Zone(zone_id) = editor.finish_draw(&mut design).expect("zone") else {
+            panic!("zone selection");
+        };
+        assert!(design.zones[0].fills.is_empty());
+        let filled = editor.pour_zones(&mut design).expect("pour");
+        assert_eq!(filled, 1);
+        assert!(!design.zones[0].fills.is_empty());
+        let after_pour = design.clone();
+        assert_eq!(editor.pour_zones(&mut design).expect("second pour"), 0);
+        assert_eq!(snapshot(&design), snapshot(&after_pour));
+
+        editor
+            .update_zone_properties(
+                &mut design,
+                zone_id,
+                ZoneUpdate {
+                    priority: Some(3),
+                    name: Some("GND pour".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("zone update");
+        let zone = design.zones.iter().find(|zone| zone.id == zone_id).expect("zone");
+        assert_eq!(zone.priority, 3);
+        assert_eq!(zone.name, "GND pour");
+        assert!(zone.fills.is_empty(), "priority change must clear stale fills");
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.zones[0].priority, 0);
+        assert!(design.zones[0].name.is_empty());
+        assert!(!design.zones[0].fills.is_empty());
+
+        editor.set_draw_tool(Some(BoardDrawTool::Line));
+        editor.draw_click(&mut design, Point::new(3.0, 3.0)).expect("line start");
+        let BoardSelection::Graphic(graphic_id) =
+            editor.draw_click(&mut design, Point::new(9.0, 3.0)).expect("line").expect("selection")
+        else {
+            panic!("graphic selection");
+        };
+        editor
+            .update_graphic_properties(
+                &mut design,
+                graphic_id,
+                GraphicUpdate {
+                    width: Some(0.3),
+                    layer: Some(1),
+                    fill: Some("solid".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("graphic update");
+        let graphic =
+            design.graphics.iter().find(|graphic| graphic.id == graphic_id).expect("graphic");
+        assert_eq!(graphic.width, 0.3);
+        assert_eq!(graphic.layer, 1);
+        assert!(graphic.is_filled());
+        assert!(editor.undo(&mut design));
+        assert_eq!(design.graphics[0].width, 0.15);
+        assert_eq!(design.graphics[0].layer, 0);
+    }
+
+    #[test]
+    fn outline_updates_validate_simple_polygon_and_undo() {
+        let mut design = design();
+        let before = design.clone();
+        let mut editor = TrackEditor::new(&design);
+        let square = vec![
+            Point::new(1.0, 1.0),
+            Point::new(18.0, 1.0),
+            Point::new(18.0, 18.0),
+            Point::new(1.0, 18.0),
+        ];
+        editor.update_outline(&mut design, &square).expect("outline update");
+        assert_eq!(design.outline.points, square);
+        assert!(editor.undo(&mut design));
+        assert_eq!(snapshot(&design), snapshot(&before));
+
+        let bowtie = vec![
+            Point::new(1.0, 1.0),
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 1.0),
+            Point::new(1.0, 10.0),
+        ];
+        assert!(matches!(
+            editor.update_outline(&mut design, &bowtie),
+            Err(SelectionEditError::BoardEdit(pcb::BoardEditError::InvalidOutline))
+        ));
+        let too_short = vec![Point::new(1.0, 1.0), Point::new(5.0, 1.0)];
+        assert!(matches!(
+            editor.update_outline(&mut design, &too_short),
+            Err(SelectionEditError::BoardEdit(pcb::BoardEditError::InvalidOutline))
+        ));
+        assert_eq!(snapshot(&design), snapshot(&before));
+    }
+
+    #[test]
+    fn board_setup_constraints_validate_and_record_one_undo_step() {
+        let mut design = design();
+        let positive = Uuid::from_u128(11);
+        let negative = Uuid::from_u128(12);
+        design.nets.push(pcb::PcbNet { id: positive, name: "USB_P".into() });
+        design.nets.push(pcb::PcbNet { id: negative, name: "USB_N".into() });
+        let before = design.clone();
+        let mut editor = TrackEditor::new(&design);
+
+        let rules = DrcRules { min_track_width: 0.3, ..DrcRules::default() };
+        let classes = vec![NetClass {
+            name: "HighSpeed".into(),
+            members: vec!["USB_P".into()],
+            clearance: Some(0.4),
+            track_width: Some(0.25),
+            ..NetClass::default()
+        }];
+        let custom = vec![CustomRule {
+            name: "Top thick".into(),
+            net_class: "HighSpeed".into(),
+            layer: Some(0),
+            min_track_width: Some(0.25),
+            ..CustomRule::default()
+        }];
+        let pairs = vec![DifferentialPair {
+            name: "USB".into(),
+            positive_net: positive,
+            negative_net: negative,
+            width: 0.2,
+            gap: 0.15,
+            max_length_delta: Some(1.0),
+        }];
+        editor
+            .update_board_setup(
+                &mut design,
+                rules.clone(),
+                classes.clone(),
+                custom.clone(),
+                pairs.clone(),
+            )
+            .expect("board setup");
+        assert_eq!(design.rules.min_track_width, 0.3);
+        assert_eq!(design.net_classes, classes);
+        assert_eq!(design.custom_rules, custom);
+        assert_eq!(design.differential_pairs, pairs);
+        assert!(editor.undo(&mut design));
+        assert_eq!(snapshot(&design), snapshot(&before));
+
+        let invalid = vec![NetClass { name: String::new(), ..NetClass::default() }];
+        assert!(matches!(
+            editor.update_board_setup(&mut design, rules, invalid, Vec::new(), Vec::new()),
+            Err(SelectionEditError::Constraint(pcb::ConstraintError::InvalidName(_)))
+        ));
+        assert_eq!(snapshot(&design), snapshot(&before));
+    }
+
+    #[test]
+    fn graphics_and_zones_copy_paste_and_respect_selection_filter() {
+        let mut design = design();
+        let mut editor = TrackEditor::new(&design);
+        editor.set_draw_tool(Some(BoardDrawTool::Line));
+        editor.draw_click(&mut design, Point::new(2.0, 2.0)).expect("line start");
+        let graphic =
+            editor.draw_click(&mut design, Point::new(6.0, 2.0)).expect("line").expect("selection");
+        editor.set_draw_tool(Some(BoardDrawTool::Zone));
+        editor.draw_click(&mut design, Point::new(8.0, 8.0)).expect("z1");
+        editor.draw_click(&mut design, Point::new(18.0, 8.0)).expect("z2");
+        editor.draw_click(&mut design, Point::new(18.0, 18.0)).expect("z3");
+        let zone = editor.finish_draw(&mut design).expect("zone");
+
+        editor.set_selection_filter(BoardSelectionFilter { graphics: false, ..Default::default() });
+        assert_eq!(editor.select_all(&design), 1);
+        assert_eq!(editor.selections(), &[zone]);
+        editor.set_selection_filter(BoardSelectionFilter::default());
+        assert_eq!(editor.select_all(&design), 2);
+        assert_eq!(editor.copy_selection(&design), 2);
+        let pasted = editor.paste_clipboard(&mut design, Point::new(1.0, 1.0)).expect("paste");
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(design.graphics.len(), 2);
+        assert_eq!(design.zones.len(), 2);
+        assert!(design.graphics.iter().any(|item| item.id
+            != match graphic {
+                BoardSelection::Graphic(id) => id,
+                _ => unreachable!(),
+            }));
+        assert!(matches!(pasted[0], BoardSelection::Graphic(_)));
+        assert!(matches!(pasted[1], BoardSelection::Zone(id) if id != match zone {
+            BoardSelection::Zone(zone_id) => zone_id,
+            _ => unreachable!(),
+        }));
     }
 }

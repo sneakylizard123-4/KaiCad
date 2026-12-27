@@ -1,16 +1,21 @@
 //! Application state and the `eframe` window adapter for KaiCad Studio.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use core::Point;
 use core::component::ComponentMirror;
 use core::sheet::{BusAlias, LabelType, SheetGraphic, SheetPin};
 use core::symbol::PinType;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
+use pcb::constraints::{CustomRule, DifferentialPair, NetClass};
+use pcb::edit::{GraphicUpdate, ZoneUpdate};
 use pcb::routing::RouteCornerStyle;
-use pcb::{DrcReport, DrcSeverity, PcbDesign, run_drc};
+use pcb::{DrcReport, DrcRules, DrcSeverity, PcbDesign, run_drc};
 use renderer::{
     BoardTransform, BoardView, Framebuffer, Renderer, RendererConfig, ViewMode, WindowConfig,
 };
@@ -19,21 +24,26 @@ use uuid::Uuid;
 use crate::demo::{blank_design, demo_design};
 use crate::document::{DocumentError, save_design};
 use crate::editor::{
-    BoardAlign, BoardDistribute, BoardSelection, BoardSelectionFilter, MOVE_GRID, NetEditError,
-    PadNetEditError, PlacementError, RouteClick, RouteEditError, SelectionEditError, TrackEditor,
-    footprint_board_bounds,
+    BoardAlign, BoardDistribute, BoardDrawTool, BoardSelection, BoardSelectionFilter, MOVE_GRID,
+    NetEditError, PadNetEditError, PlacementError, RouteClick, RouteEditError, SelectionEditError,
+    TrackEditor, footprint_board_bounds,
 };
 use crate::file_picker::{FilePicker, FilePickerRequest};
+use crate::footprint_catalog::{
+    FootprintCatalog, FootprintChoice, FootprintMetadata, FootprintPreview, PreviewGraphic,
+    PreviewGraphicShape, PreviewLayer,
+};
 use crate::launcher::{LauncherDocumentKind, RecentDocuments, RecentProjects};
 use crate::launcher_ui::{LauncherAssets, LauncherTool, bitmap_button};
 use crate::project_tree::{ProjectTree, ProjectTreeEntryKind};
 use crate::schematic::{
     AnnotationMode, AnnotationNumbering, AnnotationOptions, AnnotationScope, AnnotationSortOrder,
-    BUS_ENTRY_SIZE, NoConnectClick, PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument,
-    SchematicEditError, SchematicSearchKind, SchematicSelection, SchematicSelectionMode,
-    SchematicTool, SchematicTransform, WireClick, WireLineMode, arc_polyline,
-    component_library_key, resolve_schematic_symbol, schematic_symbol_bounds,
-    symbol_graphic_applies, symbol_pin_applies,
+    BUS_ENTRY_SIZE, ComponentAttribute, FieldHorizontalAlign, FieldVerticalAlign, NoConnectClick,
+    PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSearchKind,
+    SchematicSelection, SchematicSelectionMode, SchematicTool, SchematicTransform,
+    SymbolPropertiesDialogEdits, SymbolPropertiesFieldEdit, WireClick, WireLineMode, arc_polyline,
+    component_library_key, nearest_segment_projection, resolve_schematic_symbol,
+    schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
 };
 use crate::schematic_library::{
     CatalogEntry, DefaultSymbolIndex, SymbolCatalog, compare_symbol_with_library,
@@ -46,8 +56,10 @@ use crate::workspace::{GridSetting, LayerVisibility, SchematicGridSetting, Units
 
 /// Largest viewport side, in pixels, sent to the software rasterizer.
 pub const MAX_VIEWPORT_SIDE: u32 = 2048;
-const MIN_ZOOM: f64 = 0.25;
+const MIN_ZOOM: f64 = 0.01;
 const MAX_ZOOM: f64 = 32.0;
+/// Exponential zoom rate for board-view wheel scrolling.
+const BOARD_WHEEL_ZOOM_RATE: f64 = 0.001;
 #[allow(dead_code)]
 const MAX_LISTED_VIOLATIONS: usize = 100;
 const MAX_SEARCH_RESULTS: usize = 100;
@@ -106,6 +118,31 @@ pub enum StudioTool {
     Inspect,
     Route,
     Measure,
+    Zone,
+    Keepout,
+    Line,
+    Rectangle,
+    Circle,
+    Arc,
+    Polygon,
+    Text,
+}
+
+impl StudioTool {
+    /// Board drawing tool for this pointer tool, when it has one.
+    pub fn draw_tool(self) -> Option<BoardDrawTool> {
+        match self {
+            Self::Zone => Some(BoardDrawTool::Zone),
+            Self::Keepout => Some(BoardDrawTool::Keepout),
+            Self::Line => Some(BoardDrawTool::Line),
+            Self::Rectangle => Some(BoardDrawTool::Rectangle),
+            Self::Circle => Some(BoardDrawTool::Circle),
+            Self::Arc => Some(BoardDrawTool::Arc),
+            Self::Polygon => Some(BoardDrawTool::Polygon),
+            Self::Text => Some(BoardDrawTool::Text),
+            Self::Inspect | Self::Route | Self::Measure => None,
+        }
+    }
 }
 
 /// Offset used by board Paste and Duplicate actions, in millimetres.
@@ -365,6 +402,7 @@ impl StudioState {
             self.measure_start = None;
             self.measure_end = None;
         }
+        self.editor.set_draw_tool(tool.draw_tool());
         self.tool = tool;
         self.notice = match tool {
             StudioTool::Inspect => Notice::info(
@@ -376,7 +414,175 @@ impl StudioState {
             StudioTool::Measure => Notice::info(
                 "Measure tool: click two points to measure their distance. Esc clears.",
             ),
+            StudioTool::Zone | StudioTool::Keepout => Notice::info(
+                "Zone tool: click outline corners on the 2D board, then press Enter to finish. Esc cancels the outline.",
+            ),
+            StudioTool::Line | StudioTool::Rectangle | StudioTool::Circle => Notice::info(format!(
+                "{} tool: click two points on the 2D board. Esc cancels.",
+                tool.draw_tool().map(BoardDrawTool::label).unwrap_or("Draw")
+            )),
+            StudioTool::Arc => Notice::info(
+                "Arc tool: click start, middle and end points on the 2D board. Esc cancels.",
+            ),
+            StudioTool::Polygon => Notice::info(
+                "Polygon tool: click corners on the 2D board, then press Enter to finish. Esc cancels.",
+            ),
+            StudioTool::Text => Notice::info(
+                "Text tool: click the board to place text, then edit it in Selection. Esc cancels.",
+            ),
         };
+    }
+
+    /// Active board drawing tool, if a draw tool is selected.
+    pub fn draw_tool(&self) -> Option<BoardDrawTool> {
+        self.editor.draw_tool()
+    }
+
+    /// Points already clicked with the active board drawing tool.
+    pub fn draw_points(&self) -> &[Point] {
+        self.editor.draw_points()
+    }
+
+    /// Handle one board drawing click and return the new selection when a shape finishes.
+    pub fn draw_click(
+        &mut self,
+        point: Point,
+    ) -> Result<Option<BoardSelection>, SelectionEditError> {
+        match self.editor.draw_click(&mut self.design, point) {
+            Ok(Some(selection)) => {
+                self.after_selection_edit(format!("Created {}.", selection.kind()));
+                Ok(Some(selection))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Finish the active polygon or zone tool with its collected points.
+    pub fn finish_draw(&mut self) -> Result<BoardSelection, SelectionEditError> {
+        match self.editor.finish_draw(&mut self.design) {
+            Ok(selection) => {
+                self.after_selection_edit(format!("Created {}.", selection.kind()));
+                Ok(selection)
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Cancel the unfinished draw outline but keep the tool active.
+    pub fn cancel_draw(&mut self) {
+        self.editor.cancel_draw();
+        self.notice = Notice::info("Draw outline cancelled.");
+    }
+
+    /// Select one existing board object.
+    pub fn select_object(&mut self, selection: BoardSelection) {
+        self.editor.select_object(selection);
+    }
+
+    /// Repour every copper zone and replace fills as one undoable edit.
+    pub fn pour_zones(&mut self) -> Result<usize, SelectionEditError> {
+        match self.editor.pour_zones(&mut self.design) {
+            Ok(0) => {
+                self.notice = Notice::info("Zone fills are up to date.");
+                Ok(0)
+            }
+            Ok(count) => {
+                self.after_selection_edit(format!("Repoured {count} zone(s)."));
+                Ok(count)
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Update a zone or rule area with validated semantic edits.
+    pub fn update_zone_properties(
+        &mut self,
+        id: Uuid,
+        update: ZoneUpdate,
+    ) -> Result<(), SelectionEditError> {
+        match self.editor.update_zone_properties(&mut self.design, id, update) {
+            Ok(()) => {
+                self.after_selection_edit("Updated zone properties.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Update a board graphic with validated semantic edits.
+    pub fn update_graphic_properties(
+        &mut self,
+        id: Uuid,
+        update: GraphicUpdate,
+    ) -> Result<(), SelectionEditError> {
+        match self.editor.update_graphic_properties(&mut self.design, id, update) {
+            Ok(()) => {
+                self.after_selection_edit("Updated graphic properties.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Replace the board outline with one validated simple polygon.
+    pub fn update_outline(&mut self, points: &[Point]) -> Result<(), SelectionEditError> {
+        match self.editor.update_outline(&mut self.design, points) {
+            Ok(()) => {
+                self.after_selection_edit("Updated board outline.".to_string());
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Replace DRC limits, net classes, custom rules and differential pairs.
+    pub fn update_board_setup(
+        &mut self,
+        rules: DrcRules,
+        net_classes: Vec<NetClass>,
+        custom_rules: Vec<CustomRule>,
+        differential_pairs: Vec<DifferentialPair>,
+    ) -> Result<(), SelectionEditError> {
+        let before = self.design.clone();
+        match self.editor.update_board_setup(
+            &mut self.design,
+            rules,
+            net_classes,
+            custom_rules,
+            differential_pairs,
+        ) {
+            Ok(()) => {
+                if self.design == before {
+                    self.notice = Notice::info("Board rules are unchanged.");
+                } else {
+                    self.after_selection_edit("Updated board rules and constraints.".to_string());
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
     }
 
     /// Active viewport tool.
@@ -403,7 +609,8 @@ impl StudioState {
     pub fn set_route_layer(&mut self, layer: u16) {
         if self.design.copper_layer_ids().contains(&layer) {
             self.editor.set_layer(layer);
-            self.notice = Notice::info(format!("Route layer set to id {layer}."));
+            self.notice =
+                Notice::info(format!("Route layer set to {}.", layer_label(&self.design, layer)));
         } else {
             self.notice = Notice::error(format!("Layer {layer} is not a copper layer."));
         }
@@ -461,6 +668,7 @@ impl StudioState {
         match self.editor.begin_footprint_placement(&self.design, footprint) {
             Ok(()) => {
                 self.tool = StudioTool::Inspect;
+                self.editor.set_draw_tool(None);
                 let reference = self
                     .editor
                     .placement_preview()
@@ -1256,7 +1464,7 @@ impl StudioState {
 
     /// Zoom the 2D view by `factor` around the current centre.
     ///
-    /// The zoom is clamped to the `0.25..=32.0` range. Non-finite or
+    /// The zoom is clamped to the `0.01..=32.0` range. Non-finite or
     /// non-positive factors are rejected. Returns whether the view changed.
     pub fn zoom_by(&mut self, factor: f64) -> bool {
         let Some(zoom) = clamped_zoom(self.board_view.zoom, factor) else {
@@ -1288,7 +1496,7 @@ impl StudioState {
         let scale = fit.scale() * zoom;
         let center = [
             anchor_x - (pixel[0] - image[0] as f64 / 2.0) / scale,
-            anchor_y + (pixel[1] - image[1] as f64 / 2.0) / scale,
+            anchor_y - (pixel[1] - image[1] as f64 / 2.0) / scale,
         ];
         if !scale.is_finite() || scale <= 0.0 || center.iter().any(|value| !value.is_finite()) {
             return false;
@@ -1300,7 +1508,7 @@ impl StudioState {
     /// Pan the 2D view by a board-space delta in millimetres.
     ///
     /// A positive `dx` moves the visible board left; a positive `dy` moves it
-    /// down. Returns whether the view changed.
+    /// up. Returns whether the view changed.
     pub fn pan_by_board(&mut self, dx: f64, dy: f64) -> bool {
         if !dx.is_finite() || !dy.is_finite() {
             return false;
@@ -1408,11 +1616,86 @@ fn selection_summary(design: &PcbDesign, selection: BoardSelection) -> (String, 
             ),
             None => ("Via".to_string(), "this via is no longer on the board".to_string()),
         },
+        BoardSelection::Graphic(id) => {
+            match design.graphics.iter().find(|graphic| graphic.id == id) {
+                Some(graphic) => {
+                    let kind = match &graphic.kind {
+                        pcb::BoardGraphicKind::Line { .. } => "line",
+                        pcb::BoardGraphicKind::Rectangle { .. } => "rectangle",
+                        pcb::BoardGraphicKind::Circle { .. } => "circle",
+                        pcb::BoardGraphicKind::Arc { .. } => "arc",
+                        pcb::BoardGraphicKind::Polygon { .. } => "polygon",
+                        pcb::BoardGraphicKind::Text { .. } => "text",
+                    };
+                    let detail = match &graphic.kind {
+                        pcb::BoardGraphicKind::Text { text, position, .. } => format!(
+                            "{kind} · {} · {:.2} mm · \"{}\" · {:.2}, {:.2} mm",
+                            layer_label(design, graphic.layer),
+                            graphic.width,
+                            text,
+                            position.x,
+                            position.y
+                        ),
+                        _ => format!(
+                            "{kind} · {} · {:.2} mm{}",
+                            layer_label(design, graphic.layer),
+                            graphic.width,
+                            if graphic.is_filled() { " · filled" } else { "" }
+                        ),
+                    };
+                    (format!("Graphic {}", short_id(graphic.id)), detail)
+                }
+                None => {
+                    ("Graphic".to_string(), "this graphic is no longer on the board".to_string())
+                }
+            }
+        }
+        BoardSelection::Zone(id) => match design.zones.iter().find(|zone| zone.id == id) {
+            Some(zone) => {
+                let title = if zone.is_keepout() {
+                    format!("Keepout {}", short_id(zone.id))
+                } else {
+                    format!("Zone {}", short_id(zone.id))
+                };
+                let name = if zone.name.is_empty() { "unnamed" } else { zone.name.as_str() };
+                let layers: Vec<String> =
+                    zone.layers.iter().map(|layer| layer_label(design, *layer)).collect();
+                let detail = format!(
+                    "{name} · {} · {} · {} fill(s) · priority {}",
+                    design.net_name(zone.net_id.unwrap_or_default()).unwrap_or("no net"),
+                    if layers.is_empty() { "no layer".to_string() } else { layers.join(", ") },
+                    zone.fills.len(),
+                    zone.priority
+                );
+                (title, detail)
+            }
+            None => ("Zone".to_string(), "this zone is no longer on the board".to_string()),
+        },
     }
 }
 
 fn short_id(id: Uuid) -> String {
     id.to_string().chars().take(8).collect()
+}
+
+fn format_mm(value: f64) -> String {
+    format!("{value:.3} mm")
+}
+
+fn parse_required_length(text: &str, field: &str) -> Result<f64, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{field} is required."));
+    }
+    pcb::parse_length_mm(text).map_err(|error| format!("{field}: {error}"))
+}
+
+fn parse_optional_length(text: &str, field: &str) -> Result<Option<f64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    pcb::parse_length_mm(text).map(Some).map_err(|error| format!("{field}: {error}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1476,6 +1759,153 @@ fn draw_selection_overlay(
             let radius = (via.diameter.max(0.0) / 2.0 * transform.scale() * scale_x) as f32;
             painter.circle_stroke(center, radius.max(4.0), stroke);
             painter.circle_filled(center, 2.0, color);
+        }
+        BoardSelection::Graphic(id) => {
+            let Some(graphic) = design.graphics.iter().find(|graphic| graphic.id == id) else {
+                return;
+            };
+            let Some(bounds) = pcb::geometry::board_graphic_bounds(graphic) else {
+                return;
+            };
+            let corners = [
+                to_screen(Point::new(bounds[0], bounds[1])),
+                to_screen(Point::new(bounds[2], bounds[1])),
+                to_screen(Point::new(bounds[2], bounds[3])),
+                to_screen(Point::new(bounds[0], bounds[3])),
+            ];
+            for index in 0..4 {
+                painter.line_segment([corners[index], corners[(index + 1) % 4]], stroke);
+            }
+            if let pcb::BoardGraphicKind::Polygon { points } = &graphic.kind {
+                for index in 0..points.len() {
+                    painter.line_segment(
+                        [to_screen(points[index]), to_screen(points[(index + 1) % points.len()])],
+                        stroke,
+                    );
+                }
+            }
+        }
+        BoardSelection::Zone(id) => {
+            let Some(zone) = design.zones.iter().find(|zone| zone.id == id) else {
+                return;
+            };
+            let color = if zone.is_keepout() { Color32::from_rgb(255, 196, 64) } else { color };
+            let stroke = egui::Stroke::new(if ghost { 1.5_f32 } else { 2.5_f32 }, color);
+            for polygon in &zone.polygons {
+                if polygon.len() < 2 {
+                    continue;
+                }
+                for index in 0..polygon.len() {
+                    painter.line_segment(
+                        [
+                            to_screen(polygon[index]),
+                            to_screen(polygon[(index + 1) % polygon.len()]),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn snap_draw_point(point: Point, pitch_mm: f64, snap: bool) -> Point {
+    if snap && pitch_mm.is_finite() && pitch_mm > 0.0 {
+        Point::new((point.x / pitch_mm).round() * pitch_mm, (point.y / pitch_mm).round() * pitch_mm)
+    } else {
+        point
+    }
+}
+
+fn draw_draw_preview(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    transform: BoardTransform,
+    image: [u32; 2],
+    tool: BoardDrawTool,
+    points: &[Point],
+    cursor: Option<Point>,
+) {
+    let scale_x = rect.width() as f64 / image[0].max(1) as f64;
+    let scale_y = rect.height() as f64 / image[1].max(1) as f64;
+    let to_screen = |point: Point| {
+        let [x, y] = transform.board_to_pixel(point.x, point.y);
+        rect.min + egui::vec2((x * scale_x) as f32, (y * scale_y) as f32)
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = Color32::from_rgb(255, 196, 64);
+    let stroke = egui::Stroke::new(2.0_f32, color);
+    let faint = egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 196, 64, 140));
+    for point in points {
+        painter.circle_filled(to_screen(*point), 3.0, color);
+    }
+    match tool {
+        BoardDrawTool::Zone | BoardDrawTool::Keepout | BoardDrawTool::Polygon => {
+            let mut chain: Vec<Point> = points.to_vec();
+            if let Some(cursor) = cursor {
+                chain.push(cursor);
+            }
+            for window in chain.windows(2) {
+                painter.line_segment([to_screen(window[0]), to_screen(window[1])], stroke);
+            }
+            if chain.len() >= 3 {
+                painter.line_segment(
+                    [to_screen(*chain.last().unwrap_or(&chain[0])), to_screen(chain[0])],
+                    faint,
+                );
+            }
+        }
+        BoardDrawTool::Line => {
+            if let (Some(start), Some(end)) = (points.first(), cursor) {
+                painter.line_segment([to_screen(*start), to_screen(end)], stroke);
+            }
+        }
+        BoardDrawTool::Rectangle => {
+            if let (Some(start), Some(end)) = (points.first(), cursor) {
+                let corners = [
+                    to_screen(Point::new(start.x, start.y)),
+                    to_screen(Point::new(end.x, start.y)),
+                    to_screen(Point::new(end.x, end.y)),
+                    to_screen(Point::new(start.x, end.y)),
+                ];
+                for index in 0..4 {
+                    painter.line_segment([corners[index], corners[(index + 1) % 4]], stroke);
+                }
+            }
+        }
+        BoardDrawTool::Circle => {
+            if let (Some(center), Some(end)) = (points.first(), cursor) {
+                let center_screen = to_screen(*center);
+                let radius = (to_screen(end) - center_screen).length();
+                if radius > 0.5 {
+                    painter.circle_stroke(center_screen, radius, stroke);
+                }
+            }
+        }
+        BoardDrawTool::Arc => match (points.len(), cursor) {
+            (1, Some(end)) => {
+                painter.line_segment([to_screen(points[0]), to_screen(end)], stroke);
+            }
+            (2, Some(end)) => {
+                let arc = pcb::sample_arc(points[0], points[1], end, 24);
+                for window in arc.windows(2) {
+                    painter.line_segment([to_screen(window[0]), to_screen(window[1])], stroke);
+                }
+            }
+            _ => {}
+        },
+        BoardDrawTool::Text => {
+            if let Some(cursor) = cursor {
+                let center = to_screen(cursor);
+                painter.line_segment(
+                    [center - egui::vec2(8.0, 0.0), center + egui::vec2(8.0, 0.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [center - egui::vec2(0.0, 8.0), center + egui::vec2(0.0, 8.0)],
+                    stroke,
+                );
+            }
         }
     }
 }
@@ -1659,7 +2089,21 @@ pub fn viewport_size(available: [f32; 2], pixels_per_point: f32) -> [u32; 2] {
     [pixel_width.round().max(1.0) as u32, pixel_height.round().max(1.0) as u32]
 }
 
-#[allow(dead_code)]
+/// Delay before a pan, zoom or resize triggers a full-resolution render.
+///
+/// During the delay and while the view is changing, a half-size render keeps
+/// the board image current, and the previous texture is scaled on screen so
+/// the view still follows the pointer on the next frame.
+const VIEWPORT_SETTLE: Duration = Duration::from_millis(60);
+
+fn preview_key(target: &RenderKey) -> RenderKey {
+    RenderKey {
+        width: target.width.div_ceil(2).max(2).min(target.width),
+        height: target.height.div_ceil(2).max(2).min(target.height),
+        ..target.clone()
+    }
+}
+
 fn color_image(framebuffer: &Framebuffer) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied(
         [framebuffer.width() as usize, framebuffer.height() as usize],
@@ -1676,86 +2120,397 @@ struct RenderKey {
     board_view: BoardView,
 }
 
-#[allow(dead_code)]
-struct Viewport {
-    texture: Option<TextureHandle>,
-    key: Option<RenderKey>,
-    error: Option<String>,
+struct RenderRequest {
+    key: RenderKey,
+    design: Arc<PcbDesign>,
 }
 
-#[allow(dead_code)]
+struct RenderResult {
+    key: RenderKey,
+    image: Result<egui::ColorImage, String>,
+}
+
+struct RenderWorker {
+    requests: Sender<RenderRequest>,
+    results: Receiver<RenderResult>,
+}
+
+/// Copy only the geometry the renderer reads, without retained KiCad source.
+fn render_snapshot(design: &PcbDesign) -> PcbDesign {
+    PcbDesign {
+        id: design.id,
+        outline: design.outline.clone(),
+        layers: design.layers.clone(),
+        stackup: design.stackup.clone(),
+        footprints: design
+            .footprints
+            .iter()
+            .map(|footprint| pcb::footprint::Footprint {
+                position: footprint.position,
+                rotation: footprint.rotation,
+                pad_positions: footprint
+                    .pad_positions
+                    .iter()
+                    .map(|pad| pcb::footprint::PadPosition {
+                        x: pad.x,
+                        y: pad.y,
+                        width: pad.width,
+                        height: pad.height,
+                        rotation: pad.rotation,
+                        pad_type: pad.pad_type,
+                        ..pcb::footprint::PadPosition::default()
+                    })
+                    .collect(),
+                ..pcb::footprint::Footprint::default()
+            })
+            .collect(),
+        tracks: design
+            .tracks
+            .iter()
+            .map(|track| pcb::Track {
+                layer: track.layer,
+                width: track.width,
+                path: track.path.clone(),
+                ..pcb::Track::default()
+            })
+            .collect(),
+        vias: design
+            .vias
+            .iter()
+            .map(|via| pcb::Via {
+                position: via.position,
+                diameter: via.diameter,
+                drill: via.drill,
+                layer_start: via.layer_start,
+                layer_end: via.layer_end,
+                ..pcb::Via::default()
+            })
+            .collect(),
+        zones: design
+            .zones
+            .iter()
+            .map(|zone| pcb::BoardZone {
+                layers: zone.layers.clone(),
+                polygons: zone.polygons.clone(),
+                fills: zone.fills.clone(),
+                keepout: zone.keepout.clone(),
+                ..pcb::BoardZone::default()
+            })
+            .collect(),
+        arcs: design
+            .arcs
+            .iter()
+            .map(|arc| pcb::BoardArc {
+                layer: arc.layer,
+                width: arc.width,
+                start: arc.start,
+                mid: arc.mid,
+                end: arc.end,
+                ..pcb::BoardArc::default()
+            })
+            .collect(),
+        graphics: design
+            .graphics
+            .iter()
+            .map(|graphic| pcb::BoardGraphic {
+                layer: graphic.layer,
+                width: graphic.width,
+                fill: graphic.fill.clone(),
+                kind: graphic.kind.clone(),
+                ..pcb::BoardGraphic::default()
+            })
+            .collect(),
+        ..PcbDesign::default()
+    }
+}
+
+fn render_request(
+    renderer: &mut Option<Renderer>,
+    design: &PcbDesign,
+    key: &RenderKey,
+) -> Result<egui::ColorImage, String> {
+    let resize = renderer.as_ref().is_none_or(|renderer| {
+        renderer.config.window.width != key.width || renderer.config.window.height != key.height
+    });
+    if resize {
+        *renderer = None;
+        let config = RendererConfig {
+            window: WindowConfig::new("KaiCad viewport", key.width, key.height),
+            ..RendererConfig::default()
+        };
+        *renderer =
+            Some(Renderer::new(config).map_err(|error| format!("renderer setup failed: {error}"))?);
+    }
+    let renderer = renderer.as_mut().expect("renderer was created above");
+    renderer
+        .render_pcb_with_view(design, key.view, key.board_view.clone())
+        .map_err(|error| format!("renderer failed: {error}"))?;
+    Ok(color_image(renderer.framebuffer()))
+}
+
+fn spawn_render_worker(ctx: &egui::Context) -> Result<RenderWorker, String> {
+    let (request_tx, request_rx) = mpsc::channel::<RenderRequest>();
+    let (result_tx, result_rx) = mpsc::channel::<RenderResult>();
+    let repaint = ctx.clone();
+    thread::Builder::new()
+        .name("kaicad-board-render".to_string())
+        .spawn(move || {
+            let mut renderer = None;
+            while let Ok(mut request) = request_rx.recv() {
+                while let Ok(newer) = request_rx.try_recv() {
+                    request = newer;
+                }
+                let image = render_request(&mut renderer, &request.design, &request.key);
+                if result_tx.send(RenderResult { key: request.key, image }).is_err() {
+                    break;
+                }
+                repaint.request_repaint();
+            }
+        })
+        .map_err(|error| format!("could not start the board renderer: {error}"))?;
+    Ok(RenderWorker { requests: request_tx, results: result_rx })
+}
+
+struct Viewport {
+    texture: Option<TextureHandle>,
+    /// The view and design revision that the current texture was rendered for.
+    texture_key: Option<RenderKey>,
+    error: Option<String>,
+    worker: Option<RenderWorker>,
+    worker_failed: bool,
+    /// The newest request already handed to the worker.
+    requested_key: Option<RenderKey>,
+    /// A changed view waiting for the settle delay before it is rendered.
+    settle_key: Option<RenderKey>,
+    settle_at: Instant,
+    design_snapshot: Option<(u64, Arc<PcbDesign>)>,
+}
+
+impl Drop for Viewport {
+    fn drop(&mut self) {
+        // Dropping the request sender lets the render thread exit after its
+        // current image. Do not join it here: closing the window must not wait
+        // for a large board render to finish.
+        self.worker.take();
+    }
+}
+
 impl Viewport {
     fn new() -> Self {
-        Self { texture: None, key: None, error: None }
+        Self {
+            texture: None,
+            texture_key: None,
+            error: None,
+            worker: None,
+            worker_failed: false,
+            requested_key: None,
+            settle_key: None,
+            settle_at: Instant::now(),
+            design_snapshot: None,
+        }
     }
 
     fn prepare(
         &mut self,
         ctx: &egui::Context,
         design: &PcbDesign,
-        view: ViewMode,
-        revision: u64,
-        board_view: BoardView,
-        available: [f32; 2],
+        target: RenderKey,
     ) -> Option<egui::TextureId> {
-        let [width, height] = viewport_size(available, ctx.pixels_per_point());
-        if width < 2 || height < 2 {
+        if target.width < 2 || target.height < 2 {
             return None;
         }
-        let key = RenderKey { width, height, view, revision, board_view: board_view.clone() };
-        if self.key.as_ref() != Some(&key) {
-            self.key = Some(key);
-            match rasterize(design, view, board_view, width, height) {
-                Ok(image) => {
-                    self.error = None;
-                    match self.texture.take() {
-                        Some(mut texture) => {
-                            texture.set(image, TextureOptions::NEAREST);
-                            self.texture = Some(texture);
-                        }
-                        None => {
-                            self.texture = Some(ctx.load_texture(
-                                "kaicad-board",
-                                image,
-                                TextureOptions::NEAREST,
-                            ));
-                        }
+        self.ensure_worker(ctx);
+        self.drain_results(ctx, &target);
+
+        if self.texture_key.as_ref() == Some(&target) {
+            self.requested_key = None;
+            self.settle_key = None;
+            return self.texture.as_ref().map(TextureHandle::id);
+        }
+        self.worker.as_ref()?;
+        if self.requested_key.as_ref() == Some(&target) {
+            return self.texture.as_ref().map(TextureHandle::id);
+        }
+
+        let discrete = self.texture.is_none()
+            || self.texture_key.as_ref().is_none_or(|key| {
+                key.revision != target.revision
+                    || key.view != target.view
+                    || key.board_view.visible_layers != target.board_view.visible_layers
+            });
+        if discrete {
+            self.settle_key = None;
+            self.submit(target, design);
+            return self.texture.as_ref().map(TextureHandle::id);
+        }
+
+        let now = Instant::now();
+        if self.settle_key.as_ref() != Some(&target) {
+            self.settle_key = Some(target.clone());
+            self.settle_at = now + VIEWPORT_SETTLE;
+        }
+        if now >= self.settle_at {
+            self.settle_key = None;
+            self.submit(target, design);
+        } else {
+            let preview = preview_key(&target);
+            if preview == target {
+                if self.requested_key.as_ref() != Some(&target) {
+                    self.submit(target, design);
+                }
+            } else if self.texture_key.as_ref() != Some(&preview)
+                && self.requested_key.as_ref() != Some(&preview)
+            {
+                // Keep a cheap half-size image moving under the pointer. The
+                // full-resolution request above replaces it after the view
+                // stops changing.
+                self.submit(preview, design);
+            }
+            ctx.request_repaint_after(self.settle_at.saturating_duration_since(now));
+        }
+        self.texture.as_ref().map(TextureHandle::id)
+    }
+
+    fn ensure_worker(&mut self, ctx: &egui::Context) {
+        if self.worker.is_some() || self.worker_failed {
+            return;
+        }
+        match spawn_render_worker(ctx) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => {
+                self.worker_failed = true;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn drain_results(&mut self, ctx: &egui::Context, target: &RenderKey) {
+        let mut results = Vec::new();
+        if let Some(worker) = &self.worker {
+            while let Ok(result) = worker.results.try_recv() {
+                results.push(result);
+            }
+        }
+        for result in results {
+            self.accept_result(ctx, result, target);
+        }
+    }
+
+    fn accept_result(&mut self, ctx: &egui::Context, result: RenderResult, target: &RenderKey) {
+        let is_current = self.requested_key.as_ref() == Some(&result.key);
+        let same_scene = result.key.revision == target.revision
+            && result.key.view == target.view
+            && result.key.board_view.visible_layers == target.board_view.visible_layers;
+        let obsolete = self.requested_key.is_none() && result.key != *target;
+        if !same_scene || obsolete {
+            if is_current {
+                self.requested_key = None;
+            }
+            return;
+        }
+        match result.image {
+            Ok(image) => {
+                self.error = None;
+                match self.texture.take() {
+                    Some(mut texture) => {
+                        texture.set(image, TextureOptions::NEAREST);
+                        self.texture = Some(texture);
+                    }
+                    None => {
+                        self.texture =
+                            Some(ctx.load_texture("kaicad-board", image, TextureOptions::NEAREST));
                     }
                 }
-                Err(error) => {
+                self.texture_key = Some(result.key);
+                if is_current {
+                    self.requested_key = None;
+                }
+            }
+            Err(error) => {
+                if is_current {
+                    self.requested_key = None;
+                }
+                if result.key == *target {
                     self.error = Some(error);
                     self.texture = None;
+                    self.texture_key = Some(result.key);
+                    self.settle_key = None;
                 }
             }
         }
-        self.texture.as_ref().map(TextureHandle::id)
+    }
+
+    fn submit(&mut self, target: RenderKey, design: &PcbDesign) {
+        let snapshot = match &self.design_snapshot {
+            Some((revision, snapshot)) if *revision == target.revision => Arc::clone(snapshot),
+            _ => {
+                let snapshot = Arc::new(render_snapshot(design));
+                self.design_snapshot = Some((target.revision, Arc::clone(&snapshot)));
+                snapshot
+            }
+        };
+        self.requested_key = Some(target.clone());
+        self.error = None;
+        if let Some(worker) = &self.worker {
+            if worker.requests.send(RenderRequest { key: target, design: snapshot }).is_err() {
+                self.requested_key = None;
+                self.error = Some("Board renderer stopped.".to_string());
+            }
+        }
     }
 
     fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
-}
 
-#[allow(dead_code)]
-fn rasterize(
-    design: &PcbDesign,
-    view: ViewMode,
-    board_view: BoardView,
-    width: u32,
-    height: u32,
-) -> Result<egui::ColorImage, String> {
-    let config = RendererConfig {
-        window: WindowConfig::new("KaiCad viewport", width, height),
-        ..RendererConfig::default()
-    };
-    let mut renderer =
-        Renderer::new(config).map_err(|error| format!("renderer setup failed: {error}"))?;
-    match view {
-        ViewMode::TwoD => renderer.render_pcb_view(design, board_view),
-        ViewMode::ThreeD => renderer.render_pcb(design, view),
+    /// Where the current texture lands in `rect` for the requested view.
+    ///
+    /// While a new render is pending the old texture is scaled and shifted by
+    /// the difference between its view and the requested view, so pan and zoom
+    /// update on the next frame instead of after the rasterizer finishes.
+    fn image_rect(&self, rect: egui::Rect, design: &PcbDesign, target: &RenderKey) -> egui::Rect {
+        let Some(texture_key) = self.texture_key.as_ref() else {
+            return rect;
+        };
+        if texture_key == target
+            || texture_key.revision != target.revision
+            || texture_key.view != ViewMode::TwoD
+            || target.view != ViewMode::TwoD
+        {
+            return rect;
+        }
+        let Ok(old) = BoardTransform::for_view(
+            design,
+            texture_key.width,
+            texture_key.height,
+            texture_key.board_view.clone(),
+        ) else {
+            return rect;
+        };
+        let Ok(new) = BoardTransform::for_view(
+            design,
+            target.width,
+            target.height,
+            target.board_view.clone(),
+        ) else {
+            return rect;
+        };
+        let map = |old_x: f64, old_y: f64| -> egui::Pos2 {
+            let [board_x, board_y] = old.pixel_to_board(old_x, old_y);
+            let [pixel_x, pixel_y] = new.board_to_pixel(board_x, board_y);
+            rect.min
+                + egui::vec2(
+                    (pixel_x / target.width as f64) as f32 * rect.width(),
+                    (pixel_y / target.height as f64) as f32 * rect.height(),
+                )
+        };
+        let min = map(0.0, 0.0);
+        let max = map(texture_key.width as f64, texture_key.height as f64);
+        if !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite() {
+            return rect;
+        }
+        egui::Rect::from_min_max(min, max)
     }
-    .map_err(|error| format!("renderer failed: {error}"))?;
-    Ok(color_image(renderer.framebuffer()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1840,12 +2595,29 @@ enum DirtyPromptChoice {
     Cancel,
 }
 
+/// Selected wire vertex that is being dragged on the canvas.
+#[derive(Debug, Clone, PartialEq)]
+struct SchematicWireVertexDrag {
+    wire: Uuid,
+    vertex: Point,
+    index: usize,
+}
+
+/// Selected wire segment that is being dragged on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SchematicWireSegmentDrag {
+    wire: Uuid,
+    segment: usize,
+}
+
 /// Preview state for dragging the current schematic selection.
 #[derive(Debug, Clone, PartialEq)]
 struct SchematicDrag {
     selections: Vec<SchematicSelection>,
     start: Point,
     delta: Point,
+    wire_vertex: Option<SchematicWireVertexDrag>,
+    wire_segment: Option<SchematicWireSegmentDrag>,
 }
 
 /// A symbol selected from the catalog and waiting for canvas clicks.
@@ -1877,6 +2649,77 @@ struct SheetPropertiesDialog {
     height: f64,
 }
 
+/// One editable field row in the Symbol Properties dialog.
+#[derive(Debug, Clone)]
+struct SymbolPropertyFieldRow {
+    name: String,
+    value: String,
+    visible: bool,
+    horizontal: FieldHorizontalAlign,
+    vertical: FieldVerticalAlign,
+    is_new: bool,
+}
+
+/// Active notebook page in the Symbol Properties dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolPropertiesTab {
+    General,
+    PinFunctions,
+    EmbeddedFiles,
+}
+
+/// Read-only row shown in the Pin Functions tab.
+#[derive(Debug, Clone)]
+struct SymbolPropertiesPinRow {
+    number: String,
+    name: String,
+    alternate: String,
+    electrical_type: String,
+    graphic_style: String,
+}
+
+/// Request produced by a Symbol Properties dialog button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolPropertiesRequest {
+    None,
+    Ok,
+    Cancel,
+    UpdateFromLibrary,
+    ChangeSymbol,
+    EditSymbol,
+    EditLibrarySymbol,
+    SimulationModel,
+    BrowseFootprint,
+}
+
+/// Modal state for the KiCad-style Symbol Properties dialog.
+#[derive(Debug, Clone)]
+struct SymbolPropertiesDialog {
+    target: Uuid,
+    library_id: String,
+    fields: Vec<SymbolPropertyFieldRow>,
+    tab: SymbolPropertiesTab,
+    selected_field: Option<usize>,
+    error: Option<String>,
+    has_symbol: bool,
+    show_pin_numbers: bool,
+    show_pin_names: bool,
+    exclude_from_simulation: bool,
+    exclude_from_bill_of_materials: bool,
+    exclude_from_board: bool,
+    exclude_from_position_files: bool,
+    do_not_populate: bool,
+    unit: u32,
+    unit_count: u32,
+    body_style: u32,
+    body_style_count: u32,
+    angle_index: usize,
+    mirror: Option<ComponentMirror>,
+    pins: Vec<SymbolPropertiesPinRow>,
+    /// Screen rectangle of the Footprint field's library button, when drawn.
+    footprint_browse_rect: Option<egui::Rect>,
+}
+
 enum PropertyFieldAction {
     Style(String),
     Remove(String),
@@ -1890,7 +2733,7 @@ enum PropertyNewFieldOutcome {
 }
 
 /// Action chosen from the schematic canvas context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum CanvasContextAction {
     OpenSheet(Uuid),
     RotateCounterclockwise,
@@ -1904,6 +2747,8 @@ enum CanvasContextAction {
     PlacePower,
     AddChildSheet,
     UnfoldBus(Uuid),
+    SplitWire(Point, f64),
+    DoglegWire(Point, f64),
     ZoomToFit,
     UnselectAll,
 }
@@ -1916,6 +2761,20 @@ struct SymbolChooserState {
     query: String,
     unit: u32,
     body_style: u32,
+}
+
+/// Modal footprint chooser state opened from the Symbol Properties Footprint field.
+#[derive(Debug, Clone)]
+struct FootprintChooserState {
+    target: Uuid,
+    query: String,
+    selected_library: Option<String>,
+    selected: Option<usize>,
+    pin_count: u32,
+    filters: Vec<String>,
+    filter_by_pin_count: bool,
+    filter_by_footprint_filters: bool,
+    focus_search: bool,
 }
 
 /// Bus member chooser opened by the Unfold from Bus command.
@@ -2037,6 +2896,35 @@ struct BulkLinksState {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct NetClassRow {
+    name: String,
+    members: String,
+    clearance: String,
+    track_width: String,
+    via_drill: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CustomRuleRow {
+    name: String,
+    net_class: String,
+    layer: String,
+    min_clearance: String,
+    min_track_width: String,
+    min_via_drill: String,
+    min_annular_ring: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiffPairRow {
+    name: String,
+    positive_net: Option<Uuid>,
+    negative_net: Option<Uuid>,
+    gap: String,
+    max_length_delta: String,
+}
+
 /// Native KaiCad Studio window.
 pub struct StudioApp {
     state: StudioState,
@@ -2079,6 +2967,7 @@ pub struct StudioApp {
     schematic_assets: SchematicAssets,
     launcher_notice: Notice,
     layer_visibility: LayerVisibility,
+    show_drc_markers: bool,
     grid: GridSetting,
     schematic_grid: SchematicGridSetting,
     schematic_dock_width: f32,
@@ -2111,6 +3000,19 @@ pub struct StudioApp {
     sheet_rename_input: String,
     sheet_delete_target: Option<Uuid>,
     sheet_properties_dialog: Option<SheetPropertiesDialog>,
+    symbol_properties_dialog: Option<SymbolPropertiesDialog>,
+    schematic_colors: theme::SchematicColors,
+    schematic_themes: Vec<theme::SchematicTheme>,
+    schematic_theme_id: String,
+    schematic_theme_dir: Option<PathBuf>,
+    schematic_theme_error: Option<String>,
+    show_new_schematic_theme: bool,
+    new_schematic_theme_name: String,
+    footprint_catalog: FootprintCatalog,
+    footprint_catalog_base: Option<PathBuf>,
+    footprint_metadata_cache: HashMap<PathBuf, Option<FootprintMetadata>>,
+    footprint_preview_cache: HashMap<PathBuf, Option<FootprintPreview>>,
+    footprint_chooser: Option<FootprintChooserState>,
     schematic_move_from: Option<Point>,
     schematic_move_connected: bool,
     find_index: usize,
@@ -2169,6 +3071,16 @@ pub struct StudioApp {
     annotation_numbering: AnnotationNumbering,
     annotation_start_number: u32,
     annotation_messages: Vec<String>,
+    show_board_rules: bool,
+    rule_min_track_width: String,
+    rule_clearance: String,
+    rule_min_via_drill: String,
+    rule_min_annular_ring: String,
+    rule_class_rows: Vec<NetClassRow>,
+    rule_custom_rows: Vec<CustomRuleRow>,
+    rule_pair_rows: Vec<DiffPairRow>,
+    board_zone_name_input: String,
+    board_graphic_text_input: String,
 }
 
 impl StudioApp {
@@ -2238,6 +3150,7 @@ impl StudioApp {
             schematic_assets: SchematicAssets::load(ctx),
             launcher_notice: Notice::info(""),
             layer_visibility: LayerVisibility::default(),
+            show_drc_markers: false,
             grid: GridSetting::default(),
             schematic_grid: SchematicGridSetting::default(),
             schematic_dock_width: SCHEMATIC_DOCK_DEFAULT_WIDTH,
@@ -2269,6 +3182,19 @@ impl StudioApp {
             sheet_rename_input: String::new(),
             sheet_delete_target: None,
             sheet_properties_dialog: None,
+            symbol_properties_dialog: None,
+            schematic_colors: theme::SchematicColors::default_theme(),
+            schematic_themes: Vec::new(),
+            schematic_theme_id: theme::DEFAULT_SCHEMATIC_THEME_ID.to_string(),
+            schematic_theme_dir: None,
+            schematic_theme_error: None,
+            show_new_schematic_theme: false,
+            new_schematic_theme_name: String::new(),
+            footprint_catalog: FootprintCatalog::default(),
+            footprint_catalog_base: None,
+            footprint_metadata_cache: HashMap::new(),
+            footprint_preview_cache: HashMap::new(),
+            footprint_chooser: None,
             schematic_move_from: None,
             schematic_move_connected: false,
             find_index: 0,
@@ -2327,7 +3253,20 @@ impl StudioApp {
             annotation_numbering: AnnotationNumbering::FirstFreeAfterStart,
             annotation_start_number: 0,
             annotation_messages: Vec::new(),
+            show_board_rules: false,
+            rule_min_track_width: String::new(),
+            rule_clearance: String::new(),
+            rule_min_via_drill: String::new(),
+            rule_min_annular_ring: String::new(),
+            rule_class_rows: Vec::new(),
+            rule_custom_rows: Vec::new(),
+            rule_pair_rows: Vec::new(),
+            board_zone_name_input: String::new(),
+            board_graphic_text_input: String::new(),
         };
+        app.schematic_theme_dir = theme::kaicad_colors_dir();
+        app.refresh_schematic_themes();
+        app.apply_schematic_theme_by_id(theme::DEFAULT_SCHEMATIC_THEME_ID);
         app.refresh_schematic_catalog();
         app.sync_board_workspace();
         if let Some(path) = initial_path {
@@ -2386,15 +3325,118 @@ impl StudioApp {
     }
 
     /// Apply persisted schematic display settings from the loaded `.kicad_pro`.
+    /// Rediscover installed and saved schematic color themes.
+    fn refresh_schematic_themes(&mut self) {
+        self.schematic_themes =
+            theme::discover_schematic_themes_with_user_dir(self.schematic_theme_dir.as_deref());
+        if !self.schematic_themes.iter().any(|theme| theme.id == self.schematic_theme_id) {
+            self.reset_schematic_theme();
+        }
+    }
+
+    /// Apply a color theme by id without changing the project file.
+    fn apply_schematic_theme_by_id(&mut self, id: &str) -> bool {
+        let Some(theme) = self.schematic_themes.iter().find(|theme| theme.id == id) else {
+            return false;
+        };
+        self.schematic_theme_id = theme.id.clone();
+        self.schematic_colors = theme.colors;
+        true
+    }
+
+    /// Return the schematic canvas to the built-in KiCad Default palette.
+    fn reset_schematic_theme(&mut self) {
+        if !self.apply_schematic_theme_by_id(theme::DEFAULT_SCHEMATIC_THEME_ID) {
+            self.schematic_theme_id = theme::DEFAULT_SCHEMATIC_THEME_ID.to_string();
+            self.schematic_colors = theme::SchematicColors::default_theme();
+        }
+    }
+
+    fn create_schematic_theme(&mut self) {
+        let name = self.new_schematic_theme_name.trim().to_string();
+        if name.is_empty() {
+            self.schematic_theme_error = Some("Enter a theme name.".to_string());
+            return;
+        }
+        if self.schematic_themes.iter().any(|theme| theme.name.eq_ignore_ascii_case(&name)) {
+            self.schematic_theme_error = Some("A theme with this name already exists.".to_string());
+            return;
+        }
+        let Some(directory) = self.schematic_theme_dir.clone() else {
+            self.schematic_theme_error =
+                Some("Could not find a user config directory for color themes.".to_string());
+            return;
+        };
+        let palette = self.schematic_colors;
+        match theme::save_schematic_theme_in(&directory, &name, &palette) {
+            Ok(path) => {
+                self.refresh_schematic_themes();
+                let id = path.display().to_string();
+                if !self.apply_schematic_theme_by_id(&id) {
+                    self.schematic_theme_id = id;
+                    self.schematic_colors = palette;
+                }
+                self.schematic_theme_error = None;
+                self.show_new_schematic_theme = false;
+                self.persist_project_display_settings();
+            }
+            Err(error) => self.schematic_theme_error = Some(error),
+        }
+    }
+
+    fn new_schematic_theme_window(&mut self, ctx: &egui::Context) {
+        if !self.show_new_schematic_theme {
+            return;
+        }
+        let mut open = true;
+        let mut create = false;
+        let mut cancel = false;
+        egui::Window::new("New Color Theme")
+            .id(egui::Id::new("kaicad-new-schematic-theme-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Theme name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_schematic_theme_name)
+                        .desired_width(f32::INFINITY),
+                );
+                if let Some(error) = &self.schematic_theme_error {
+                    ui.colored_label(ERROR_COLOR, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked() {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if create {
+            self.create_schematic_theme();
+        } else if cancel || !open {
+            self.show_new_schematic_theme = false;
+            self.schematic_theme_error = None;
+        }
+    }
+
     fn load_project_display_settings(&mut self) {
         let Some(settings) = self
             .loaded_project
             .as_ref()
             .and_then(|bundle| bundle.project.as_ref())
             .and_then(|project| project.value.get("kaicad"))
+            .cloned()
         else {
             return;
         };
+        if let Some(id) = settings.get("schematic_theme").and_then(serde_json::Value::as_str) {
+            self.apply_schematic_theme_by_id(id);
+        }
         if let Some(visible) = settings.get("show_grid").and_then(serde_json::Value::as_bool) {
             self.grid.visible = visible;
         }
@@ -2543,6 +3585,7 @@ impl StudioApp {
             .collect();
         let settings = serde_json::json!({
             "show_grid": self.grid.visible,
+            "schematic_theme": self.schematic_theme_id,
             "units": match self.units {
                 Units::Millimetres => "mm",
                 Units::Mils => "mil",
@@ -2775,6 +3818,7 @@ impl StudioApp {
             .is_some_and(|loaded| same_file_path(loaded, path));
         self.loaded_project = Some(bundle);
         self.project_tree = Some(tree);
+        self.reset_schematic_theme();
         self.load_project_display_settings();
         self.refresh_schematic_catalog();
         if !same_project {
@@ -2856,6 +3900,14 @@ impl StudioApp {
         self.bulk_links = None;
         self.show_annotate_schematic = false;
         self.annotation_messages.clear();
+        self.reset_schematic_theme();
+        self.schematic_theme_error = None;
+        self.show_new_schematic_theme = false;
+        self.footprint_chooser = None;
+        self.footprint_catalog = FootprintCatalog::default();
+        self.footprint_catalog_base = None;
+        self.footprint_metadata_cache.clear();
+        self.footprint_preview_cache.clear();
         self.launcher_notice = Notice::info("Project closed.");
         self.schematic_notice = Notice::info("Project closed.");
         self.refresh_schematic_catalog();
@@ -3058,6 +4110,7 @@ impl StudioApp {
 
     fn new_board_now(&mut self) {
         self.state.reset_blank();
+        self.show_drc_markers = false;
         self.path_input.clear();
         self.mode = StudioMode::Board;
         self.sync_board_workspace();
@@ -3075,6 +4128,7 @@ impl StudioApp {
 
     fn new_demo_board_now(&mut self) {
         self.state.reset_demo();
+        self.show_drc_markers = false;
         self.path_input.clear();
         self.mode = StudioMode::Board;
         self.sync_board_workspace();
@@ -3098,6 +4152,7 @@ impl StudioApp {
         match self.state.open_path(&path) {
             Ok(()) => {
                 self.path_input = path.display().to_string();
+                self.show_drc_markers = false;
                 self.mode = StudioMode::Board;
                 self.sync_board_workspace();
                 self.recent_documents.remember(LauncherDocumentKind::Board, &path);
@@ -3684,6 +4739,8 @@ impl StudioApp {
         }
 
         let modal_open = self.symbol_chooser.is_some()
+            || self.footprint_chooser.is_some()
+            || self.show_new_schematic_theme
             || self.show_about
             || self.show_hotkeys
             || self.show_preferences
@@ -3697,7 +4754,8 @@ impl StudioApp {
             || self.show_update_symbols
             || self.symbol_compare.is_some()
             || self.bulk_links.is_some()
-            || self.show_annotate_schematic;
+            || self.show_annotate_schematic
+            || (self.mode == StudioMode::Board && self.show_board_rules);
         if self.mode == StudioMode::Board && !typing && self.file_dialog.is_none() && !modal_open {
             let none = egui::Modifiers::NONE;
             let shift = egui::Modifiers::SHIFT;
@@ -3718,6 +4776,8 @@ impl StudioApp {
                 duplicate,
                 select_all,
                 switch_layer,
+                finish_draw,
+                run_drc,
             ) = ctx.input_mut(|input| {
                 (
                     input.consume_key(none, egui::Key::Delete)
@@ -3737,6 +4797,8 @@ impl StudioApp {
                     input.consume_key(command, egui::Key::D),
                     input.consume_key(command, egui::Key::A),
                     input.consume_key(none, egui::Key::V),
+                    input.consume_key(none, egui::Key::Enter),
+                    input.consume_key(none, egui::Key::F5),
                 )
             });
             if delete && self.state.selection().is_some() {
@@ -3776,6 +4838,16 @@ impl StudioApp {
             }
             if switch_layer && self.state.tool() == StudioTool::Route {
                 self.state.switch_route_layer();
+            }
+            if finish_draw
+                && self.state.draw_tool().is_some_and(BoardDrawTool::is_polygon)
+                && !self.state.draw_points().is_empty()
+            {
+                let _ = self.state.finish_draw();
+            }
+            if run_drc {
+                self.state.run_drc_checks();
+                self.show_drc_markers = true;
             }
         }
 
@@ -4256,6 +5328,13 @@ impl StudioApp {
                 self.state.cancel_drag();
                 self.state.set_status("Drag cancelled.", NoticeKind::Info);
                 ctx.request_repaint();
+            } else if self.mode == StudioMode::Board && self.state.draw_tool().is_some() {
+                if self.state.draw_points().is_empty() {
+                    self.state.set_tool(StudioTool::Inspect);
+                } else {
+                    self.state.cancel_draw();
+                }
+                ctx.request_repaint();
             } else if self.mode == StudioMode::Board && self.board_box_select.take().is_some() {
                 self.state.set_status("Rectangle selection cancelled.", NoticeKind::Info);
                 ctx.request_repaint();
@@ -4388,9 +5467,790 @@ impl StudioApp {
             return;
         }
         self.show_properties = true;
+        self.symbol_properties_dialog = None;
         self.focus_property_field = field;
         let label = field.unwrap_or("component");
         self.schematic_notice = Notice::info(format!("Edit {label} in Properties."));
+    }
+
+    fn open_symbol_properties_dialog(&mut self) {
+        let (component, symbol) = match self.schematic.as_ref() {
+            Some(document) => match document.selected_component() {
+                Some(component) => {
+                    let symbol = resolve_schematic_symbol(document.data(), component).cloned();
+                    (component.clone(), symbol)
+                }
+                None => {
+                    self.focus_property_field(None);
+                    return;
+                }
+            },
+            None => {
+                self.focus_property_field(None);
+                return;
+            }
+        };
+        self.show_properties = true;
+        self.focus_property_field = None;
+        if self
+            .symbol_properties_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.target == component.id)
+        {
+            return;
+        }
+        let fields: Vec<SymbolPropertyFieldRow> = component
+            .properties
+            .iter()
+            .map(|property| {
+                let placement = component
+                    .property_placements
+                    .iter()
+                    .find(|placement| placement.name == property.name);
+                let visible = component_field_visible(&component, &property.name);
+                let horizontal = placement.map_or(FieldHorizontalAlign::Center, |placement| {
+                    FieldHorizontalAlign::from_placement(placement)
+                });
+                let vertical = placement.map_or(FieldVerticalAlign::Center, |placement| {
+                    FieldVerticalAlign::from_placement(placement)
+                });
+                SymbolPropertyFieldRow {
+                    name: property.name.clone(),
+                    value: property.value.clone(),
+                    visible,
+                    horizontal,
+                    vertical,
+                    is_new: false,
+                }
+            })
+            .collect();
+        let pins = symbol
+            .as_ref()
+            .map(|symbol| {
+                symbol
+                    .pins
+                    .iter()
+                    .filter(|pin| symbol_pin_applies(pin, &component))
+                    .map(|pin| {
+                        let alternate = if pin.alternates.is_empty() {
+                            String::new()
+                        } else {
+                            component
+                                .pins
+                                .iter()
+                                .find(|placed| {
+                                    placed.number == pin.number && !placed.alternate.is_empty()
+                                })
+                                .map_or_else(|| pin.name.clone(), |placed| placed.alternate.clone())
+                        };
+                        SymbolPropertiesPinRow {
+                            number: pin.number.clone(),
+                            name: if pin.name == "~" { String::new() } else { pin.name.clone() },
+                            alternate,
+                            electrical_type: pin_type_dialog_label(pin.electrical_type).to_string(),
+                            graphic_style: pin_graphic_dialog_label(&pin.graphic).to_string(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unit_count = symbol.as_ref().map_or(1, SymbolCatalog::unit_count);
+        let body_style_count = symbol.as_ref().map_or(1, symbol_body_style_count);
+        let selected_field = (!fields.is_empty()).then_some(0);
+        self.symbol_properties_dialog = Some(SymbolPropertiesDialog {
+            target: component.id,
+            library_id: component_library_key(&component),
+            fields,
+            tab: SymbolPropertiesTab::General,
+            selected_field,
+            error: None,
+            has_symbol: symbol.is_some(),
+            show_pin_numbers: symbol.as_ref().is_none_or(|symbol| symbol.pin_numbers_visible),
+            show_pin_names: symbol.as_ref().is_none_or(|symbol| symbol.pin_names_visible),
+            exclude_from_simulation: ComponentAttribute::ExcludeFromSimulation.excluded(&component),
+            exclude_from_bill_of_materials: ComponentAttribute::ExcludeFromBillOfMaterials
+                .excluded(&component),
+            exclude_from_board: ComponentAttribute::ExcludeFromBoard.excluded(&component),
+            exclude_from_position_files: ComponentAttribute::ExcludeFromPositionFiles
+                .excluded(&component),
+            do_not_populate: ComponentAttribute::DoNotPopulate.excluded(&component),
+            unit: component.placement.unit.max(1),
+            unit_count: unit_count.max(1),
+            body_style: component.placement.body_style.max(1),
+            body_style_count: body_style_count.max(1),
+            angle_index: rotation_to_angle_index(component.placement.rotation),
+            mirror: component.placement.mirror,
+            pins,
+            footprint_browse_rect: None,
+        });
+        self.schematic_notice = Notice::info(format!(
+            "Opened Symbol Properties for {}.",
+            component.reference_designator
+        ));
+    }
+
+    fn apply_schematic_field_visibility(&mut self, name: &str, visible: bool) {
+        let result = self.schematic.as_mut().map(|document| {
+            document.apply_selected_component_field_dialog(&[], &[(name.to_string(), visible)])
+        });
+        self.schematic_notice = match result {
+            Some(Ok(true)) => {
+                self.schematic_erc = None;
+                Notice::info(if visible {
+                    format!("Showing field {name}.")
+                } else {
+                    format!("Hiding field {name}.")
+                })
+            }
+            Some(Ok(false)) => Notice::info(format!("Visibility of {name} is unchanged.")),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn apply_symbol_properties_dialog(&mut self) -> bool {
+        let Some(dialog) = self.symbol_properties_dialog.clone() else {
+            return false;
+        };
+        let target_selected = self
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::selected_component)
+            .is_some_and(|component| component.id == dialog.target);
+        if !target_selected {
+            self.symbol_properties_dialog = None;
+            self.schematic_notice =
+                Notice::error("The selected symbol changed before the dialog was applied.");
+            return false;
+        }
+        let fields: Vec<SymbolPropertiesFieldEdit> = dialog
+            .fields
+            .iter()
+            .map(|row| SymbolPropertiesFieldEdit {
+                name: row.name.clone(),
+                value: row.value.clone(),
+                visible: row.visible,
+                horizontal: row.horizontal,
+                vertical: row.vertical,
+            })
+            .collect();
+        let edits = SymbolPropertiesDialogEdits {
+            fields,
+            attributes: vec![
+                (ComponentAttribute::ExcludeFromSimulation, dialog.exclude_from_simulation),
+                (
+                    ComponentAttribute::ExcludeFromBillOfMaterials,
+                    dialog.exclude_from_bill_of_materials,
+                ),
+                (ComponentAttribute::ExcludeFromBoard, dialog.exclude_from_board),
+                (ComponentAttribute::ExcludeFromPositionFiles, dialog.exclude_from_position_files),
+                (ComponentAttribute::DoNotPopulate, dialog.do_not_populate),
+            ],
+            rotation: Some(angle_index_to_rotation(dialog.angle_index)),
+            mirror: Some(dialog.mirror),
+            unit: (dialog.unit_count > 1).then_some(dialog.unit),
+            body_style: (dialog.body_style_count > 1).then_some(dialog.body_style),
+            pin_numbers_visible: dialog.has_symbol.then_some(dialog.show_pin_numbers),
+            pin_names_visible: dialog.has_symbol.then_some(dialog.show_pin_names),
+        };
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.apply_selected_component_properties_dialog(&edits));
+        match result {
+            Some(Ok(changed)) => {
+                self.symbol_properties_dialog = None;
+                self.schematic_erc = None;
+                self.schematic_property_component = None;
+                self.sync_schematic_property_editor();
+                self.schematic_notice = Notice::info(if changed {
+                    "Updated symbol properties."
+                } else {
+                    "No symbol property changes to apply."
+                });
+                true
+            }
+            Some(Err(error)) => {
+                if let Some(dialog) = self.symbol_properties_dialog.as_mut() {
+                    dialog.error = Some(error.to_string());
+                }
+                self.schematic_notice = Notice::error(error.to_string());
+                false
+            }
+            None => {
+                self.schematic_notice = Notice::error("No schematic is open.");
+                false
+            }
+        }
+    }
+
+    fn refresh_footprint_catalog(&mut self) {
+        let base = self.project_base_dir();
+        let table =
+            self.loaded_project.as_ref().and_then(|bundle| bundle.footprint_library_table.as_ref());
+        self.footprint_catalog = FootprintCatalog::load(&base, table);
+        self.footprint_catalog_base = Some(base);
+        self.footprint_metadata_cache.clear();
+        self.footprint_preview_cache.clear();
+    }
+
+    fn footprint_catalog_ready(&self, base: &Path) -> bool {
+        self.footprint_catalog_base.as_deref() == Some(base)
+            && !self.footprint_catalog.choices().is_empty()
+    }
+
+    fn open_footprint_chooser(&mut self) {
+        let Some(dialog) = self.symbol_properties_dialog.as_ref() else {
+            return;
+        };
+        if self.footprint_chooser.is_some() {
+            return;
+        }
+        let target = dialog.target;
+        let current_value = dialog
+            .fields
+            .iter()
+            .find(|row| row.name == "Footprint")
+            .map(|row| row.value.trim().to_string())
+            .unwrap_or_default();
+        let base = self.project_base_dir();
+        if !self.footprint_catalog_ready(&base) {
+            self.refresh_footprint_catalog();
+        }
+        let (pin_count, filters) = self
+            .schematic
+            .as_ref()
+            .and_then(|document| {
+                let component = document.selected_component()?;
+                if component.id != target {
+                    return None;
+                }
+                let symbol = resolve_schematic_symbol(document.data(), component);
+                let pin_count = symbol.map(crate::footprint_catalog::symbol_pin_count).unwrap_or(0);
+                let filters = symbol
+                    .and_then(|symbol| {
+                        symbol.properties.iter().find(|property| property.name == "ki_fp_filters")
+                    })
+                    .map(|property| {
+                        crate::footprint_catalog::symbol_footprint_filters(&property.value)
+                    })
+                    .unwrap_or_default();
+                Some((pin_count, filters))
+            })
+            .unwrap_or((0, Vec::new()));
+        let (selected, selected_library) = self
+            .footprint_catalog
+            .find(&current_value)
+            .and_then(|choice| {
+                let index = self
+                    .footprint_catalog
+                    .choices()
+                    .iter()
+                    .position(|candidate| candidate.library_id == choice.library_id)?;
+                Some((Some(index), Some(choice.library.clone())))
+            })
+            .unwrap_or((None, None));
+        self.footprint_chooser = Some(FootprintChooserState {
+            target,
+            query: String::new(),
+            selected_library,
+            selected,
+            pin_count,
+            filters,
+            filter_by_pin_count: false,
+            filter_by_footprint_filters: false,
+            focus_search: true,
+        });
+    }
+
+    fn filtered_footprint_indices(&mut self, state: &FootprintChooserState) -> Vec<usize> {
+        let pin_filter = state.filter_by_pin_count && state.pin_count > 0;
+        let filters_active = state.filter_by_footprint_filters && !state.filters.is_empty();
+        let mut candidates = Vec::new();
+        for (index, choice) in self.footprint_catalog.choices().iter().enumerate() {
+            if state.selected_library.as_deref().is_some_and(|library| choice.library != library) {
+                continue;
+            }
+            if !crate::footprint_catalog::choice_matches_query(choice, &state.query) {
+                continue;
+            }
+            if filters_active
+                && !crate::footprint_catalog::choice_matches_filters(choice, &state.filters)
+            {
+                continue;
+            }
+            candidates.push(index);
+        }
+        if !pin_filter {
+            return candidates;
+        }
+        let mut retained = Vec::new();
+        for index in candidates {
+            let Some(path) = self
+                .footprint_catalog
+                .choices()
+                .get(index)
+                .map(|choice| choice.source_path.clone())
+            else {
+                continue;
+            };
+            let pin_count = self.footprint_metadata(&path).map_or(0, |metadata| metadata.pin_count);
+            if pin_count == state.pin_count {
+                retained.push(index);
+            }
+        }
+        retained
+    }
+
+    fn footprint_metadata(&mut self, path: &Path) -> Option<FootprintMetadata> {
+        if !self.footprint_metadata_cache.contains_key(path) {
+            let metadata = crate::footprint_catalog::read_footprint_metadata(path).ok();
+            self.footprint_metadata_cache.insert(path.to_path_buf(), metadata);
+        }
+        self.footprint_metadata_cache.get(path).and_then(Option::as_ref).cloned()
+    }
+
+    fn footprint_preview(&mut self, path: &Path) -> Option<FootprintPreview> {
+        if !self.footprint_preview_cache.contains_key(path) {
+            let preview = crate::footprint_catalog::read_footprint_preview(path).ok();
+            self.footprint_preview_cache.insert(path.to_path_buf(), preview);
+        }
+        self.footprint_preview_cache.get(path).and_then(Option::as_ref).cloned()
+    }
+
+    /// Write a chosen footprint into the still-open Symbol Properties dialog.
+    fn apply_footprint_choice(&mut self, choice: &FootprintChoice) {
+        let Some(dialog) = self.symbol_properties_dialog.as_mut() else {
+            return;
+        };
+        if let Some(index) = dialog.fields.iter().position(|row| row.name == "Footprint") {
+            dialog.fields[index].value = choice.library_id.clone();
+            dialog.selected_field = Some(index);
+        } else {
+            dialog.fields.push(SymbolPropertyFieldRow {
+                name: "Footprint".to_string(),
+                value: choice.library_id.clone(),
+                visible: false,
+                horizontal: FieldHorizontalAlign::Center,
+                vertical: FieldVerticalAlign::Center,
+                is_new: false,
+            });
+            dialog.selected_field = Some(dialog.fields.len() - 1);
+        }
+        dialog.error = None;
+    }
+
+    fn footprint_chooser_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.footprint_chooser.take() else {
+            return;
+        };
+        if self.symbol_properties_dialog.as_ref().is_none_or(|dialog| dialog.target != state.target)
+        {
+            return;
+        }
+        let filtered = self.filtered_footprint_indices(&state);
+        if state.selected.is_some_and(|index| !filtered.contains(&index)) {
+            state.selected = None;
+        }
+        let selected_choice =
+            state.selected.and_then(|index| self.footprint_catalog.choices().get(index)).cloned();
+        let selected_metadata = selected_choice
+            .as_ref()
+            .and_then(|choice| self.footprint_metadata(&choice.source_path));
+        let selected_preview =
+            selected_choice.as_ref().and_then(|choice| self.footprint_preview(&choice.source_path));
+        let libraries: Vec<(String, usize)> = self
+            .footprint_catalog
+            .libraries()
+            .iter()
+            .map(|library| (library.nickname.clone(), library.footprint_count))
+            .collect();
+        let total_choices = self.footprint_catalog.choices().len();
+        let warning_count = self.footprint_catalog.warnings().len();
+        let catalog = &self.footprint_catalog;
+        let mut window_open = true;
+        let mut accept = false;
+        let mut cancel = false;
+        let mut changed = false;
+        egui::Window::new("Footprint Chooser")
+            .id(egui::Id::new("kaicad-footprint-chooser-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::vec2(940.0, 580.0))
+            .min_width(760.0)
+            .min_height(420.0)
+            .open(&mut window_open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search");
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .hint_text("Search footprints (use * and ? wildcards)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if state.focus_search {
+                        response.request_focus();
+                        state.focus_search = false;
+                    }
+                    if response.changed() {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if state.pin_count > 0 {
+                        let response = ui.checkbox(
+                            &mut state.filter_by_pin_count,
+                            format!("Filter by pin count ({})", state.pin_count),
+                        );
+                        if response.changed() {
+                            changed = true;
+                        }
+                    }
+                    if !state.filters.is_empty() {
+                        let response = ui.checkbox(
+                            &mut state.filter_by_footprint_filters,
+                            format!("Apply footprint filters ({})", state.filters.join(" ")),
+                        );
+                        if response.changed() {
+                            changed = true;
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} footprint(s) shown; {warning_count} library table warning(s).",
+                        filtered.len()
+                    ))
+                    .weak()
+                    .small(),
+                );
+                ui.separator();
+                let footer_reserve =
+                    ui.spacing().interact_size.y + ui.spacing().item_spacing.y * 3.0 + 4.0;
+                let columns_height = (ui.available_height() - footer_reserve).max(160.0);
+                let mut picked_library: Option<Option<String>> = None;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), columns_height),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(200.0);
+                            ui.set_max_width(210.0);
+                            ui.label(RichText::new("Libraries").strong());
+                            egui::ScrollArea::vertical()
+                                .id_salt("kaicad-footprint-chooser-libraries")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            state.selected_library.is_none(),
+                                            format!("All Libraries ({total_choices})"),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_library = Some(None);
+                                    }
+                                    for (nickname, count) in &libraries {
+                                        let selected = state.selected_library.as_deref()
+                                            == Some(nickname.as_str());
+                                        if ui
+                                            .selectable_label(
+                                                selected,
+                                                format!("{nickname} ({count})"),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked_library = Some(Some(nickname.clone()));
+                                        }
+                                    }
+                                });
+                        });
+                        ui.separator();
+                        ui.vertical(|ui| {
+                            ui.set_min_width(330.0);
+                            ui.set_max_width(350.0);
+                            ui.label(RichText::new("Footprints").strong());
+                            if filtered.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No footprints match the current search and filters.",
+                                    )
+                                    .weak()
+                                    .small(),
+                                );
+                            } else {
+                                let row_height = 20.0;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("kaicad-footprint-chooser-list")
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, row_height, filtered.len(), |ui, range| {
+                                        for row in range {
+                                            let Some(index) = filtered.get(row).copied() else {
+                                                continue;
+                                            };
+                                            let Some(choice) = catalog.choices().get(index) else {
+                                                continue;
+                                            };
+                                            let selected = state.selected == Some(index);
+                                            let label = if state.selected_library.is_some() {
+                                                choice.name.clone()
+                                            } else {
+                                                choice.library_id.clone()
+                                            };
+                                            let response = ui
+                                                .allocate_ui_with_layout(
+                                                    egui::vec2(ui.available_width(), row_height),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.selectable_label(
+                                                            selected,
+                                                            RichText::new(label).small(),
+                                                        )
+                                                        .on_hover_text(&choice.library_id)
+                                                    },
+                                                )
+                                                .inner;
+                                            if response.clicked() {
+                                                state.selected = Some(index);
+                                                changed = true;
+                                            }
+                                            if response.double_clicked() {
+                                                state.selected = Some(index);
+                                                accept = true;
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        ui.separator();
+                        ui.vertical(|ui| {
+                            ui.set_min_width(250.0);
+                            if let Some(choice) = &selected_choice {
+                                ui.label(RichText::new(&choice.library_id).strong());
+                                let (preview_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width().max(200.0), 170.0),
+                                    egui::Sense::hover(),
+                                );
+                                paint_footprint_preview(
+                                    ui.painter(),
+                                    preview_rect,
+                                    selected_preview.as_ref(),
+                                );
+                                if let Some(metadata) = &selected_metadata {
+                                    if !metadata.description.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Description: {}",
+                                                metadata.description
+                                            ))
+                                            .small(),
+                                        );
+                                    }
+                                    if !metadata.tags.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("Tags: {}", metadata.tags))
+                                                .small(),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("Pin count: {}", metadata.pin_count))
+                                            .small(),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Could not read footprint details.")
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(choice.source_path.display().to_string())
+                                        .weak()
+                                        .small(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Select a footprint to preview it.")
+                                        .weak()
+                                        .small(),
+                                );
+                            }
+                        });
+                    },
+                );
+                if let Some(library) = picked_library
+                    && state.selected_library != library
+                {
+                    state.selected_library = library;
+                    changed = true;
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(state.selected.is_some(), egui::Button::new("OK")).clicked() {
+                        accept = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if state.selected.is_none() {
+                        ui.label(
+                            RichText::new("Select a footprint, then click OK or double-click it.")
+                                .weak()
+                                .small(),
+                        );
+                    }
+                });
+            });
+        let chosen = state.selected.and_then(|index| catalog.choices().get(index)).cloned();
+        if !window_open || cancel || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.footprint_chooser = None;
+            return;
+        }
+        let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter));
+        if (accept || enter)
+            && let Some(choice) = chosen
+        {
+            self.footprint_chooser = None;
+            self.apply_footprint_choice(&choice);
+            return;
+        }
+        self.footprint_chooser = Some(state);
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
+    fn symbol_properties_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.symbol_properties_dialog.clone() else {
+            return;
+        };
+        let target_selected = self
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::selected_component)
+            .is_some_and(|component| component.id == dialog.target);
+        if !target_selected {
+            self.symbol_properties_dialog = None;
+            self.footprint_chooser = None;
+            return;
+        }
+        let chooser_open = self.footprint_chooser.is_some();
+        let mut open = true;
+        let mut request = SymbolPropertiesRequest::None;
+        egui::Window::new("Symbol Properties")
+            .id(egui::Id::new("kaicad-symbol-properties-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::vec2(990.0, 555.0))
+            .min_width(920.0)
+            .min_height(500.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if chooser_open {
+                    ui.disable();
+                }
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                    let width = ui.available_width().max(900.0);
+                    symbol_properties_tab_bar(ui, &mut dialog.tab);
+                    ui.add_space(6.0);
+                    let remaining_height = ui.available_height();
+                    let bottom_height = 32.0;
+                    let content_height = if remaining_height.is_finite() {
+                        (remaining_height - bottom_height - 12.0).max(420.0)
+                    } else {
+                        465.0
+                    };
+                    match dialog.tab {
+                        SymbolPropertiesTab::General => {
+                            let lower_height = 198.0;
+                            let fields_height = (content_height - lower_height - 10.0).max(230.0);
+                            if symbol_properties_fields_group(
+                                ui,
+                                &mut dialog,
+                                egui::vec2(width, fields_height),
+                            ) {
+                                request = SymbolPropertiesRequest::BrowseFootprint;
+                            }
+                            ui.add_space(8.0);
+                            symbol_properties_lower_row(
+                                ui,
+                                &mut dialog,
+                                width,
+                                lower_height,
+                                &mut request,
+                            );
+                        }
+                        SymbolPropertiesTab::PinFunctions => {
+                            symbol_properties_pin_functions_page(
+                                ui,
+                                &dialog,
+                                egui::vec2(width, content_height),
+                            );
+                        }
+                        SymbolPropertiesTab::EmbeddedFiles => {
+                            symbol_properties_embedded_files_page(
+                                ui,
+                                egui::vec2(width, content_height),
+                            );
+                        }
+                    }
+                    if let Some(error) = &dialog.error {
+                        ui.add_space(4.0);
+                        ui.colored_label(ERROR_COLOR, error);
+                    }
+                    ui.add_space(4.0);
+                    let bottom = symbol_properties_bottom_bar(ui, &mut dialog, width);
+                    if bottom != SymbolPropertiesRequest::None {
+                        request = bottom;
+                    }
+                });
+            });
+        match request {
+            SymbolPropertiesRequest::Ok => {
+                self.symbol_properties_dialog = Some(dialog);
+                self.apply_symbol_properties_dialog();
+            }
+            SymbolPropertiesRequest::UpdateFromLibrary => {
+                self.symbol_properties_dialog = Some(dialog);
+                if self.apply_symbol_properties_dialog() {
+                    self.open_update_symbols_dialog();
+                    self.update_symbols_selected_only = true;
+                }
+            }
+            SymbolPropertiesRequest::ChangeSymbol => {
+                self.symbol_properties_dialog = Some(dialog);
+                if self.apply_symbol_properties_dialog() {
+                    self.open_bulk_edit_links();
+                }
+            }
+            SymbolPropertiesRequest::EditSymbol | SymbolPropertiesRequest::EditLibrarySymbol => {
+                self.symbol_properties_dialog = Some(dialog);
+                self.schematic_notice =
+                    Notice::info("Symbol Editor is not implemented in KaiCad yet.");
+            }
+            SymbolPropertiesRequest::SimulationModel => {
+                self.symbol_properties_dialog = Some(dialog);
+                self.schematic_notice =
+                    Notice::info("Simulation Model is not implemented in KaiCad yet.");
+            }
+            SymbolPropertiesRequest::BrowseFootprint => {
+                self.symbol_properties_dialog = Some(dialog);
+                self.open_footprint_chooser();
+            }
+            SymbolPropertiesRequest::Cancel => {
+                self.symbol_properties_dialog = None;
+                self.footprint_chooser = None;
+            }
+            SymbolPropertiesRequest::None => {
+                if open {
+                    self.symbol_properties_dialog = Some(dialog);
+                } else {
+                    self.symbol_properties_dialog = None;
+                }
+            }
+        }
     }
 
     fn autoplace_selected_fields(&mut self) {
@@ -4612,6 +6472,8 @@ impl StudioApp {
         self.schematic_directive_component_class_input.clear();
         self.schematic_add_field_active = false;
         self.schematic_field_style_target = None;
+        self.symbol_properties_dialog = None;
+        self.footprint_chooser = None;
     }
 
     fn sync_schematic_property_editor(&mut self) {
@@ -5380,10 +7242,38 @@ impl StudioApp {
             {
                 return false;
             }
+            let (wire_vertex, wire_segment) = match document.selections() {
+                [SchematicSelection::Wire(id)] => {
+                    let hit = document.active_sheet().and_then(|sheet| {
+                        let wire = sheet.wires.iter().find(|wire| wire.id == *id)?;
+                        if let Some((index, point)) = wire
+                            .points
+                            .iter()
+                            .enumerate()
+                            .find(|(_, point)| point.distance_to(&start) <= tolerance)
+                        {
+                            return Some((
+                                Some(SchematicWireVertexDrag { wire: *id, vertex: *point, index }),
+                                None,
+                            ));
+                        }
+                        let (segment, _, distance) =
+                            nearest_segment_projection(&wire.points, start)?;
+                        (distance <= tolerance).then_some((
+                            None,
+                            Some(SchematicWireSegmentDrag { wire: *id, segment }),
+                        ))
+                    });
+                    hit.unwrap_or((None, None))
+                }
+                _ => (None, None),
+            };
             SchematicDrag {
                 selections: document.selections().to_vec(),
                 start,
                 delta: Point::new(0.0, 0.0),
+                wire_vertex,
+                wire_segment,
             }
         };
         self.schematic_drag = Some(drag);
@@ -5428,6 +7318,68 @@ impl StudioApp {
                 delta.x, delta.y
             )),
             Some(Ok(false)) => Notice::info("The selection did not move."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn commit_schematic_drag(&mut self, drag: SchematicDrag) {
+        self.schematic_drag = None;
+        if let Some(vertex) = drag.wire_vertex {
+            let target = Point::new(vertex.vertex.x + drag.delta.x, vertex.vertex.y + drag.delta.y);
+            let result = self
+                .schematic
+                .as_mut()
+                .map(|document| document.move_selected_wire_vertex(vertex.vertex, target));
+            self.schematic_notice = match result {
+                Some(Ok(true)) => Notice::info(format!(
+                    "Dragged the wire vertex to {:.2}, {:.2} mm and kept attached objects connected.",
+                    target.x, target.y
+                )),
+                Some(Ok(false)) => Notice::info("The wire vertex did not move."),
+                Some(Err(error)) => Notice::error(error.to_string()),
+                None => Notice::error("No schematic is open."),
+            };
+            return;
+        }
+        if let Some(segment) = drag.wire_segment {
+            let result = self
+                .schematic
+                .as_mut()
+                .map(|document| document.move_selected_wire_segment(segment.segment, drag.delta));
+            self.schematic_notice = match result {
+                Some(Ok(true)) => Notice::info(format!(
+                    "Dragged the wire segment by {:.2}, {:.2} mm and maintained junctions.",
+                    drag.delta.x, drag.delta.y
+                )),
+                Some(Ok(false)) => Notice::info("The wire segment did not move."),
+                Some(Err(error)) => Notice::error(error.to_string()),
+                None => Notice::error("No schematic is open."),
+            };
+            return;
+        }
+        self.drag_schematic_selection(drag.delta);
+    }
+
+    fn split_schematic_wire_at(&mut self, point: Point, tolerance: f64) {
+        self.schematic_drag = None;
+        let result =
+            self.schematic.as_mut().map(|document| document.split_selected_wire(point, tolerance));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info("Split the selected wire into two wires."),
+            Some(Ok(false)) => Notice::info("No wire was split at that point."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn dogleg_schematic_wire_at(&mut self, point: Point, tolerance: f64) {
+        self.schematic_drag = None;
+        let result =
+            self.schematic.as_mut().map(|document| document.dogleg_selected_wire(point, tolerance));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info("Added a 45-degree bend to the selected wire."),
+            Some(Ok(false)) => Notice::info("No 45-degree bend was added."),
             Some(Err(error)) => Notice::error(error.to_string()),
             None => Notice::error("No schematic is open."),
         };
@@ -5480,6 +7432,11 @@ impl StudioApp {
                 }
             });
         });
+    }
+
+    fn choose_board_draw_tool(&mut self, tool: StudioTool) {
+        self.state.set_view(ViewMode::TwoD);
+        self.state.set_tool(tool);
     }
 
     fn board_menu_entries(&mut self, ui: &mut egui::Ui) {
@@ -5631,10 +7588,33 @@ impl StudioApp {
                 );
                 ui.close();
             }
+            ui.separator();
+            if ui.button("Zone...").clicked() {
+                self.choose_board_draw_tool(StudioTool::Zone);
+                ui.close();
+            }
+            if ui.button("Keepout...").clicked() {
+                self.choose_board_draw_tool(StudioTool::Keepout);
+                ui.close();
+            }
+            for (label, tool) in [
+                ("Line", StudioTool::Line),
+                ("Rectangle", StudioTool::Rectangle),
+                ("Circle", StudioTool::Circle),
+                ("Arc", StudioTool::Arc),
+                ("Polygon", StudioTool::Polygon),
+                ("Text", StudioTool::Text),
+            ] {
+                if ui.button(label).clicked() {
+                    self.choose_board_draw_tool(tool);
+                    ui.close();
+                }
+            }
         });
         ui.menu_button("Inspect", |ui| {
             if ui.button("Run Design Rule Check").clicked() {
                 self.state.run_drc_checks();
+                self.show_drc_markers = true;
                 ui.close();
             }
             let query = self.board_drc_query.clone();
@@ -5661,6 +7641,15 @@ impl StudioApp {
             }
             if ui.button("Switch Route Layer (V)").clicked() {
                 self.state.switch_route_layer();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Edit Board Rules & Classes...").clicked() {
+                self.open_board_rules_editor();
+                ui.close();
+            }
+            if ui.button("Pour All Zones").clicked() {
+                let _ = self.state.pour_zones();
                 ui.close();
             }
             ui.separator();
@@ -6425,6 +8414,35 @@ impl StudioApp {
                             self.state.set_view(ViewMode::TwoD);
                             self.state.set_tool(StudioTool::Measure);
                         }
+                        if ui
+                            .selectable_label(self.state.tool() == StudioTool::Zone, "Zone")
+                            .on_hover_text("Click outline corners, then press Enter to finish")
+                            .clicked()
+                        {
+                            self.choose_board_draw_tool(StudioTool::Zone);
+                        }
+                        if ui
+                            .selectable_label(self.state.tool() == StudioTool::Keepout, "Keepout")
+                            .on_hover_text("Click keepout corners, then press Enter to finish")
+                            .clicked()
+                        {
+                            self.choose_board_draw_tool(StudioTool::Keepout);
+                        }
+                        ui.menu_button("Draw", |ui| {
+                            for (label, tool) in [
+                                ("Line", StudioTool::Line),
+                                ("Rectangle", StudioTool::Rectangle),
+                                ("Circle", StudioTool::Circle),
+                                ("Arc", StudioTool::Arc),
+                                ("Polygon", StudioTool::Polygon),
+                                ("Text", StudioTool::Text),
+                            ] {
+                                if ui.selectable_label(self.state.tool() == tool, label).clicked() {
+                                    self.choose_board_draw_tool(tool);
+                                    ui.close();
+                                }
+                            }
+                        });
                         let mut rect = self.board_rect_select;
                         if ui
                             .selectable_label(rect, "Rect")
@@ -6842,7 +8860,7 @@ impl StudioApp {
                 self.toggle_schematic_panel(SchematicPanel::HierarchyNavigator)
             }
             SchematicAction::EditValue => self.focus_property_field(Some("Value")),
-            SchematicAction::EditProperties => self.focus_property_field(None),
+            SchematicAction::EditProperties => self.open_symbol_properties_dialog(),
             SchematicAction::EditReference => self.focus_property_field(Some("Reference")),
             SchematicAction::EditFootprint => self.focus_property_field(Some("Footprint")),
             SchematicAction::AutoplaceFields => self.autoplace_selected_fields(),
@@ -7492,6 +9510,20 @@ impl StudioApp {
                             self.state.set_view(ViewMode::TwoD);
                             self.state.set_tool(StudioTool::Measure);
                         }
+                        if ui
+                            .selectable_label(self.state.tool() == StudioTool::Zone, "Zn")
+                            .on_hover_text("Zone tool: click outline corners, then press Enter.")
+                            .clicked()
+                        {
+                            self.choose_board_draw_tool(StudioTool::Zone);
+                        }
+                        if ui
+                            .selectable_label(self.state.tool() == StudioTool::Keepout, "Kp")
+                            .on_hover_text("Keepout tool: click corners, then press Enter.")
+                            .clicked()
+                        {
+                            self.choose_board_draw_tool(StudioTool::Keepout);
+                        }
                         let rect = self.board_rect_select;
                         if ui
                             .selectable_label(rect, "Box")
@@ -7582,6 +9614,10 @@ impl StudioApp {
         ui.separator();
         self.document_section(ui);
         ui.separator();
+        self.outline_section(ui);
+        ui.separator();
+        self.zones_section(ui);
+        ui.separator();
         self.nets_section(ui);
         ui.separator();
         self.placement_section(ui);
@@ -7595,6 +9631,88 @@ impl StudioApp {
         self.rules_summary(ui);
         ui.separator();
         self.drc_section(ui);
+    }
+
+    fn outline_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Board outline");
+        let mut points = self.state.design().outline.points.clone();
+        let mut changed = false;
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt("kaicad-outline-points").max_height(150.0).show(
+            ui,
+            |ui| {
+                for (index, point) in points.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}", index + 1));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut point.x).speed(0.1).suffix(" mm"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut point.y).speed(0.1).suffix(" mm"))
+                            .changed();
+                        if ui.small_button("×").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                }
+            },
+        );
+        if let Some(index) = remove {
+            if index < points.len() {
+                points.remove(index);
+                changed = true;
+            }
+        }
+        if ui.button("Add vertex").clicked() {
+            if let Some(last) = points.last().copied() {
+                points.push(Point::new(last.x + 1.0, last.y + 1.0));
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.state.update_outline(&points);
+        }
+        ui.label(
+            RichText::new("Edit vertex X/Y values. The outline must stay a simple closed polygon.")
+                .weak()
+                .small(),
+        );
+    }
+
+    fn zones_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Zones & keepouts");
+        let zones: Vec<(Uuid, String)> = self
+            .state
+            .design()
+            .zones
+            .iter()
+            .map(|zone| {
+                let kind = if zone.is_keepout() { "keepout" } else { "zone" };
+                let name = if zone.name.is_empty() { short_id(zone.id) } else { zone.name.clone() };
+                (zone.id, format!("{name} · {kind} · {} fill(s)", zone.fills.len()))
+            })
+            .collect();
+        if zones.is_empty() {
+            ui.label(RichText::new("No zones or keepouts on this board.").weak().small());
+        } else {
+            let selected = self.state.selection();
+            for (id, label) in &zones {
+                if ui.selectable_label(selected == Some(BoardSelection::Zone(*id)), label).clicked()
+                {
+                    self.state.select_object(BoardSelection::Zone(*id));
+                }
+            }
+        }
+        if ui.button("Pour all zones").clicked() {
+            let _ = self.state.pour_zones();
+        }
+        ui.label(
+            RichText::new(
+                "Use the Zone or Keepout tool: click corners on the 2D board, then press Enter.",
+            )
+            .weak()
+            .small(),
+        );
     }
 
     fn nets_section(&mut self, ui: &mut egui::Ui) {
@@ -7973,6 +10091,7 @@ impl StudioApp {
         let mut field_action: Option<PropertyFieldAction> = None;
         let mut commit_fields = false;
         let mut cancel_new_field = false;
+        let mut visibility_edits: Vec<(String, bool)> = Vec::new();
         let add_field_clicked = property_category_header(
             ui,
             "Fields",
@@ -7987,42 +10106,57 @@ impl StudioApp {
         if fields_open {
             let has_property = |name: &str| component.properties.iter().any(|p| p.name == name);
             if has_property("Reference") {
-                let response = property_text_row(
+                let mut visible = component_field_visible(&component, "Reference");
+                let (response, visibility_changed) = property_field_row(
                     ui,
                     "Reference",
                     &mut self.schematic_reference_input,
+                    &mut visible,
                     focused == Some("Reference"),
                 );
                 if response.lost_focus() {
                     commit_fields = true;
+                }
+                if visibility_changed {
+                    visibility_edits.push(("Reference".to_string(), visible));
                 }
                 if let Some(action) = property_field_context_menu(&response, "Reference", false) {
                     field_action = Some(action);
                 }
             }
             if has_property("Value") {
-                let response = property_text_row(
+                let mut visible = component_field_visible(&component, "Value");
+                let (response, visibility_changed) = property_field_row(
                     ui,
                     "Value",
                     &mut self.schematic_value_input,
+                    &mut visible,
                     focused == Some("Value"),
                 );
                 if response.lost_focus() {
                     commit_fields = true;
+                }
+                if visibility_changed {
+                    visibility_edits.push(("Value".to_string(), visible));
                 }
                 if let Some(action) = property_field_context_menu(&response, "Value", false) {
                     field_action = Some(action);
                 }
             }
             if has_property("Footprint") {
-                let response = property_text_row(
+                let mut visible = component_field_visible(&component, "Footprint");
+                let (response, visibility_changed) = property_field_row(
                     ui,
                     "Footprint",
                     &mut self.schematic_footprint_input,
+                    &mut visible,
                     focused == Some("Footprint"),
                 );
                 if response.lost_focus() {
                     commit_fields = true;
+                }
+                if visibility_changed {
+                    visibility_edits.push(("Footprint".to_string(), visible));
                 }
                 if let Some(action) = property_field_context_menu(&response, "Footprint", false) {
                     field_action = Some(action);
@@ -8030,9 +10164,15 @@ impl StudioApp {
             }
             for index in 0..self.schematic_custom_fields.len() {
                 let name = self.schematic_custom_fields[index].0.clone();
+                let mut visible = component_field_visible(&component, &name);
                 let response = {
                     let value = &mut self.schematic_custom_fields[index].1;
-                    property_text_row(ui, &name, value, false)
+                    let (response, visibility_changed) =
+                        property_field_row(ui, &name, value, &mut visible, false);
+                    if visibility_changed {
+                        visibility_edits.push((name.clone(), visible));
+                    }
+                    response
                 };
                 if response.lost_focus() {
                     commit_fields = true;
@@ -8054,6 +10194,9 @@ impl StudioApp {
                     PropertyNewFieldOutcome::None => {}
                 }
             }
+        }
+        for (name, visible) in visibility_edits {
+            self.apply_schematic_field_visibility(&name, visible);
         }
         let add_custom_clicked = property_category_header(
             ui,
@@ -9228,6 +11371,24 @@ impl StudioApp {
             self.board_reference_input.clear();
             self.board_value_input.clear();
         }
+        if let Some(BoardSelection::Graphic(id)) = primary
+            && let Some(graphic) = self.state.design().graphics.iter().find(|g| g.id == id)
+        {
+            if let pcb::BoardGraphicKind::Text { text, .. } = &graphic.kind {
+                self.board_graphic_text_input = text.clone();
+            } else {
+                self.board_graphic_text_input.clear();
+            }
+        } else {
+            self.board_graphic_text_input.clear();
+        }
+        if let Some(BoardSelection::Zone(id)) = primary
+            && let Some(zone) = self.state.design().zones.iter().find(|z| z.id == id)
+        {
+            self.board_zone_name_input = zone.name.clone();
+        } else {
+            self.board_zone_name_input.clear();
+        }
     }
 
     #[allow(dead_code)]
@@ -9239,6 +11400,8 @@ impl StudioApp {
             changed |= ui.checkbox(&mut filter.footprints, "Footprints").changed();
             changed |= ui.checkbox(&mut filter.tracks, "Tracks").changed();
             changed |= ui.checkbox(&mut filter.vias, "Vias").changed();
+            changed |= ui.checkbox(&mut filter.graphics, "Graphics").changed();
+            changed |= ui.checkbox(&mut filter.zones, "Zones").changed();
             if changed {
                 self.state.set_selection_filter(filter);
             }
@@ -9330,9 +11493,7 @@ impl StudioApp {
         let Some(selection) = self.state.selection() else {
             return;
         };
-        if matches!(selection, BoardSelection::Footprint(_)) {
-            self.sync_board_property_buffers();
-        }
+        self.sync_board_property_buffers();
         let (title, detail) = selection_summary(self.state.design(), selection);
         ui.label(RichText::new(title).strong());
         ui.label(RichText::new(detail).weak().small());
@@ -9360,6 +11521,8 @@ impl StudioApp {
             }
             BoardSelection::Track(id) => self.track_properties(ui, id),
             BoardSelection::Via(id) => self.via_properties(ui, id),
+            BoardSelection::Graphic(id) => self.graphic_properties(ui, id),
+            BoardSelection::Zone(id) => self.zone_properties(ui, id),
         }
     }
 
@@ -9610,6 +11773,260 @@ impl StudioApp {
         }
     }
 
+    fn zone_properties(&mut self, ui: &mut egui::Ui, zone_id: Uuid) {
+        let Some(zone) = self.state.design().zones.iter().find(|zone| zone.id == zone_id).cloned()
+        else {
+            return;
+        };
+        ui.separator();
+        ui.label(
+            RichText::new(if zone.is_keepout() {
+                "Zone / rule area properties"
+            } else {
+                "Zone properties"
+            })
+            .strong(),
+        );
+        let mut update = ZoneUpdate::default();
+        let name_response = ui.add(
+            egui::TextEdit::singleline(&mut self.board_zone_name_input)
+                .hint_text("Zone name")
+                .desired_width(160.0),
+        );
+        if name_response.lost_focus() && self.board_zone_name_input != zone.name {
+            update.name = Some(self.board_zone_name_input.clone());
+        }
+        let mut priority = zone.priority;
+        ui.horizontal(|ui| {
+            ui.label("Priority");
+            if ui.add(egui::DragValue::new(&mut priority).speed(1.0)).changed() {
+                update.priority = Some(priority);
+            }
+        });
+        if zone.is_keepout() {
+            if let Some(keepout) = zone.keepout.clone() {
+                let mut next = keepout;
+                ui.label("Keepout blocks");
+                let mut changed = false;
+                changed |= ui.checkbox(&mut next.tracks, "Tracks").changed();
+                changed |= ui.checkbox(&mut next.vias, "Vias").changed();
+                changed |= ui.checkbox(&mut next.pads, "Pads").changed();
+                changed |= ui.checkbox(&mut next.copper_pour, "Copper pour").changed();
+                changed |= ui.checkbox(&mut next.footprints, "Footprints").changed();
+                if changed {
+                    update.keepout = Some(Some(next));
+                }
+            }
+        } else {
+            let nets: Vec<(Uuid, String)> =
+                self.state.design().nets.iter().map(|net| (net.id, net.name.clone())).collect();
+            let current_net = zone.net_id.filter(|id| *id != Uuid::nil());
+            let current_net_text = current_net
+                .and_then(|id| self.state.design().net_name(id).map(str::to_owned))
+                .unwrap_or_else(|| "Unassigned".to_string());
+            let mut net = current_net.filter(|id| nets.iter().any(|(net_id, _)| net_id == id));
+            egui::ComboBox::from_id_salt(("zone-net", zone_id))
+                .selected_text(current_net_text)
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut net, None, "Unassigned");
+                    for (net_id, name) in &nets {
+                        ui.selectable_value(&mut net, Some(*net_id), name);
+                    }
+                });
+            if net != current_net {
+                update.net_id = Some(net);
+            }
+            let copper = self.state.design().copper_layer_ids();
+            let mut layers = zone.layers.clone();
+            ui.label(RichText::new("Copper layers").strong().small());
+            for layer in copper {
+                let mut on = layers.contains(&layer);
+                if ui.checkbox(&mut on, layer_label(self.state.design(), layer)).changed() {
+                    if on {
+                        if !layers.contains(&layer) {
+                            layers.push(layer);
+                        }
+                    } else {
+                        layers.retain(|id| *id != layer);
+                    }
+                }
+            }
+            if layers != zone.layers {
+                update.layers = Some(layers);
+            }
+            ui.separator();
+            let mut thermal_enabled = zone.thermal_gap.is_some();
+            let mut thermal_gap = zone.thermal_gap.unwrap_or(0.5);
+            let mut thermal_bridge = zone.thermal_bridge_width.unwrap_or(0.5);
+            if ui.checkbox(&mut thermal_enabled, "Thermal relief").changed() {
+                if thermal_enabled {
+                    update.thermal_gap = Some(Some(thermal_gap));
+                    update.thermal_bridge_width = Some(Some(thermal_bridge));
+                } else {
+                    update.thermal_gap = Some(None);
+                    update.thermal_bridge_width = Some(None);
+                }
+            }
+            if thermal_enabled {
+                ui.horizontal(|ui| {
+                    ui.label("Gap");
+                    let gap_changed = ui
+                        .add(
+                            egui::DragValue::new(&mut thermal_gap)
+                                .range(0.01..=5.0)
+                                .speed(0.02)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                    let bridge_changed = ui
+                        .add(
+                            egui::DragValue::new(&mut thermal_bridge)
+                                .range(0.01..=5.0)
+                                .speed(0.02)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                    if gap_changed {
+                        update.thermal_gap = Some(Some(thermal_gap));
+                    }
+                    if bridge_changed {
+                        update.thermal_bridge_width = Some(Some(thermal_bridge));
+                    }
+                });
+            }
+            let original_mode = zone.island_removal;
+            let mut mode = original_mode;
+            ui.horizontal(|ui| {
+                ui.label("Islands");
+                egui::ComboBox::from_id_salt(("zone-island", zone_id))
+                    .selected_text(match original_mode {
+                        pcb::IslandRemoval::Always => "Remove unconnected",
+                        pcb::IslandRemoval::Never => "Keep all",
+                        pcb::IslandRemoval::BelowArea { .. } => "Remove below area",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut mode, pcb::IslandRemoval::Never, "Keep all");
+                        ui.selectable_value(
+                            &mut mode,
+                            pcb::IslandRemoval::Always,
+                            "Remove unconnected",
+                        );
+                        ui.selectable_value(
+                            &mut mode,
+                            pcb::IslandRemoval::BelowArea { area_min: 5.0 },
+                            "Remove below area",
+                        );
+                    });
+            });
+            let mut area_changed = false;
+            if let pcb::IslandRemoval::BelowArea { area_min } = &mut mode {
+                ui.horizontal(|ui| {
+                    ui.label("Min island area");
+                    area_changed = ui
+                        .add(
+                            egui::DragValue::new(area_min)
+                                .range(0.1..=1000.0)
+                                .speed(0.5)
+                                .suffix(" mm²"),
+                        )
+                        .changed();
+                });
+            }
+            if mode != original_mode || area_changed {
+                update.island_removal = Some(mode);
+            }
+        }
+        let mut delete = false;
+        ui.horizontal(|ui| {
+            if ui.button("Pour zones").clicked() {
+                let _ = self.state.pour_zones();
+            }
+            if ui.button("Delete").clicked() {
+                delete = true;
+            }
+        });
+        if delete {
+            self.state.delete_selection();
+            return;
+        }
+        ui.label(
+            RichText::new(
+                "Changing shape, net, layers, priority, thermal or island settings clears fills. Pour again to refill.",
+            )
+            .weak()
+            .small(),
+        );
+        if update != ZoneUpdate::default() {
+            let _ = self.state.update_zone_properties(zone_id, update);
+        }
+    }
+
+    fn graphic_properties(&mut self, ui: &mut egui::Ui, graphic_id: Uuid) {
+        let Some(graphic) =
+            self.state.design().graphics.iter().find(|graphic| graphic.id == graphic_id).cloned()
+        else {
+            return;
+        };
+        ui.separator();
+        ui.label(RichText::new("Graphic properties").strong());
+        let mut update = GraphicUpdate::default();
+        if let pcb::BoardGraphicKind::Text { text, position, rotation } = &graphic.kind {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.board_graphic_text_input)
+                    .hint_text("Text")
+                    .desired_width(180.0),
+            );
+            let enter =
+                response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if (response.lost_focus() || enter) && self.board_graphic_text_input != *text {
+                update.kind = Some(pcb::BoardGraphicKind::Text {
+                    text: self.board_graphic_text_input.clone(),
+                    position: *position,
+                    rotation: *rotation,
+                });
+            }
+        }
+        let layers: Vec<u16> = self.state.design().layers.iter().map(|layer| layer.id).collect();
+        let mut layer = graphic.layer;
+        ui.horizontal(|ui| {
+            ui.label("Layer");
+            egui::ComboBox::from_id_salt(("graphic-layer", graphic_id))
+                .selected_text(layer_label(self.state.design(), layer))
+                .show_ui(ui, |ui| {
+                    for id in &layers {
+                        ui.selectable_value(&mut layer, *id, layer_label(self.state.design(), *id));
+                    }
+                });
+        });
+        if layer != graphic.layer {
+            update.layer = Some(layer);
+        }
+        let mut width = graphic.width;
+        ui.horizontal(|ui| {
+            ui.label("Width");
+            if ui
+                .add(egui::DragValue::new(&mut width).range(0.0..=10.0).speed(0.01).suffix(" mm"))
+                .changed()
+            {
+                update.width = Some(width);
+            }
+        });
+        if !matches!(graphic.kind, pcb::BoardGraphicKind::Text { .. }) {
+            let mut filled = graphic.is_filled();
+            if ui.checkbox(&mut filled, "Filled").changed() {
+                update.fill = Some(if filled { "solid" } else { "none" }.to_string());
+            }
+        }
+        if ui.button("Delete").clicked() {
+            self.state.delete_selection();
+            return;
+        }
+        if update != GraphicUpdate::default() {
+            let _ = self.state.update_graphic_properties(graphic_id, update);
+        }
+    }
+
     fn pad_net_inspector(&mut self, ui: &mut egui::Ui, footprint_id: Uuid) {
         let Some(footprint) = self.state.design().footprint_by_id(footprint_id) else {
             return;
@@ -9782,8 +12199,7 @@ impl StudioApp {
         );
     }
 
-    #[allow(dead_code)]
-    fn rules_summary(&self, ui: &mut egui::Ui) {
+    fn rules_summary(&mut self, ui: &mut egui::Ui) {
         let rules = &self.state.design().rules;
         ui.heading("Design rules");
         egui::Grid::new("kaicad-rule-summary").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
@@ -9803,6 +12219,419 @@ impl StudioApp {
             ui.label(format!("{:.2} mm", rules.min_annular_ring));
             ui.end_row();
         });
+        let design = self.state.design();
+        ui.label(
+            RichText::new(format!(
+                "{} net class(es) · {} custom rule(s) · {} differential pair(s)",
+                design.net_classes.len(),
+                design.custom_rules.len(),
+                design.differential_pairs.len()
+            ))
+            .weak()
+            .small(),
+        );
+        if ui.button("Edit rules, classes & pairs...").clicked() {
+            self.open_board_rules_editor();
+        }
+    }
+
+    fn open_board_rules_editor(&mut self) {
+        self.sync_board_rules_editor();
+        self.show_board_rules = true;
+    }
+
+    fn sync_board_rules_editor(&mut self) {
+        let design = self.state.design();
+        let rules = &design.rules;
+        self.rule_min_track_width = format_mm(rules.min_track_width);
+        self.rule_clearance = format_mm(rules.clearance);
+        self.rule_min_via_drill = format_mm(rules.min_via_drill);
+        self.rule_min_annular_ring = format_mm(rules.min_annular_ring);
+        self.rule_class_rows = design
+            .net_classes
+            .iter()
+            .map(|class| NetClassRow {
+                name: class.name.clone(),
+                members: class.members.join(", "),
+                clearance: class.clearance.map(format_mm).unwrap_or_default(),
+                track_width: class.track_width.map(format_mm).unwrap_or_default(),
+                via_drill: class.via_drill.map(format_mm).unwrap_or_default(),
+            })
+            .collect();
+        self.rule_custom_rows = design
+            .custom_rules
+            .iter()
+            .map(|rule| CustomRuleRow {
+                name: rule.name.clone(),
+                net_class: rule.net_class.clone(),
+                layer: rule
+                    .layer
+                    .map(|id| {
+                        design
+                            .layers
+                            .iter()
+                            .find(|layer| layer.id == id)
+                            .map(|layer| layer.name.clone())
+                            .unwrap_or_else(|| id.to_string())
+                    })
+                    .unwrap_or_default(),
+                min_clearance: rule.min_clearance.map(format_mm).unwrap_or_default(),
+                min_track_width: rule.min_track_width.map(format_mm).unwrap_or_default(),
+                min_via_drill: rule.min_via_drill.map(format_mm).unwrap_or_default(),
+                min_annular_ring: rule.min_annular_ring.map(format_mm).unwrap_or_default(),
+            })
+            .collect();
+        self.rule_pair_rows = design
+            .differential_pairs
+            .iter()
+            .map(|pair| DiffPairRow {
+                name: pair.name.clone(),
+                positive_net: Some(pair.positive_net),
+                negative_net: Some(pair.negative_net),
+                gap: format_mm(pair.gap),
+                max_length_delta: pair.max_length_delta.map(format_mm).unwrap_or_default(),
+            })
+            .collect();
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn collect_board_rules_editor(
+        &self,
+    ) -> Result<(DrcRules, Vec<NetClass>, Vec<CustomRule>, Vec<DifferentialPair>), String> {
+        let rules = DrcRules {
+            min_track_width: parse_required_length(&self.rule_min_track_width, "Min track width")?,
+            clearance: parse_required_length(&self.rule_clearance, "Clearance")?,
+            min_via_drill: parse_required_length(&self.rule_min_via_drill, "Min via drill")?,
+            min_annular_ring: parse_required_length(
+                &self.rule_min_annular_ring,
+                "Min annular ring",
+            )?,
+        };
+        let design = self.state.design();
+        let mut net_classes = Vec::new();
+        for row in &self.rule_class_rows {
+            let empty = row.name.trim().is_empty()
+                && row.members.trim().is_empty()
+                && row.clearance.trim().is_empty()
+                && row.track_width.trim().is_empty()
+                && row.via_drill.trim().is_empty();
+            if empty {
+                continue;
+            }
+            let name = row.name.trim().to_string();
+            let mut class = design
+                .net_classes
+                .iter()
+                .find(|class| class.name == name)
+                .cloned()
+                .unwrap_or_default();
+            class.name = name;
+            class.members = row
+                .members
+                .split(',')
+                .map(str::trim)
+                .filter(|member| !member.is_empty())
+                .map(str::to_owned)
+                .collect();
+            class.clearance = parse_optional_length(&row.clearance, "Net class clearance")?;
+            class.track_width = parse_optional_length(&row.track_width, "Net class track width")?;
+            class.via_drill = parse_optional_length(&row.via_drill, "Net class via drill")?;
+            net_classes.push(class);
+        }
+        let mut custom_rules = Vec::new();
+        for row in &self.rule_custom_rows {
+            let empty = row.name.trim().is_empty()
+                && row.net_class.trim().is_empty()
+                && row.layer.trim().is_empty()
+                && row.min_clearance.trim().is_empty()
+                && row.min_track_width.trim().is_empty()
+                && row.min_via_drill.trim().is_empty()
+                && row.min_annular_ring.trim().is_empty();
+            if empty {
+                continue;
+            }
+            let layer_text = row.layer.trim();
+            let layer = if layer_text.is_empty()
+                || layer_text.eq_ignore_ascii_case("any")
+                || layer_text.eq_ignore_ascii_case("all")
+            {
+                None
+            } else {
+                let id = design
+                    .layers
+                    .iter()
+                    .find(|layer| layer.name.eq_ignore_ascii_case(layer_text))
+                    .map(|layer| layer.id)
+                    .or_else(|| layer_text.parse::<u16>().ok());
+                match id {
+                    Some(id) => Some(id),
+                    None => {
+                        return Err(format!(
+                            "Custom rule layer `{layer_text}` is not a layer on this board."
+                        ));
+                    }
+                }
+            };
+            custom_rules.push(CustomRule {
+                name: row.name.trim().to_string(),
+                net_class: row.net_class.trim().to_string(),
+                layer,
+                min_clearance: parse_optional_length(&row.min_clearance, "Custom rule clearance")?,
+                min_track_width: parse_optional_length(
+                    &row.min_track_width,
+                    "Custom rule track width",
+                )?,
+                min_via_drill: parse_optional_length(&row.min_via_drill, "Custom rule via drill")?,
+                min_annular_ring: parse_optional_length(
+                    &row.min_annular_ring,
+                    "Custom rule annular ring",
+                )?,
+            });
+        }
+        let mut differential_pairs = Vec::new();
+        for row in &self.rule_pair_rows {
+            let empty = row.name.trim().is_empty()
+                && row.positive_net.is_none()
+                && row.negative_net.is_none()
+                && row.gap.trim().is_empty()
+                && row.max_length_delta.trim().is_empty();
+            if empty {
+                continue;
+            }
+            let name = row.name.trim().to_string();
+            let positive_net = row
+                .positive_net
+                .ok_or_else(|| format!("Differential pair `{name}` needs a positive net."))?;
+            let negative_net = row
+                .negative_net
+                .ok_or_else(|| format!("Differential pair `{name}` needs a negative net."))?;
+            let width = design
+                .differential_pairs
+                .iter()
+                .find(|pair| pair.name == name)
+                .map(|pair| pair.width)
+                .unwrap_or(0.2);
+            differential_pairs.push(DifferentialPair {
+                name,
+                positive_net,
+                negative_net,
+                width,
+                gap: parse_required_length(&row.gap, "Differential pair gap")?,
+                max_length_delta: parse_optional_length(
+                    &row.max_length_delta,
+                    "Differential pair max length delta",
+                )?,
+            });
+        }
+        Ok((rules, net_classes, custom_rules, differential_pairs))
+    }
+
+    fn apply_board_rules_editor(&mut self) {
+        match self.collect_board_rules_editor() {
+            Ok((rules, net_classes, custom_rules, differential_pairs)) => {
+                let _ = self.state.update_board_setup(
+                    rules,
+                    net_classes,
+                    custom_rules,
+                    differential_pairs,
+                );
+            }
+            Err(message) => self.state.set_status(message, NoticeKind::Error),
+        }
+    }
+
+    fn board_rules_window(&mut self, ctx: &egui::Context) {
+        if !self.show_board_rules {
+            return;
+        }
+        let nets: Vec<(Uuid, String)> =
+            self.state.design().nets.iter().map(|net| (net.id, net.name.clone())).collect();
+        let copper_names: Vec<String> = self
+            .state
+            .design()
+            .copper_layer_ids()
+            .into_iter()
+            .map(|id| layer_label(self.state.design(), id))
+            .collect();
+        let net_text = |id: Option<Uuid>| -> String {
+            id.and_then(|id| {
+                nets.iter().find(|(net_id, _)| *net_id == id).map(|(_, name)| name.clone())
+            })
+            .unwrap_or_else(|| "Unassigned".to_string())
+        };
+        let mut open = true;
+        egui::Window::new("Board rules & classes")
+            .open(&mut open)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
+                    ui.heading("Global DRC rules");
+                    egui::Grid::new("kaicad-rule-edit-global")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Min track width");
+                            ui.add(egui::TextEdit::singleline(&mut self.rule_min_track_width).desired_width(120.0));
+                            ui.end_row();
+                            ui.label("Clearance");
+                            ui.add(egui::TextEdit::singleline(&mut self.rule_clearance).desired_width(120.0));
+                            ui.end_row();
+                            ui.label("Min via drill");
+                            ui.add(egui::TextEdit::singleline(&mut self.rule_min_via_drill).desired_width(120.0));
+                            ui.end_row();
+                            ui.label("Min annular ring");
+                            ui.add(egui::TextEdit::singleline(&mut self.rule_min_annular_ring).desired_width(120.0));
+                            ui.end_row();
+                        });
+                    ui.label(
+                        RichText::new("Lengths accept mm, mil, in and cm suffixes, for example 0.25 mm or 10 mil.")
+                            .weak()
+                            .small(),
+                    );
+                    ui.separator();
+                    ui.heading("Net classes");
+                    let mut remove_class = None;
+                    for (index, row) in self.rule_class_rows.iter_mut().enumerate() {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Name");
+                                ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(90.0));
+                                ui.label("Members");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut row.members)
+                                        .hint_text("GND, VCC")
+                                        .desired_width(150.0),
+                                );
+                                if ui.small_button("Remove").clicked() {
+                                    remove_class = Some(index);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Clearance");
+                                ui.add(egui::TextEdit::singleline(&mut row.clearance).desired_width(72.0));
+                                ui.label("Track");
+                                ui.add(egui::TextEdit::singleline(&mut row.track_width).desired_width(72.0));
+                                ui.label("Via drill");
+                                ui.add(egui::TextEdit::singleline(&mut row.via_drill).desired_width(72.0));
+                            });
+                        });
+                    }
+                    if let Some(index) = remove_class {
+                        self.rule_class_rows.remove(index);
+                    }
+                    if ui.button("Add net class").clicked() {
+                        self.rule_class_rows.push(NetClassRow::default());
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Board nets: {}",
+                            if nets.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                nets.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")
+                            }
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                    ui.separator();
+                    ui.heading("Custom rules");
+                    ui.label(
+                        RichText::new(format!(
+                            "Layer names: {} (leave empty or Any for every copper layer).",
+                            if copper_names.is_empty() { "(none)".to_string() } else { copper_names.join(", ") }
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                    let mut remove_custom = None;
+                    for (index, row) in self.rule_custom_rows.iter_mut().enumerate() {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Name");
+                                ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(90.0));
+                                ui.label("Class");
+                                ui.add(egui::TextEdit::singleline(&mut row.net_class).hint_text("any").desired_width(70.0));
+                                ui.label("Layer");
+                                ui.add(egui::TextEdit::singleline(&mut row.layer).hint_text("Any").desired_width(55.0));
+                                if ui.small_button("Remove").clicked() {
+                                    remove_custom = Some(index);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Clearance");
+                                ui.add(egui::TextEdit::singleline(&mut row.min_clearance).desired_width(62.0));
+                                ui.label("Track");
+                                ui.add(egui::TextEdit::singleline(&mut row.min_track_width).desired_width(62.0));
+                                ui.label("Via drill");
+                                ui.add(egui::TextEdit::singleline(&mut row.min_via_drill).desired_width(62.0));
+                                ui.label("Ring");
+                                ui.add(egui::TextEdit::singleline(&mut row.min_annular_ring).desired_width(62.0));
+                            });
+                        });
+                    }
+                    if let Some(index) = remove_custom {
+                        self.rule_custom_rows.remove(index);
+                    }
+                    if ui.button("Add custom rule").clicked() {
+                        self.rule_custom_rows.push(CustomRuleRow::default());
+                    }
+                    ui.separator();
+                    ui.heading("Differential pairs");
+                    let mut remove_pair = None;
+                    for (index, row) in self.rule_pair_rows.iter_mut().enumerate() {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Name");
+                                ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(80.0));
+                                ui.label("P");
+                                egui::ComboBox::from_id_salt(("pair-positive", index))
+                                    .selected_text(net_text(row.positive_net))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut row.positive_net, None, "Unassigned");
+                                        for (id, name) in &nets {
+                                            ui.selectable_value(&mut row.positive_net, Some(*id), name);
+                                        }
+                                    });
+                                ui.label("N");
+                                egui::ComboBox::from_id_salt(("pair-negative", index))
+                                    .selected_text(net_text(row.negative_net))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut row.negative_net, None, "Unassigned");
+                                        for (id, name) in &nets {
+                                            ui.selectable_value(&mut row.negative_net, Some(*id), name);
+                                        }
+                                    });
+                                if ui.small_button("Remove").clicked() {
+                                    remove_pair = Some(index);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Gap");
+                                ui.add(egui::TextEdit::singleline(&mut row.gap).hint_text("0.2 mm").desired_width(72.0));
+                                ui.label("Max length delta");
+                                ui.add(egui::TextEdit::singleline(&mut row.max_length_delta).hint_text("optional").desired_width(90.0));
+                            });
+                        });
+                    }
+                    if let Some(index) = remove_pair {
+                        self.rule_pair_rows.remove(index);
+                    }
+                    if ui.button("Add differential pair").clicked() {
+                        self.rule_pair_rows.push(DiffPairRow::default());
+                    }
+                    ui.separator();
+                    if ui.button("Apply").clicked() {
+                        self.apply_board_rules_editor();
+                    }
+                    ui.label(
+                        RichText::new("Stricter rules report new DRC findings; they do not block Apply.")
+                            .weak()
+                            .small(),
+                    );
+                });
+            });
+        self.show_board_rules = open;
     }
 
     #[allow(dead_code)]
@@ -9810,6 +12639,7 @@ impl StudioApp {
         ui.heading("Design-rule check");
         if ui.button("Run DRC").clicked() {
             self.state.run_drc_checks();
+            self.show_drc_markers = true;
         }
         let errors = self.state.report().count(DrcSeverity::Error);
         let warnings = self.state.report().count(DrcSeverity::Warning);
@@ -11325,6 +14155,8 @@ impl StudioApp {
     fn board_appearance(&mut self, ui: &mut egui::Ui) {
         theme::dock_heading(ui, "Appearance");
         ui.checkbox(&mut self.grid.visible, "Show grid");
+        ui.checkbox(&mut self.show_drc_markers, "Show DRC markers")
+            .on_hover_text("Show violation markers on the board after a DRC run");
         let previous_pitch = self.grid.pitch_mm;
         let mut pitch = previous_pitch;
         egui::ComboBox::from_id_salt("board-grid-pitch")
@@ -11345,36 +14177,56 @@ impl StudioApp {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Copper layers").strong());
+            ui.label(RichText::new("Layers").strong());
             if ui.small_button("Show all").clicked() {
                 self.layer_visibility.show_all();
             }
         });
-        let layers: Vec<(u16, String)> = self
-            .state
-            .design()
-            .layers
-            .iter()
-            .filter(|layer| layer.is_copper())
-            .map(|layer| (layer.id, layer.name.clone()))
-            .collect();
-        let ids: Vec<u16> = layers.iter().map(|(id, _)| *id).collect();
-        for (index, (id, name)) in layers.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let mut visible = self.layer_visibility.is_visible(*id);
-                if ui.checkbox(&mut visible, "").changed() {
-                    self.layer_visibility.toggle(*id);
+        let layers: Vec<(u16, String, Color32, bool)> = {
+            let design = self.state.design();
+            let copper = design.copper_layer_ids();
+            let mut layers = Vec::new();
+            for (index, id) in copper.iter().enumerate() {
+                layers.push((
+                    *id,
+                    layer_label(design, *id),
+                    theme::pcb::copper(index, copper.len()),
+                    true,
+                ));
+            }
+            for layer in &design.layers {
+                if !layers.iter().any(|(id, ..)| *id == layer.id) {
+                    layers.push((
+                        layer.id,
+                        layer.name.clone(),
+                        theme::pcb::layer(&layer.name),
+                        false,
+                    ));
                 }
-                ui.label(RichText::new("●").color(theme::pcb::copper(index, layers.len())));
-                if ui
-                    .selectable_label(self.state.editor().layer() == *id, name)
-                    .on_hover_text("Select as the active routing layer")
-                    .clicked()
-                {
-                    self.state.set_route_layer(*id);
+            }
+            layers
+        };
+        let ids: Vec<u16> = layers.iter().map(|(id, ..)| *id).collect();
+        for (id, name, color, is_copper) in layers {
+            ui.horizontal(|ui| {
+                let mut visible = self.layer_visibility.is_visible(id);
+                if ui.checkbox(&mut visible, "").changed() {
+                    self.layer_visibility.toggle(id);
+                }
+                ui.label(RichText::new("●").color(color));
+                if is_copper {
+                    if ui
+                        .selectable_label(self.state.editor().layer() == id, &name)
+                        .on_hover_text("Select as the active routing layer")
+                        .clicked()
+                    {
+                        self.state.set_route_layer(id);
+                    }
+                } else {
+                    ui.label(&name);
                 }
                 if ui.small_button("Only").on_hover_text("Show only this layer").clicked() {
-                    self.layer_visibility.show_only(ids.iter().copied(), *id);
+                    self.layer_visibility.show_only(ids.iter().copied(), id);
                 }
             });
         }
@@ -11844,6 +14696,7 @@ impl StudioApp {
             let cursor = if placing
                 || self.state.tool() == StudioTool::Route
                 || self.state.tool() == StudioTool::Measure
+                || self.state.draw_tool().is_some()
                 || rect_selecting
             {
                 egui::CursorIcon::Crosshair
@@ -11855,23 +14708,18 @@ impl StudioApp {
             let response = response.on_hover_cursor(cursor);
             let image_size = viewport_size(size, ctx.pixels_per_point());
             let mut render_view = self.state.board_view();
-            render_view.visible_layers =
-                self.layer_visibility.visible_layers(self.state.design().copper_layer_ids());
-            let texture = self.viewport.prepare(
-                ctx,
-                self.state.design(),
-                self.state.view(),
-                self.state.revision(),
-                render_view,
-                size,
-            );
-            let Some(texture) = texture else {
-                ui.label(
-                    RichText::new(self.viewport.error().unwrap_or("Board view is not ready."))
-                        .color(ERROR_COLOR),
-                );
-                return;
+            render_view.visible_layers = self
+                .layer_visibility
+                .visible_layers(self.state.design().layers.iter().map(|layer| layer.id));
+            let view_key = RenderKey {
+                width: image_size[0],
+                height: image_size[1],
+                view: self.state.view(),
+                revision: self.state.revision(),
+                board_view: render_view,
             };
+            let texture = self.viewport.prepare(ctx, self.state.design(), view_key.clone());
+            let showing_current = self.viewport.texture_key.as_ref() == Some(&view_key);
             let transform = BoardTransform::for_view(
                 self.state.design(),
                 image_size[0],
@@ -11879,17 +14727,51 @@ impl StudioApp {
                 self.state.board_view(),
             );
             let Ok(transform) = transform else {
-                ui.label(RichText::new("Board outline cannot be transformed.").color(ERROR_COLOR));
+                ui.painter().with_clip_rect(rect).text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Board outline cannot be transformed.",
+                    egui::FontId::proportional(14.0),
+                    ERROR_COLOR,
+                );
                 return;
             };
             let painter = ui.painter().with_clip_rect(rect);
-            painter.image(
-                texture,
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            if self.grid.visible {
+            if let Some(texture) = texture {
+                let image_rect = self.viewport.image_rect(rect, self.state.design(), &view_key);
+                painter.image(
+                    texture,
+                    image_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else if let Some(error) = self.viewport.error() {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    error,
+                    egui::FontId::proportional(14.0),
+                    ERROR_COLOR,
+                );
+            } else {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Rendering board…",
+                    egui::FontId::proportional(14.0),
+                    theme::TEXT_MUTED,
+                );
+            }
+            if texture.is_some() && view_key.view == ViewMode::ThreeD && !showing_current {
+                painter.text(
+                    rect.left_bottom() + egui::vec2(12.0, -12.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    "Rendering 3D view…",
+                    egui::FontId::proportional(13.0),
+                    theme::TEXT_MUTED,
+                );
+            }
+            if self.grid.visible && self.state.view() == ViewMode::TwoD {
                 draw_board_grid(ui, rect, transform, image_size, self.grid.pitch_mm);
             }
             let to_board = |pos: egui::Pos2| -> Option<Point> {
@@ -11918,17 +14800,13 @@ impl StudioApp {
             }
             if response.hovered() {
                 let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
-                if scroll.abs() > 0.0 {
+                if scroll.abs() > 0.01 {
                     if let Some(pos) = response.hover_pos() {
                         let local_x = (pos.x - rect.min.x) as f64 / rect.width().max(1.0) as f64
                             * image_size[0] as f64;
                         let local_y = (pos.y - rect.min.y) as f64 / rect.height().max(1.0) as f64
                             * image_size[1] as f64;
-                        let factor = if scroll > 0.0 {
-                            SCHEMATIC_ZOOM_STEP
-                        } else {
-                            1.0 / SCHEMATIC_ZOOM_STEP
-                        };
+                        let factor = (scroll as f64 * BOARD_WHEEL_ZOOM_RATE).exp();
                         if self.state.zoom_at(factor, [local_x, local_y], image_size) {
                             ctx.request_repaint();
                         }
@@ -12001,7 +14879,7 @@ impl StudioApp {
                     let scale_y =
                         transform.scale() * image_size[1] as f64 / rect.height().max(1.0) as f64;
                     let dx = -(delta.x as f64) / scale_x.max(1e-9);
-                    let dy = delta.y as f64 / scale_y.max(1e-9);
+                    let dy = -(delta.y as f64) / scale_y.max(1e-9);
                     if self.state.pan_by_board(dx, dy) {
                         ctx.request_repaint();
                     }
@@ -12013,6 +14891,12 @@ impl StudioApp {
                     if self.state.placement_preview().is_some() {
                         self.state.move_placement(pos);
                         let _ = self.state.commit_placement();
+                    } else if self.state.draw_tool().is_some()
+                        && self.state.view() == ViewMode::TwoD
+                    {
+                        let snap = !ctx.input(|input| input.modifiers.shift);
+                        let point = snap_draw_point(pos, self.grid.pitch_mm, snap);
+                        let _ = self.state.draw_click(point);
                     } else if self.state.tool() == StudioTool::Route
                         && self.state.view() == ViewMode::TwoD
                     {
@@ -12034,55 +14918,80 @@ impl StudioApp {
                 ctx.request_repaint();
             }
 
-            let selected_drc = self.state.selected_drc_violation().and_then(|index| {
-                self.state.drc_violation_location(index).map(|location| (index, location))
-            });
-            draw_drc_markers(ui, rect, transform, image_size, self.state.report(), selected_drc);
-            let selections: Vec<BoardSelection> = self.state.selections().to_vec();
-            for selection in &selections {
-                draw_selection_overlay(
+            if self.state.view() == ViewMode::TwoD {
+                let selected_drc = self.state.selected_drc_violation().and_then(|index| {
+                    self.state.drc_violation_location(index).map(|location| (index, location))
+                });
+                draw_drc_markers(
                     ui,
                     rect,
                     transform,
                     image_size,
-                    self.state.design(),
-                    *selection,
-                    Point::default(),
-                    false,
+                    self.show_drc_markers,
+                    self.state.report(),
+                    selected_drc,
                 );
-            }
-            if self.state.is_dragging() {
-                let delta = self.state.drag_delta();
-                if delta.x != 0.0 || delta.y != 0.0 {
-                    for selection in &selections {
-                        draw_selection_overlay(
-                            ui,
-                            rect,
-                            transform,
-                            image_size,
-                            self.state.design(),
-                            *selection,
-                            delta,
-                            true,
-                        );
+                let selections: Vec<BoardSelection> = self.state.selections().to_vec();
+                for selection in &selections {
+                    draw_selection_overlay(
+                        ui,
+                        rect,
+                        transform,
+                        image_size,
+                        self.state.design(),
+                        *selection,
+                        Point::default(),
+                        false,
+                    );
+                }
+                if self.state.is_dragging() {
+                    let delta = self.state.drag_delta();
+                    if delta.x != 0.0 || delta.y != 0.0 {
+                        for selection in &selections {
+                            draw_selection_overlay(
+                                ui,
+                                rect,
+                                transform,
+                                image_size,
+                                self.state.design(),
+                                *selection,
+                                delta,
+                                true,
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(preview) = self.state.route_preview() {
-                draw_route_preview(ui, rect, transform, image_size, preview);
-            }
-            if let Some(preview) = self.state.placement_preview() {
-                draw_placement_preview(ui, rect, transform, image_size, preview);
-            }
-            if self.state.tool() == StudioTool::Measure
-                && let Some(start) = self.state.measurement_start()
-            {
-                if let Some(end) = self.state.measurement_end().or(self.pointer_mm) {
-                    draw_measurement_overlay(ui, rect, transform, image_size, start, end);
+                if let Some(preview) = self.state.route_preview() {
+                    draw_route_preview(ui, rect, transform, image_size, preview);
                 }
-            }
-            if let Some((start, end)) = self.board_box_select {
-                draw_selection_box(ui, rect, transform, image_size, start, end);
+                if let Some(preview) = self.state.placement_preview() {
+                    draw_placement_preview(ui, rect, transform, image_size, preview);
+                }
+                if let Some(tool) = self.state.draw_tool() {
+                    let cursor = self.pointer_mm.map(|point| {
+                        let snap = !ctx.input(|input| input.modifiers.shift);
+                        snap_draw_point(point, self.grid.pitch_mm, snap)
+                    });
+                    draw_draw_preview(
+                        ui,
+                        rect,
+                        transform,
+                        image_size,
+                        tool,
+                        self.state.draw_points(),
+                        cursor,
+                    );
+                }
+                if self.state.tool() == StudioTool::Measure
+                    && let Some(start) = self.state.measurement_start()
+                {
+                    if let Some(end) = self.state.measurement_end().or(self.pointer_mm) {
+                        draw_measurement_overlay(ui, rect, transform, image_size, start, end);
+                    }
+                }
+                if let Some((start, end)) = self.board_box_select {
+                    draw_selection_box(ui, rect, transform, image_size, start, end);
+                }
             }
         });
     }
@@ -12161,7 +15070,7 @@ impl StudioApp {
                     }
                     if response.drag_stopped_by(egui::PointerButton::Primary) {
                         if let Some(drag) = self.schematic_drag.take() {
-                            self.drag_schematic_selection(drag.delta);
+                            self.commit_schematic_drag(drag);
                             ctx.request_repaint();
                         }
                     }
@@ -12249,6 +15158,7 @@ impl StudioApp {
             });
 
             let mut context_sheet = None;
+            let mut context_wire_action = None;
             if response.secondary_clicked()
                 && let (Some(transform), Some(pointer)) =
                     (transform, response.interact_pointer_pos())
@@ -12267,6 +15177,7 @@ impl StudioApp {
                             .then_some(sheet.id)
                     });
                     let tolerance = 6.0 / transform.scale();
+                    context_wire_action = Some((point, tolerance));
                     document.select_at(point, tolerance);
                 }
                 self.schematic_property_component = None;
@@ -12325,7 +15236,7 @@ impl StudioApp {
                 }
                 match context_selection {
                     Some(SchematicSelection::Component(_)) => {
-                        if ui.button("Edit Value/Fields...").clicked() {
+                        if ui.button("Properties...").clicked() {
                             context_action = Some(CanvasContextAction::EditFields);
                             ui.close();
                         }
@@ -12344,6 +15255,32 @@ impl StudioApp {
                         if ui.button("Mirror Vertically").clicked() {
                             context_action = Some(CanvasContextAction::MirrorVertically);
                             ui.close();
+                        }
+                        if let Some((net_id, _)) = &context_net_for_menu {
+                            if ui.button("Highlight Net").clicked() {
+                                context_action = Some(CanvasContextAction::HighlightNet(*net_id));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Delete").clicked() {
+                            context_action = Some(CanvasContextAction::DeleteSelection);
+                            ui.close();
+                        }
+                    }
+                    Some(SchematicSelection::Wire(_)) => {
+                        if let Some((point, tolerance)) = context_wire_action {
+                            if ui.button("Split Wire Here").clicked() {
+                                context_action =
+                                    Some(CanvasContextAction::SplitWire(point, tolerance));
+                                ui.close();
+                            }
+                            if ui.button("45° Dogleg Here").clicked() {
+                                context_action =
+                                    Some(CanvasContextAction::DoglegWire(point, tolerance));
+                                ui.close();
+                            }
+                            ui.separator();
                         }
                         if let Some((net_id, _)) = &context_net_for_menu {
                             if ui.button("Highlight Net").clicked() {
@@ -12426,18 +15363,7 @@ impl StudioApp {
                     CanvasContextAction::MirrorVertically => {
                         self.mirror_schematic_selection(ComponentMirror::X)
                     }
-                    CanvasContextAction::EditFields => {
-                        if self
-                            .schematic
-                            .as_ref()
-                            .and_then(SchematicDocument::selected_component)
-                            .is_some()
-                        {
-                            self.show_properties = true;
-                            self.focus_property_field = Some("Reference");
-                            self.schematic_notice = Notice::info("Edit fields in Properties.");
-                        }
-                    }
+                    CanvasContextAction::EditFields => self.open_symbol_properties_dialog(),
                     CanvasContextAction::HighlightNet(net_id) => {
                         self.selected_net = Some(net_id);
                         self.highlight_nets = true;
@@ -12454,6 +15380,12 @@ impl StudioApp {
                     CanvasContextAction::PlacePower => self.open_symbol_chooser(true),
                     CanvasContextAction::AddChildSheet => self.add_child_sheet(),
                     CanvasContextAction::UnfoldBus(bus_id) => self.open_bus_unfold_chooser(bus_id),
+                    CanvasContextAction::SplitWire(point, tolerance) => {
+                        self.split_schematic_wire_at(point, tolerance)
+                    }
+                    CanvasContextAction::DoglegWire(point, tolerance) => {
+                        self.dogleg_schematic_wire_at(point, tolerance)
+                    }
                     CanvasContextAction::ZoomToFit => self.fit_active(),
                     CanvasContextAction::UnselectAll => {
                         if let Some(document) = self.schematic.as_mut() {
@@ -12486,10 +15418,7 @@ impl StudioApp {
                 self.schematic_cursor_pixel = transform.schematic_to_screen(cursor.x, cursor.y).into();
             }
 
-            let drag_preview = self
-                .schematic_drag
-                .as_ref()
-                .map(|drag| (drag.selections.clone(), drag.delta));
+            let drag_preview = self.schematic_drag.as_ref();
             let highlighted_net = self
                 .selected_net
                 .filter(|_| self.highlight_nets);
@@ -12512,13 +15441,12 @@ impl StudioApp {
                         transform,
                         document,
                         self.grid.visible,
-                        drag_preview
-                            .as_ref()
-                            .map(|(selections, delta)| (selections.as_slice(), *delta)),
+                        drag_preview,
                         self.show_hidden_fields,
                         self.show_hidden_pins,
                         highlighted_net,
                         filtered_erc.as_ref(),
+                        &self.schematic_colors,
                     );
                 }
                 _ => {
@@ -14047,6 +16975,133 @@ impl StudioApp {
         ui.heading("Schematic Editor");
         ui.label("Display and editing options are stored in the project file.");
         ui.separator();
+        ui.label(RichText::new("Color theme").strong());
+        let current_index =
+            self.schematic_themes.iter().position(|theme| theme.id == self.schematic_theme_id);
+        let current_name = current_index
+            .and_then(|index| self.schematic_themes.get(index))
+            .map_or("KiCad Default", |theme| theme.name.as_str())
+            .to_string();
+        let mut chosen_index = None;
+        egui::ComboBox::from_id_salt("preferences-schematic-theme")
+            .selected_text(current_name)
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for (index, theme) in self.schematic_themes.iter().enumerate() {
+                    if ui.selectable_label(current_index == Some(index), &theme.name).clicked() {
+                        chosen_index = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = chosen_index
+            && let Some(theme) = self.schematic_themes.get(index).cloned()
+        {
+            self.schematic_theme_id = theme.id;
+            self.schematic_colors = theme.colors;
+            self.schematic_theme_error = None;
+            changed = true;
+        }
+        let editable = self
+            .schematic_themes
+            .iter()
+            .find(|theme| theme.id == self.schematic_theme_id)
+            .is_some_and(theme::SchematicTheme::is_editable);
+        let mut palette = self.schematic_colors;
+        let mut palette_changed = false;
+        let mut reset_colors = false;
+        let mut open_new_theme = false;
+        ui.horizontal(|ui| {
+            if ui.button("New Theme...").clicked() {
+                open_new_theme = true;
+            }
+            if editable && ui.button("Reset Colors").clicked() {
+                reset_colors = true;
+            }
+        });
+        if editable {
+            ui.label(RichText::new("Edits are saved to this KaiCad theme file.").weak().small());
+        } else {
+            ui.label(
+                RichText::new(
+                    "Installed KiCad themes are read-only. Create a new theme to edit colors.",
+                )
+                .weak()
+                .small(),
+            );
+        }
+        if open_new_theme {
+            let base = self
+                .schematic_themes
+                .iter()
+                .find(|theme| theme.id == self.schematic_theme_id)
+                .map_or("My Theme", |theme| theme.name.as_str());
+            self.new_schematic_theme_name = format!("{base} Copy");
+            self.schematic_theme_error = None;
+            self.show_new_schematic_theme = true;
+        }
+        if let Some(error) = &self.schematic_theme_error {
+            ui.colored_label(ERROR_COLOR, error);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("preferences-schematic-colors")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                egui::Grid::new("preferences-schematic-color-grid")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for (key, label) in theme::SCHEMATIC_COLOR_SLOTS {
+                            ui.label(label);
+                            let mut color = palette.get(key).unwrap_or_default();
+                            if editable {
+                                if ui.color_edit_button_srgba(&mut color).changed() {
+                                    palette.set(key, color);
+                                    palette_changed = true;
+                                }
+                            } else {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(26.0, 16.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 2.0, color);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    2.0,
+                                    egui::Stroke::new(1.0_f32, theme::BORDER),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
+                                let _ = response.on_hover_text(format!(
+                                    "rgba({red}, {green}, {blue}, {:.3})",
+                                    f32::from(alpha) / 255.0
+                                ));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if reset_colors {
+            palette = theme::SchematicColors::default_theme();
+            palette_changed = true;
+        }
+        if palette_changed {
+            self.schematic_colors = palette;
+            self.schematic_theme_error = None;
+            if let Some(theme) =
+                self.schematic_themes.iter_mut().find(|theme| theme.id == self.schematic_theme_id)
+            {
+                theme.colors = palette;
+                if theme.is_editable()
+                    && let Some(path) = theme.source_path.clone()
+                    && let Err(error) =
+                        theme::write_schematic_theme_file(&path, &theme.name, &palette)
+                {
+                    self.schematic_theme_error = Some(error);
+                }
+            }
+            changed = true;
+        }
+        ui.separator();
         let units = self.units;
         let selected_grid = self.schematic_grid;
         let mut next_grid = selected_grid;
@@ -14368,6 +17423,8 @@ impl eframe::App for StudioApp {
         self.schematic_erc_window(ctx);
         self.hotkeys_window(ctx);
         self.preferences_window(ctx);
+        self.new_schematic_theme_window(ctx);
+        self.board_rules_window(ctx);
         self.bus_syntax_help_window(ctx);
         self.unfold_bus_chooser_window(ctx);
         self.bus_alias_editor_window(ctx);
@@ -14378,6 +17435,8 @@ impl eframe::App for StudioApp {
         self.bulk_edit_links_window(ctx);
         self.annotate_window(ctx);
         self.sheet_properties_window(ctx);
+        self.symbol_properties_window(ctx);
+        self.footprint_chooser_window(ctx);
         self.sheet_rename_window(ctx);
         self.sheet_delete_window(ctx);
         self.file_dialog_window(ctx);
@@ -14517,12 +17576,23 @@ fn draw_board_grid(
         return;
     }
     let color = Color32::from_rgba_unmultiplied(132, 132, 132, 105);
-    let painter = ui.painter().with_clip_rect(rect);
+    // One mesh keeps a dense grid cheap: thousands of separate circle shapes
+    // would cost more than the board render itself on every pan frame.
+    let mut mesh = egui::epaint::Mesh::default();
+    let radius = 0.7_f32;
     for ix in start_x..=end_x {
         for iy in start_y..=end_y {
-            painter.circle_filled(map(ix as f64 * pitch_mm, iy as f64 * pitch_mm), 0.7, color);
+            let center = map(ix as f64 * pitch_mm, iy as f64 * pitch_mm);
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(center - egui::vec2(radius, radius), color);
+            mesh.colored_vertex(center + egui::vec2(radius, -radius), color);
+            mesh.colored_vertex(center + egui::vec2(radius, radius), color);
+            mesh.colored_vertex(center + egui::vec2(-radius, radius), color);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
         }
     }
+    ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(mesh));
 }
 
 #[allow(dead_code)]
@@ -14531,6 +17601,7 @@ fn draw_drc_markers(
     rect: egui::Rect,
     transform: BoardTransform,
     image: [u32; 2],
+    show_all: bool,
     report: &DrcReport,
     selected: Option<(usize, Point)>,
 ) {
@@ -14543,27 +17614,33 @@ fn draw_drc_markers(
                 pixel_y as f32 / image[1].max(1) as f32 * rect.height(),
             )
     };
-    for violation in &report.violations {
-        let Some(location) = violation.location else {
-            continue;
-        };
-        let center = to_screen(location);
-        let color = match violation.severity {
-            DrcSeverity::Error => ERROR_COLOR,
-            DrcSeverity::Warning => WARNING_COLOR,
-        };
-        let stroke = egui::Stroke::new(1.5_f32, color);
-        painter.circle_stroke(center, 7.0, stroke);
-        painter
-            .line_segment([center - egui::vec2(4.0, 4.0), center + egui::vec2(4.0, 4.0)], stroke);
-        painter
-            .line_segment([center + egui::vec2(-4.0, 4.0), center + egui::vec2(4.0, -4.0)], stroke);
+    if show_all {
+        for violation in &report.violations {
+            let Some(location) = violation.location else {
+                continue;
+            };
+            let center = to_screen(location);
+            let color = match violation.severity {
+                DrcSeverity::Error => ERROR_COLOR,
+                DrcSeverity::Warning => WARNING_COLOR,
+            };
+            let stroke = egui::Stroke::new(1.2_f32, color);
+            painter.circle_stroke(center, 5.0, stroke);
+            painter.line_segment(
+                [center - egui::vec2(2.6, 2.6), center + egui::vec2(2.6, 2.6)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + egui::vec2(-2.6, 2.6), center + egui::vec2(2.6, -2.6)],
+                stroke,
+            );
+        }
     }
     if let Some((index, location)) = selected {
         let center = to_screen(location);
-        painter.circle_stroke(center, 12.0, egui::Stroke::new(2.5_f32, ACCENT));
+        painter.circle_stroke(center, 10.0, egui::Stroke::new(2.5_f32, ACCENT));
         painter.text(
-            center + egui::vec2(14.0, -14.0),
+            center + egui::vec2(12.0, -12.0),
             egui::Align2::LEFT_BOTTOM,
             format!("DRC {}", index + 1),
             egui::FontId::proportional(12.0),
@@ -14645,6 +17722,12 @@ fn arc_display_points(start: Point, mid: Point, end: Point) -> Vec<Point> {
         .collect()
 }
 
+/// Return `color` with a new alpha channel while keeping its sRGB channels.
+fn color_with_alpha(color: Color32, alpha: u8) -> Color32 {
+    let [red, green, blue, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(red, green, blue, alpha)
+}
+
 fn draw_sheet_graphic(
     painter: &egui::Painter,
     origin: egui::Pos2,
@@ -14652,15 +17735,18 @@ fn draw_sheet_graphic(
     graphic: &core::sheet::SheetGraphic,
     offset: Point,
     selected: bool,
+    palette: &theme::SchematicColors,
 ) {
     use core::sheet::SheetGraphic;
     let map = |point: Point| {
         let [x, y] = transform.schematic_to_screen(point.x + offset.x, point.y + offset.y);
         egui::pos2(origin.x + x as f32, origin.y + y as f32)
     };
-    let color = if selected { Color32::from_rgb(255, 215, 90) } else { theme::schematic::NOTE };
+    let note_color = palette.note;
+    let color = if selected { Color32::from_rgb(255, 215, 90) } else { note_color };
     let width = |value: f64| crate::schematic_canvas::mm(transform, value).max(1.0_f32);
-    let fill_color = Color32::from_rgba_unmultiplied(0, 0, 194, 32);
+    let [note_red, note_green, note_blue, _] = note_color.to_srgba_unmultiplied();
+    let fill_color = Color32::from_rgba_unmultiplied(note_red, note_green, note_blue, 32);
     match graphic {
         SheetGraphic::Polyline { points, width: stroke_width, fill, .. } => {
             let mapped: Vec<egui::Pos2> = points.iter().map(|point| map(*point)).collect();
@@ -14740,6 +17826,7 @@ fn draw_sheet_pin(
     origin: egui::Pos2,
     transform: &SchematicTransform,
     pin: &SheetPin,
+    palette: &theme::SchematicColors,
 ) {
     let map = |point: Point| {
         let [x, y] = transform.schematic_to_screen(point.x, point.y);
@@ -14771,7 +17858,7 @@ fn draw_sheet_pin(
         }
         _ => vec![at(0.0, -half), at(0.0, half), at(size, half), at(size, -half)],
     };
-    let color = theme::schematic::SHEET_LABEL;
+    let color = palette.sheet_label;
     painter.add(egui::Shape::closed_line(
         points.into_iter().map(map).collect(),
         egui::Stroke::new(crate::schematic_canvas::mm(transform, 0.1524).max(1.0_f32), color),
@@ -14920,15 +18007,18 @@ fn draw_symbol_component(
     offset: Point,
     show_hidden_fields: bool,
     show_hidden_pins: bool,
+    palette: &theme::SchematicColors,
 ) {
     let map = |p: Point| {
         let [x, y] = transform.schematic_to_screen(p.x + offset.x, p.y + offset.y);
         egui::pos2(origin.x + x as f32, origin.y + y as f32)
     };
-    let stroke_color = highlight.unwrap_or(theme::schematic::COMPONENT_OUTLINE);
+    let stroke_color = highlight.unwrap_or(palette.component_outline);
+    let body_fill = color_with_alpha(palette.component_body, 120);
+    let outline_fill = color_with_alpha(palette.component_outline, 40);
     let fill_color = |fill: core::symbol::SymbolFill| match fill {
-        core::symbol::SymbolFill::Background => Color32::from_rgba_unmultiplied(255, 255, 194, 120),
-        core::symbol::SymbolFill::Outline => Color32::from_rgba_unmultiplied(132, 0, 0, 40),
+        core::symbol::SymbolFill::Background => body_fill,
+        core::symbol::SymbolFill::Outline => outline_fill,
         core::symbol::SymbolFill::None => Color32::TRANSPARENT,
     };
     for g in &symbol.graphics {
@@ -15061,7 +18151,7 @@ fn draw_symbol_component(
     let pin_font = crate::schematic_canvas::text_size(transform, SCHEMATIC_TEXT_SIZE_MM);
     let name_offset = crate::schematic_canvas::mm(transform, symbol.pin_name_offset.max(0.0));
     let number_offset = crate::schematic_canvas::mm(transform, 0.5);
-    let pin_color = highlight.unwrap_or(theme::schematic::PIN);
+    let pin_color = highlight.unwrap_or(palette.pin);
     let pin_width = crate::schematic_canvas::mm(transform, 0.1524).clamp(1.0_f32, 4.0_f32);
     let pin_stroke = egui::Stroke::new(pin_width, pin_color);
     let bubble = crate::schematic_canvas::mm(transform, 0.5).max(1.0);
@@ -15088,7 +18178,7 @@ fn draw_symbol_component(
         };
         painter.line_segment([pconn, line_end], pin_stroke);
         draw_pin_decoration(painter, pconn, proot, pin, transform, pin_color, pin_width);
-        painter.circle_filled(pconn, 1.8_f32, theme::schematic::JUNCTION);
+        painter.circle_filled(pconn, 1.8_f32, palette.junction);
         if !pin.number.is_empty() && symbol.pin_numbers_visible {
             let mid = pconn + (proot - pconn) * 0.5;
             let perp = if delta.length_sq() > 1e-6 {
@@ -15103,7 +18193,7 @@ fn draw_symbol_component(
                 egui::Align2::CENTER_CENTER,
                 &pin.number,
                 pin_font.clone(),
-                theme::schematic::PIN_NUMBER,
+                palette.pin_number,
             );
         }
         if !pin.name.is_empty() && pin.name != "~" && symbol.pin_names_visible {
@@ -15121,7 +18211,7 @@ fn draw_symbol_component(
             } else {
                 (egui::Align2::CENTER_BOTTOM, egui::pos2(proot.x, proot.y - name_offset))
             };
-            painter.text(pos, align, &pin.name, pin_font.clone(), theme::schematic::PIN_NAME);
+            painter.text(pos, align, &pin.name, pin_font.clone(), palette.pin_name);
         }
     }
 
@@ -15137,13 +18227,10 @@ fn draw_symbol_component(
         .find(|p| p.name == "Value")
         .map(|p| p.value.clone())
         .unwrap_or_default();
-    let draw_placed = |name: &str, text: &str, color: Color32| -> bool {
-        let Some(placement) = component.property_placements.iter().find(|p| p.name == name) else {
-            return false;
-        };
-        if !placement.visible && !show_hidden_fields {
-            return false;
-        }
+    let draw_placed = |placement: &core::component::ComponentPropertyPlacement,
+                       text: &str,
+                       color: Color32| {
+        let color = if placement.visible { color } else { palette.hidden };
         let draw_rotation = effective_property_rotation(&component.placement, placement.rotation);
         let mut horizontal = if placement.justify_left {
             egui::Align::Min
@@ -15183,39 +18270,57 @@ fn draw_symbol_component(
         let font = crate::schematic_canvas::text_size(transform, placement.font_size);
         let angle = -draw_rotation.to_radians() as f32;
         draw_anchored_text(painter, map(placement.position), align, angle, text, font, color);
-        true
     };
+    let placed =
+        |name: &str| component.property_placements.iter().find(|placement| placement.name == name);
     let fallback_font =
         crate::schematic_canvas::text_size(transform, core::component::DEFAULT_PROPERTY_FONT_SIZE);
-    if !draw_placed("Reference", &ref_text, theme::schematic::REFERENCE) {
-        if let Some((top, _)) = anchor {
-            painter.text(
-                map(Point::new(top.x, top.y - 1.0)),
-                egui::Align2::CENTER_BOTTOM,
-                ref_text,
-                fallback_font.clone(),
-                theme::schematic::REFERENCE,
-            );
-        } else {
-            let p = map(component.placement.position);
-            painter.text(
-                p,
-                egui::Align2::CENTER_CENTER,
-                ref_text,
-                fallback_font.clone(),
-                theme::schematic::REFERENCE,
-            );
+    if let Some(placement) = placed("Reference") {
+        if placement.visible || show_hidden_fields {
+            draw_placed(placement, &ref_text, palette.reference);
         }
+    } else if let Some((top, _)) = anchor {
+        painter.text(
+            map(Point::new(top.x, top.y - 1.0)),
+            egui::Align2::CENTER_BOTTOM,
+            ref_text,
+            fallback_font.clone(),
+            palette.reference,
+        );
+    } else {
+        let p = map(component.placement.position);
+        painter.text(
+            p,
+            egui::Align2::CENTER_CENTER,
+            ref_text,
+            fallback_font.clone(),
+            palette.reference,
+        );
     }
-    if !value_text.is_empty() && !draw_placed("Value", &value_text, theme::schematic::VALUE) {
-        if let Some((_, bottom)) = anchor {
-            painter.text(
-                map(Point::new(bottom.x, bottom.y + 1.0)),
-                egui::Align2::CENTER_TOP,
-                value_text,
-                fallback_font,
-                theme::schematic::VALUE,
-            );
+    if let Some(placement) = placed("Value") {
+        if (placement.visible || show_hidden_fields) && !value_text.is_empty() {
+            draw_placed(placement, &value_text, palette.value);
+        }
+    } else if !value_text.is_empty()
+        && let Some((_, bottom)) = anchor
+    {
+        painter.text(
+            map(Point::new(bottom.x, bottom.y + 1.0)),
+            egui::Align2::CENTER_TOP,
+            value_text.clone(),
+            fallback_font,
+            palette.value,
+        );
+    }
+    for property in &component.properties {
+        if matches!(property.name.as_str(), "Reference" | "Value") || property.value.is_empty() {
+            continue;
+        }
+        let Some(placement) = placed(&property.name) else {
+            continue;
+        };
+        if placement.visible || show_hidden_fields {
+            draw_placed(placement, &property.value, palette.fields);
         }
     }
 }
@@ -15226,11 +18331,12 @@ fn draw_schematic(
     transform: SchematicTransform,
     document: &SchematicDocument,
     grid_visible: bool,
-    preview: Option<(&[SchematicSelection], Point)>,
+    preview: Option<&SchematicDrag>,
     show_hidden_fields: bool,
     show_hidden_pins: bool,
     highlighted_net: Option<Uuid>,
     erc: Option<&schematic::ConnectivityErcResult>,
+    palette: &theme::SchematicColors,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     let map = |x: f64, y: f64| {
@@ -15240,20 +18346,25 @@ fn draw_schematic(
     let map_point = |point: Point, offset: Point| map(point.x + offset.x, point.y + offset.y);
     let preview_offset = |selection: SchematicSelection| {
         preview
-            .filter(|(targets, _)| targets.contains(&selection))
-            .map_or_else(|| Point::new(0.0, 0.0), |(_, delta)| delta)
+            .filter(|drag| {
+                drag.wire_vertex.is_none()
+                    && drag.wire_segment.is_none()
+                    && drag.selections.contains(&selection)
+            })
+            .map_or_else(|| Point::new(0.0, 0.0), |drag| drag.delta)
     };
     let data = document.data();
     let selections = document.selections();
     let selection_color = Color32::from_rgb(255, 215, 90);
 
-    painter.rect_filled(rect, 0.0, theme::schematic::BACKGROUND);
+    painter.rect_filled(rect, 0.0, palette.background);
     crate::schematic_canvas::draw_grid(
         &painter,
         rect,
         &transform,
         grid_visible,
         document.grid_mm(),
+        palette.grid,
     );
 
     let title = document
@@ -15293,6 +18404,7 @@ fn draw_schematic(
             sheet_count: &sheet_count,
             ..crate::schematic_canvas::WorksheetInfo::default()
         },
+        palette.worksheet,
     );
 
     let active_sheet_id = document.active_sheet_id();
@@ -15301,7 +18413,7 @@ fn draw_schematic(
     let highlighted = highlighted_net
         .and_then(|id| connectivity.as_ref().and_then(|connectivity| connectivity.net(id)));
     let highlight_color = Color32::from_rgb(255, 64, 160);
-    let sheet_stroke = egui::Stroke::new(1.0_f32, theme::schematic::SHEET);
+    let sheet_stroke = egui::Stroke::new(1.0_f32, palette.sheet);
     let sheet_font = crate::schematic_canvas::text_size(&transform, SCHEMATIC_TEXT_SIZE_MM);
     let sheet_margin = crate::schematic_canvas::mm(&transform, 0.635);
     for sheet in
@@ -15312,14 +18424,14 @@ fn draw_schematic(
         let top_left = map(sheet.position.x, sheet.position.y + height);
         let bottom_right = map(sheet.position.x + width, sheet.position.y);
         let sheet_rect = egui::Rect::from_two_pos(top_left, bottom_right);
-        painter.rect_filled(sheet_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 194, 80));
+        painter.rect_filled(sheet_rect, 0.0, palette.sheet_background);
         painter.rect_stroke(sheet_rect, 0.0, sheet_stroke, egui::StrokeKind::Inside);
         painter.text(
             sheet_rect.left_top() + egui::vec2(sheet_margin, sheet_margin),
             egui::Align2::LEFT_TOP,
             &sheet.name,
             sheet_font.clone(),
-            theme::schematic::SHEET_NAME,
+            palette.sheet_name,
         );
         if !sheet.file_name.is_empty() {
             painter.text(
@@ -15327,11 +18439,11 @@ fn draw_schematic(
                 egui::Align2::LEFT_BOTTOM,
                 &sheet.file_name,
                 sheet_font.clone(),
-                theme::schematic::SHEET_FILENAME,
+                palette.sheet_filename,
             );
         }
         for pin in &sheet.pins {
-            draw_sheet_pin(&painter, rect.min, &transform, pin);
+            draw_sheet_pin(&painter, rect.min, &transform, pin, palette);
         }
     }
 
@@ -15353,6 +18465,7 @@ fn draw_schematic(
                 offset,
                 show_hidden_fields,
                 show_hidden_pins,
+                palette,
             );
         } else {
             let position = Point::new(
@@ -15368,13 +18481,13 @@ fn draw_schematic(
                 position.y - crate::schematic::COMPONENT_HEIGHT / 2.0,
             );
             let body = egui::Rect::from_two_pos(top_left, bottom_right);
-            painter.rect_filled(body, 0.0, theme::schematic::COMPONENT_BODY);
+            painter.rect_filled(body, 0.0, palette.component_body);
             painter.rect_stroke(
                 body,
                 0.0,
                 egui::Stroke::new(
                     if selected { 2.5_f32 } else { 1.0_f32 },
-                    if selected { selection_color } else { theme::schematic::COMPONENT_OUTLINE },
+                    if selected { selection_color } else { palette.component_outline },
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -15385,7 +18498,7 @@ fn draw_schematic(
                 egui::Align2::CENTER_TOP,
                 &component.reference_designator,
                 body_font.clone(),
-                theme::schematic::REFERENCE,
+                palette.reference,
             );
             if let Some(value) =
                 component.properties.iter().find(|property| property.name == "Value")
@@ -15395,7 +18508,7 @@ fn draw_schematic(
                     egui::Align2::CENTER_BOTTOM,
                     &value.value,
                     body_font.clone(),
-                    theme::schematic::VALUE,
+                    palette.value,
                 );
             }
             painter.text(
@@ -15403,7 +18516,7 @@ fn draw_schematic(
                 egui::Align2::CENTER_CENTER,
                 &component.library_id,
                 crate::schematic_canvas::text_size(&transform, 0.9),
-                theme::schematic::FIELDS,
+                palette.fields,
             );
         }
     }
@@ -15413,7 +18526,7 @@ fn draw_schematic(
             let selection = SchematicSelection::SheetGraphic(graphic.id());
             let selected = selections.contains(&selection);
             let offset = preview_offset(selection);
-            draw_sheet_graphic(&painter, rect.min, &transform, graphic, offset, selected);
+            draw_sheet_graphic(&painter, rect.min, &transform, graphic, offset, selected, palette);
         }
         for area in &root.rule_areas {
             if !document.show_directive_labels() && area.is_directive_label_only() {
@@ -15430,11 +18543,11 @@ fn draw_schematic(
             if points.len() >= 3 && area.fill {
                 painter.add(egui::Shape::convex_polygon(
                     points[..points.len() - 1].to_vec(),
-                    Color32::from_rgba_unmultiplied(194, 0, 0, 24),
+                    color_with_alpha(palette.rule_area, 24),
                     egui::Stroke::NONE,
                 ));
             }
-            let color = if selected { selection_color } else { Color32::from_rgb(194, 64, 64) };
+            let color = if selected { selection_color } else { palette.rule_area };
             let stroke_width = if area.width > 0.0 {
                 crate::schematic_canvas::mm(&transform, area.width).max(1.0)
             } else {
@@ -15450,7 +18563,7 @@ fn draw_schematic(
                 }
             }
         }
-        let bus_stroke = egui::Stroke::new(3.0_f32, theme::schematic::BUS);
+        let bus_stroke = egui::Stroke::new(3.0_f32, palette.bus);
         for bus in &root.buses {
             let selection = SchematicSelection::Bus(bus.id);
             let selected = selections.contains(&selection);
@@ -15477,7 +18590,7 @@ fn draw_schematic(
             let stroke = if selected {
                 egui::Stroke::new(2.5_f32, selection_color)
             } else {
-                egui::Stroke::new(1.5_f32, theme::schematic::BUS)
+                egui::Stroke::new(1.5_f32, palette.bus)
             };
             painter
                 .line_segment([map_point(entry.position, offset), map_point(end, offset)], stroke);
@@ -15486,7 +18599,7 @@ fn draw_schematic(
                 painter.circle_filled(map_point(end, offset), 3.0, selection_color);
             }
         }
-        let wire_stroke = egui::Stroke::new(1.5_f32, theme::schematic::WIRE);
+        let wire_stroke = egui::Stroke::new(1.5_f32, palette.wire);
         for wire in &root.wires {
             let selected = selections.contains(&SchematicSelection::Wire(wire.id));
             let offset = preview_offset(SchematicSelection::Wire(wire.id));
@@ -15498,14 +18611,49 @@ fn draw_schematic(
             } else {
                 wire_stroke
             };
-            for segment in wire.points.windows(2) {
+            let points = if let Some(vertex) = preview
+                .and_then(|drag| drag.wire_vertex.as_ref())
+                .filter(|vertex| vertex.wire == wire.id)
+            {
+                let delta = preview.map_or_else(|| Point::new(0.0, 0.0), |drag| drag.delta);
+                wire.points
+                    .iter()
+                    .enumerate()
+                    .map(|(index, point)| {
+                        if index == vertex.index {
+                            Point::new(point.x + delta.x, point.y + delta.y)
+                        } else {
+                            *point
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else if let Some(segment) = preview
+                .and_then(|drag| drag.wire_segment.as_ref())
+                .filter(|segment| segment.wire == wire.id)
+            {
+                let delta = preview.map_or_else(|| Point::new(0.0, 0.0), |drag| drag.delta);
+                wire.points
+                    .iter()
+                    .enumerate()
+                    .map(|(index, point)| {
+                        if index == segment.segment || index == segment.segment + 1 {
+                            Point::new(point.x + delta.x, point.y + delta.y)
+                        } else {
+                            *point
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                wire.points.clone()
+            };
+            for segment in points.windows(2) {
                 painter.line_segment(
                     [map_point(segment[0], offset), map_point(segment[1], offset)],
                     stroke,
                 );
             }
             if selected {
-                for point in &wire.points {
+                for point in &points {
                     painter.circle_filled(map_point(*point, offset), 3.0, selection_color);
                 }
             }
@@ -15517,7 +18665,7 @@ fn draw_schematic(
             if selected {
                 painter.circle_stroke(center, 7.0, egui::Stroke::new(1.5_f32, selection_color));
             }
-            painter.circle_filled(center, 3.5, theme::schematic::JUNCTION);
+            painter.circle_filled(center, 3.5, palette.junction);
         }
         for no_connect in &root.no_connects {
             let selected = selections.contains(&SchematicSelection::NoConnect(no_connect.id));
@@ -15526,7 +18674,7 @@ fn draw_schematic(
             if selected {
                 painter.circle_stroke(center, 7.0, egui::Stroke::new(1.0_f32, selection_color));
             }
-            let stroke = egui::Stroke::new(1.5_f32, theme::schematic::NO_CONNECT);
+            let stroke = egui::Stroke::new(1.5_f32, palette.no_connect);
             painter.line_segment(
                 [center + egui::vec2(-4.0, -4.0), center + egui::vec2(4.0, 4.0)],
                 stroke,
@@ -15539,7 +18687,7 @@ fn draw_schematic(
         let label_font = crate::schematic_canvas::text_size(&transform, SCHEMATIC_TEXT_SIZE_MM);
         let label_offset = crate::schematic_canvas::mm(&transform, 0.635);
         if document.show_directive_labels() {
-            let directive_color = Color32::from_rgb(0, 150, 150);
+            let directive_color = palette.netclass_flag;
             for label in &root.directive_labels {
                 let selection = SchematicSelection::DirectiveLabel(label.id);
                 let selected = selections.contains(&selection);
@@ -15581,9 +18729,9 @@ fn draw_schematic(
         }
         for label in &root.labels {
             let mut color = match label.label_type {
-                LabelType::Local => theme::schematic::LABEL_LOCAL,
-                LabelType::Global | LabelType::Power => theme::schematic::LABEL_GLOBAL,
-                LabelType::Hierarchical => theme::schematic::LABEL_HIERARCHICAL,
+                LabelType::Local => palette.label_local,
+                LabelType::Global | LabelType::Power => palette.label_global,
+                LabelType::Hierarchical => palette.label_hier,
             };
             if highlighted.is_some_and(|net| net.label_ids.contains(&label.id)) {
                 color = highlight_color;
@@ -15629,9 +18777,9 @@ fn draw_schematic(
             };
             let center = map(position.x, position.y);
             let color = if violation.severity == schematic::ViolationSeverity::Warning {
-                theme::WARNING
+                palette.erc_warning
             } else {
-                theme::ERROR
+                palette.erc_error
             };
             painter.circle_stroke(center, 7.0, egui::Stroke::new(2.0_f32, color));
             painter.line_segment(
@@ -15820,6 +18968,1631 @@ fn property_text_row(
         response.request_focus();
     }
     response
+}
+
+fn property_field_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: &mut String,
+    visible: &mut bool,
+    request_focus: bool,
+) -> (egui::Response, bool) {
+    let full_width = ui.available_width().max(100.0);
+    let row_height = 22.0;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(full_width, row_height), egui::Sense::hover());
+    let key_width = paint_property_row_background(ui, rect);
+    let key_rect =
+        egui::Rect::from_min_max(rect.min, egui::Pos2::new(rect.left() + key_width, rect.bottom()));
+    paint_property_cell_text(ui, key_rect, name, true);
+    let checkbox_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 12.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    let value_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.left() + key_width + 2.0, rect.top() + 2.0),
+        egui::Pos2::new(checkbox_rect.left() - 2.0, rect.bottom() - 2.0),
+    );
+    let value_width = value_rect.width().max(20.0);
+    let response = ui
+        .put(value_rect, egui::TextEdit::singleline(value).frame(false).desired_width(value_width));
+    if request_focus {
+        response.request_focus();
+    }
+    let visibility_changed = ui
+        .put(checkbox_rect, egui::Checkbox::without_text(visible))
+        .on_hover_text("Show this field on the schematic")
+        .changed();
+    (response, visibility_changed)
+}
+
+const SYMBOL_DIALOG_MANDATORY_FIELDS: [&str; 5] =
+    ["Reference", "Value", "Footprint", "Datasheet", "Description"];
+
+fn symbol_field_mandatory(name: &str) -> bool {
+    SYMBOL_DIALOG_MANDATORY_FIELDS.contains(&name)
+}
+
+fn angle_index_to_rotation(index: usize) -> f64 {
+    match index {
+        1 => 90.0,
+        2 => 270.0,
+        3 => 180.0,
+        _ => 0.0,
+    }
+}
+
+fn rotation_to_angle_index(rotation: f64) -> usize {
+    let normalized = rotation.rem_euclid(360.0);
+    if (normalized - 90.0).abs() < 1e-6 {
+        1
+    } else if (normalized - 270.0).abs() < 1e-6 {
+        2
+    } else if (normalized - 180.0).abs() < 1e-6 {
+        3
+    } else {
+        0
+    }
+}
+
+fn symbol_body_style_count(symbol: &core::Symbol) -> u32 {
+    symbol
+        .pins
+        .iter()
+        .map(|pin| pin.body_style)
+        .chain(symbol.graphics.iter().map(|graphic| graphic.style().body_style))
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn pin_type_dialog_label(pin_type: PinType) -> &'static str {
+    match pin_type {
+        PinType::Unspecified => "Unspecified",
+        PinType::Input => "Input",
+        PinType::Output => "Output",
+        PinType::Bidirectional => "Bidirectional",
+        PinType::Passive => "Passive",
+        PinType::Power => "Power input",
+        PinType::PowerOut => "Power output",
+        PinType::OpenCollector => "Open collector",
+        PinType::OpenEmitter => "Open emitter",
+        PinType::TriState => "Tri-state",
+        PinType::Free => "Free",
+        PinType::NoConnect => "Unconnected",
+    }
+}
+
+fn pin_graphic_dialog_label(graphic: &core::symbol::PinGraphic) -> &'static str {
+    match graphic {
+        core::symbol::PinGraphic::Line => "Line",
+        core::symbol::PinGraphic::Inverted => "Inverted",
+        core::symbol::PinGraphic::Clock => "Clock",
+        core::symbol::PinGraphic::InvertedClock => "Inverted clock",
+        core::symbol::PinGraphic::InputLow => "Input low",
+        core::symbol::PinGraphic::ClockLow => "Clock low",
+        core::symbol::PinGraphic::OutputLow => "Output low",
+        core::symbol::PinGraphic::EdgeClockHigh => "Edge clock high",
+        core::symbol::PinGraphic::NonLogic => "Non-logic",
+        core::symbol::PinGraphic::Unsupported(_) => "Unsupported",
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DialogButtonIcon {
+    None,
+    Check,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogFieldActionIcon {
+    Add,
+    MoveUp,
+    MoveDown,
+    Delete,
+}
+
+fn paint_kicad_checkbox_box(
+    painter: &egui::Painter,
+    box_rect: egui::Rect,
+    checked: bool,
+    enabled: bool,
+    hovered: bool,
+) {
+    let border = if checked {
+        if enabled { theme::ACCENT } else { theme::TEXT_MUTED }
+    } else if !enabled {
+        theme::BORDER
+    } else if hovered {
+        theme::TEXT
+    } else {
+        theme::TEXT_MUTED
+    };
+    let fill = if checked {
+        if enabled { theme::ACCENT } else { theme::TEXT_MUTED }
+    } else {
+        Color32::from_rgb(32, 32, 32)
+    };
+    painter.rect_filled(box_rect, 2.0, fill);
+    painter.rect_stroke(
+        box_rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        let stroke = egui::Stroke::new(1.7_f32, Color32::WHITE);
+        let left = egui::Pos2::new(box_rect.left() + 3.0, box_rect.center().y);
+        let bottom = egui::Pos2::new(box_rect.left() + 5.5, box_rect.bottom() - 3.3);
+        let right = egui::Pos2::new(box_rect.right() - 2.8, box_rect.top() + 3.0);
+        painter.line_segment([left, bottom], stroke);
+        painter.line_segment([bottom, right], stroke);
+    }
+}
+
+fn kicad_dialog_checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.0),
+        theme::TEXT,
+    );
+    let width = 13.0 + 6.0 + galley.size().x + 2.0;
+    let height = 18.0_f32.max(galley.size().y);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    if enabled && response.clicked() {
+        *checked = !*checked;
+    }
+    let box_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.left() + 6.5, rect.center().y),
+        egui::vec2(13.0, 13.0),
+    );
+    paint_kicad_checkbox_box(ui.painter(), box_rect, *checked, enabled, response.hovered());
+    ui.painter().text(
+        egui::Pos2::new(box_rect.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        if enabled { theme::TEXT } else { theme::TEXT_MUTED },
+    );
+    response
+}
+
+fn kicad_dialog_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    icon: DialogButtonIcon,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let fill = if !enabled {
+        theme::PANEL
+    } else if response.hovered() {
+        theme::WIDGET_HOVER
+    } else {
+        theme::WIDGET
+    };
+    let border = if enabled && response.hovered() { theme::ACCENT } else { theme::BORDER };
+    ui.painter().rect_filled(rect, 2.0, fill);
+    ui.painter().rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_color = if enabled { theme::TEXT } else { theme::TEXT_MUTED };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.0),
+        text_color,
+    );
+    let icon_space = match icon {
+        DialogButtonIcon::None => 0.0,
+        DialogButtonIcon::Check | DialogButtonIcon::Cancel => 18.0,
+    };
+    let total_width = icon_space + galley.size().x;
+    let start_x = rect.center().x - total_width / 2.0;
+    if icon_space > 0.0 {
+        let icon_center = egui::Pos2::new(start_x + 6.0, rect.center().y);
+        let stroke = egui::Stroke::new(1.3_f32, text_color);
+        match icon {
+            DialogButtonIcon::Check => {
+                ui.painter().line_segment(
+                    [icon_center + egui::vec2(-4.0, 0.0), icon_center + egui::vec2(-1.0, 3.0)],
+                    stroke,
+                );
+                ui.painter().line_segment(
+                    [icon_center + egui::vec2(-1.0, 3.0), icon_center + egui::vec2(4.5, -3.5)],
+                    stroke,
+                );
+            }
+            DialogButtonIcon::Cancel => {
+                ui.painter().circle_stroke(icon_center, 5.5, stroke);
+                ui.painter().line_segment(
+                    [icon_center + egui::vec2(-3.5, 3.5), icon_center + egui::vec2(3.5, -3.5)],
+                    stroke,
+                );
+            }
+            DialogButtonIcon::None => {}
+        }
+    }
+    ui.painter().galley(
+        egui::Pos2::new(start_x + icon_space, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+    response
+}
+
+fn symbol_field_action_button(
+    ui: &mut egui::Ui,
+    icon: DialogFieldActionIcon,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), sense);
+    let fill = if !enabled {
+        theme::PANEL
+    } else if response.hovered() {
+        theme::WIDGET_HOVER
+    } else {
+        theme::WIDGET
+    };
+    let border = if enabled && response.hovered() { theme::ACCENT } else { theme::BORDER };
+    ui.painter().rect_filled(rect, 3.0, fill);
+    ui.painter().rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let color = if enabled { theme::TEXT } else { theme::TEXT_MUTED };
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    let center = rect.center();
+    match icon {
+        DialogFieldActionIcon::Add => {
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x - 5.0, center.y),
+                    egui::Pos2::new(center.x + 5.0, center.y),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x, center.y - 5.0),
+                    egui::Pos2::new(center.x, center.y + 5.0),
+                ],
+                stroke,
+            );
+        }
+        DialogFieldActionIcon::MoveUp => {
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x, center.y - 5.0),
+                    egui::Pos2::new(center.x, center.y + 5.0),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x - 4.0, center.y - 1.0),
+                    egui::Pos2::new(center.x, center.y - 5.0),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x, center.y - 5.0),
+                    egui::Pos2::new(center.x + 4.0, center.y - 1.0),
+                ],
+                stroke,
+            );
+        }
+        DialogFieldActionIcon::MoveDown => {
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x, center.y - 5.0),
+                    egui::Pos2::new(center.x, center.y + 5.0),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x - 4.0, center.y + 1.0),
+                    egui::Pos2::new(center.x, center.y + 5.0),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x, center.y + 5.0),
+                    egui::Pos2::new(center.x + 4.0, center.y + 1.0),
+                ],
+                stroke,
+            );
+        }
+        DialogFieldActionIcon::Delete => {
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x - 5.0, center.y - 4.0),
+                    egui::Pos2::new(center.x + 5.0, center.y - 4.0),
+                ],
+                stroke,
+            );
+            let handle_left = egui::Pos2::new(center.x - 2.0, center.y - 4.0);
+            let handle_top_left = egui::Pos2::new(center.x - 2.0, center.y - 5.5);
+            let handle_top_right = egui::Pos2::new(center.x + 2.0, center.y - 5.5);
+            let handle_right = egui::Pos2::new(center.x + 2.0, center.y - 4.0);
+            ui.painter().line_segment([handle_left, handle_top_left], stroke);
+            ui.painter().line_segment([handle_top_left, handle_top_right], stroke);
+            ui.painter().line_segment([handle_top_right, handle_right], stroke);
+            let body_left = center.x - 4.0;
+            let body_right = center.x + 4.0;
+            let body_top = center.y - 3.0;
+            let body_bottom = center.y + 5.5;
+            ui.painter().line_segment(
+                [egui::Pos2::new(body_left, body_top), egui::Pos2::new(body_left, body_bottom)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::Pos2::new(body_left, body_bottom), egui::Pos2::new(body_right, body_bottom)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::Pos2::new(body_right, body_top), egui::Pos2::new(body_right, body_bottom)],
+                stroke,
+            );
+            let rib_stroke = egui::Stroke::new(1.0_f32, color);
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x - 1.5, center.y - 1.5),
+                    egui::Pos2::new(center.x - 1.5, center.y + 3.5),
+                ],
+                rib_stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(center.x + 1.5, center.y - 1.5),
+                    egui::Pos2::new(center.x + 1.5, center.y + 3.5),
+                ],
+                rib_stroke,
+            );
+        }
+    }
+    let response = response.on_hover_text(tooltip);
+    enabled && response.clicked()
+}
+
+/// Draw a small KiCad-style library button with three book spines on a shelf.
+fn paint_library_book_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let width = 14.0_f32.min(rect.width() - 6.0).max(6.0);
+    let height = 12.0_f32.min(rect.height() - 5.0).max(6.0);
+    let left = rect.center().x - width / 2.0;
+    let top = rect.center().y - height / 2.0;
+    let bottom = top + height;
+    painter.line_segment(
+        [egui::pos2(left - 1.0, bottom + 1.0), egui::pos2(left + width + 1.0, bottom + 1.0)],
+        egui::Stroke::new(1.2_f32, color),
+    );
+    let books = [(0.0_f32, 0.22_f32, 0.0_f32), (0.30, 0.24, 0.08), (0.62, 0.22, 0.02)];
+    for (offset, book_width, height_loss) in books {
+        let x0 = left + offset * width;
+        let book_width = book_width * width;
+        let book_top = top + height_loss * height;
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, book_top), egui::pos2(x0 + book_width, bottom)),
+            0.8,
+            color,
+        );
+        let band_y = book_top + (bottom - book_top) * 0.3;
+        painter.line_segment(
+            [egui::pos2(x0 + 1.0, band_y), egui::pos2(x0 + book_width - 1.0, band_y)],
+            egui::Stroke::new(0.9_f32, theme::WINDOW),
+        );
+    }
+}
+
+/// Colour of one footprint preview layer, matching KiCad's default theme.
+fn footprint_preview_layer_color(layer: PreviewLayer) -> Color32 {
+    match layer {
+        PreviewLayer::FrontCopper => theme::pcb::F_CU,
+        PreviewLayer::BackCopper => theme::pcb::B_CU,
+        PreviewLayer::InnerCopper(index) => {
+            let index = usize::from(index.max(1)) - 1;
+            theme::pcb::INNER_COPPER[index % theme::pcb::INNER_COPPER.len()]
+        }
+        PreviewLayer::FrontSilk => theme::pcb::F_SILKS,
+        PreviewLayer::BackSilk => theme::pcb::B_SILKS,
+        PreviewLayer::FrontFab => theme::pcb::F_FAB,
+        PreviewLayer::BackFab => theme::pcb::B_FAB,
+        PreviewLayer::FrontCourtyard => theme::pcb::COURTYARD,
+        PreviewLayer::BackCourtyard => theme::pcb::B_CRTYD,
+        PreviewLayer::FrontMask => theme::pcb::F_MASK,
+        PreviewLayer::BackMask => theme::pcb::B_MASK,
+        PreviewLayer::FrontPaste => theme::pcb::F_PASTE,
+        PreviewLayer::BackPaste => theme::pcb::B_PASTE,
+        PreviewLayer::FrontAdhesive => theme::pcb::F_ADHES,
+        PreviewLayer::BackAdhesive => theme::pcb::B_ADHES,
+        PreviewLayer::EdgeCuts => theme::pcb::EDGE_CUTS,
+        PreviewLayer::Margin => theme::pcb::MARGIN,
+        PreviewLayer::UserDrawings => theme::pcb::USER_DRAWINGS,
+        PreviewLayer::UserComments => theme::pcb::USER_COMMENTS,
+        PreviewLayer::UserEco1 => theme::pcb::USER_ECO1,
+        PreviewLayer::UserEco2 => theme::pcb::USER_ECO2,
+        PreviewLayer::User(index) => {
+            let index = usize::from(index.max(1)) - 1;
+            theme::pcb::USER_LAYERS[index % theme::pcb::USER_LAYERS.len()]
+        }
+        PreviewLayer::Other => theme::TEXT_MUTED,
+    }
+}
+
+fn paint_preview_graphic(
+    painter: &egui::Painter,
+    graphic: &PreviewGraphic,
+    color: Color32,
+    map: &impl Fn(f64, f64) -> egui::Pos2,
+    scale: f32,
+) {
+    let stroke = egui::Stroke::new((graphic.width as f32 * scale).max(1.0), color);
+    match &graphic.shape {
+        PreviewGraphicShape::Line { start, end } => {
+            painter.line_segment([map(start[0], start[1]), map(end[0], end[1])], stroke);
+        }
+        PreviewGraphicShape::Rect { start, end } => {
+            let rect = egui::Rect::from_two_pos(map(start[0], start[1]), map(end[0], end[1]));
+            if graphic.filled {
+                painter.rect_filled(rect, 0.0, color);
+            }
+            painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+        }
+        PreviewGraphicShape::Circle { center, radius } => {
+            let center = map(center[0], center[1]);
+            let radius = (*radius as f32 * scale).max(0.5);
+            if graphic.filled {
+                painter.circle_filled(center, radius, color);
+            }
+            painter.circle_stroke(center, radius, stroke);
+        }
+        PreviewGraphicShape::Arc { start, mid, end } => {
+            let points = arc_display_points(
+                Point::new(start[0], start[1]),
+                Point::new(mid[0], mid[1]),
+                Point::new(end[0], end[1]),
+            );
+            let mapped: Vec<egui::Pos2> =
+                points.iter().map(|point| map(point.x, point.y)).collect();
+            if mapped.len() >= 2 {
+                painter.add(egui::Shape::line(mapped, stroke));
+            }
+        }
+        PreviewGraphicShape::Polygon { points } => {
+            let mapped: Vec<egui::Pos2> =
+                points.iter().map(|point| map(point[0], point[1])).collect();
+            if mapped.len() < 2 {
+                return;
+            }
+            if graphic.filled && mapped.len() >= 3 && preview_polygon_is_convex(&mapped) {
+                painter.add(egui::Shape::convex_polygon(mapped, color, stroke));
+            } else {
+                painter.add(egui::Shape::closed_line(mapped, stroke));
+            }
+        }
+    }
+}
+
+fn preview_polygon_is_convex(points: &[egui::Pos2]) -> bool {
+    let mut sign = 0.0_f32;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        let c = points[(index + 2) % points.len()];
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        if cross.abs() < 1e-4 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+        } else if (cross > 0.0) != (sign > 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn paint_preview_layer(
+    painter: &egui::Painter,
+    preview: &FootprintPreview,
+    layer: PreviewLayer,
+    map: &impl Fn(f64, f64) -> egui::Pos2,
+    scale: f32,
+) {
+    let color = footprint_preview_layer_color(layer);
+    for graphic in preview.graphics.iter().filter(|graphic| graphic.layer == layer) {
+        paint_preview_graphic(painter, graphic, color, map, scale);
+    }
+    for pad in preview.pads.iter().filter(|pad| pad.layers.contains(&layer)) {
+        if pad.outline.len() < 3 {
+            continue;
+        }
+        let points: Vec<egui::Pos2> =
+            pad.outline.iter().map(|point| map(point[0], point[1])).collect();
+        painter.add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+    }
+}
+
+/// Paint a footprint's layers inside the chooser's preview box.
+fn paint_footprint_preview(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    preview: Option<&FootprintPreview>,
+) {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    painter.rect_filled(rect, 3.0, theme::pcb::BACKGROUND);
+    painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let Some(preview) = preview else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No preview",
+            egui::FontId::proportional(12.0),
+            theme::TEXT_MUTED,
+        );
+        return;
+    };
+    let [min_x, min_y, max_x, max_y] = preview.bounds;
+    let width = (max_x - min_x).max(0.1) as f32;
+    let height = (max_y - min_y).max(0.1) as f32;
+    let available = rect.shrink(16.0);
+    let scale = (available.width() / width).min(available.height() / height).max(0.01);
+    let center_x = (min_x + max_x) / 2.0;
+    let center_y = (min_y + max_y) / 2.0;
+    let origin = available.center();
+    let map = |x: f64, y: f64| {
+        egui::pos2(
+            origin.x + ((x - center_x) as f32) * scale,
+            origin.y + ((y - center_y) as f32) * scale,
+        )
+    };
+    let collect_inner = || {
+        preview
+            .pads
+            .iter()
+            .flat_map(|pad| pad.layers.iter())
+            .chain(preview.graphics.iter().map(|graphic| &graphic.layer))
+            .chain(preview.texts.iter().map(|text| &text.layer))
+            .filter_map(|layer| match layer {
+                PreviewLayer::InnerCopper(index) => Some(*index),
+                _ => None,
+            })
+            .collect::<Vec<u8>>()
+    };
+    let mut passes = vec![
+        PreviewLayer::BackFab,
+        PreviewLayer::BackCourtyard,
+        PreviewLayer::BackAdhesive,
+        PreviewLayer::BackPaste,
+        PreviewLayer::BackSilk,
+        PreviewLayer::BackMask,
+        PreviewLayer::BackCopper,
+    ];
+    let mut inner = collect_inner();
+    inner.sort_unstable();
+    inner.dedup();
+    for index in inner.into_iter().rev() {
+        passes.push(PreviewLayer::InnerCopper(index));
+    }
+    passes.extend([
+        PreviewLayer::FrontFab,
+        PreviewLayer::FrontCourtyard,
+        PreviewLayer::FrontAdhesive,
+        PreviewLayer::FrontPaste,
+        PreviewLayer::FrontSilk,
+        PreviewLayer::FrontMask,
+        PreviewLayer::FrontCopper,
+    ]);
+    for layer in passes {
+        paint_preview_layer(&painter, preview, layer, &map, scale);
+    }
+    for plated in [true, false] {
+        for pad in &preview.pads {
+            let Some(hole) = &pad.hole else {
+                continue;
+            };
+            if hole.plated != plated || hole.outline.len() < 3 {
+                continue;
+            }
+            let points: Vec<egui::Pos2> =
+                hole.outline.iter().map(|point| map(point[0], point[1])).collect();
+            if hole.plated {
+                painter.add(egui::Shape::closed_line(
+                    points.clone(),
+                    egui::Stroke::new((0.05_f32 * scale * 2.0).max(1.0), theme::pcb::VIA_HOLE),
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    points,
+                    theme::pcb::BACKGROUND,
+                    egui::Stroke::NONE,
+                ));
+            } else {
+                painter.add(egui::Shape::convex_polygon(
+                    points,
+                    theme::pcb::NON_PLATED_HOLE,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+    }
+    for text in &preview.texts {
+        let color = footprint_preview_layer_color(text.layer);
+        let font_size = (text.height as f32 * scale * 1.3).max(4.0);
+        draw_anchored_text(
+            &painter,
+            map(text.position[0], text.position[1]),
+            egui::Align2::CENTER_CENTER,
+            -(text.rotation.to_radians() as f32),
+            &text.text,
+            egui::FontId::proportional(font_size),
+            color,
+        );
+    }
+    let mut overlay = vec![
+        PreviewLayer::EdgeCuts,
+        PreviewLayer::Margin,
+        PreviewLayer::UserDrawings,
+        PreviewLayer::UserComments,
+        PreviewLayer::UserEco1,
+        PreviewLayer::UserEco2,
+    ];
+    let mut users: Vec<u8> = preview
+        .pads
+        .iter()
+        .flat_map(|pad| pad.layers.iter())
+        .chain(preview.graphics.iter().map(|graphic| &graphic.layer))
+        .chain(preview.texts.iter().map(|text| &text.layer))
+        .filter_map(|layer| match layer {
+            PreviewLayer::User(index) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    users.sort_unstable();
+    users.dedup();
+    for index in users {
+        overlay.push(PreviewLayer::User(index));
+    }
+    for layer in overlay {
+        paint_preview_layer(&painter, preview, layer, &map, scale);
+    }
+}
+
+fn kicad_dialog_group<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    size: egui::Vec2,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let border_rect =
+        egui::Rect::from_min_max(egui::Pos2::new(rect.left(), rect.top() + 8.0), rect.max);
+    ui.painter().rect_stroke(
+        border_rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let title_galley = ui.painter().layout_no_wrap(
+        title.to_string(),
+        egui::FontId::proportional(12.0),
+        theme::TEXT,
+    );
+    let title_rect = egui::Rect::from_min_size(
+        egui::Pos2::new(rect.left() + 8.0, rect.top()),
+        egui::vec2(title_galley.size().x + 8.0, 16.0),
+    );
+    ui.painter().rect_filled(title_rect, 0.0, theme::WINDOW);
+    ui.painter().galley(
+        egui::Pos2::new(rect.left() + 12.0, rect.top() + (16.0 - title_galley.size().y) / 2.0),
+        title_galley,
+        theme::TEXT,
+    );
+    let content_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(border_rect.left() + 6.0, border_rect.top() + 7.0),
+        egui::Pos2::new(border_rect.right() - 6.0, border_rect.bottom() - 6.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(content_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    child.set_clip_rect(content_rect.intersect(ui.clip_rect()));
+    add_contents(&mut child)
+}
+
+fn symbol_properties_tab_bar(ui: &mut egui::Ui, tab: &mut SymbolPropertiesTab) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (value, label) in [
+            (SymbolPropertiesTab::General, "General"),
+            (SymbolPropertiesTab::PinFunctions, "Pin Functions"),
+            (SymbolPropertiesTab::EmbeddedFiles, "Embedded Files"),
+        ] {
+            let galley = ui.painter().layout_no_wrap(
+                label.to_string(),
+                egui::FontId::proportional(12.0),
+                theme::TEXT,
+            );
+            let width = (galley.size().x + 22.0).max(62.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, 25.0), egui::Sense::click());
+            let selected = *tab == value;
+            let fill = if selected {
+                Color32::from_rgb(45, 45, 45)
+            } else if response.hovered() {
+                theme::WIDGET_HOVER
+            } else {
+                Color32::from_rgb(35, 35, 35)
+            };
+            ui.painter().rect_filled(rect, 2.0, fill);
+            let border = if selected { theme::BORDER } else { Color32::from_rgb(52, 52, 52) };
+            ui.painter().rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0_f32, border),
+                egui::StrokeKind::Inside,
+            );
+            if selected {
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(rect.left() + 1.5, rect.bottom() - 0.5),
+                        egui::Pos2::new(rect.right() - 1.5, rect.bottom() - 0.5),
+                    ],
+                    egui::Stroke::new(1.5_f32, fill),
+                );
+            }
+            ui.painter().galley(
+                egui::Pos2::new(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                theme::TEXT,
+            );
+            if response.clicked() {
+                *tab = value;
+            }
+        }
+    });
+}
+
+fn kicad_dialog_choice_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    label_width: f32,
+    options: &[String],
+    selected: &mut usize,
+    enabled: bool,
+) -> bool {
+    let width = ui.available_width().max(80.0);
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
+    let label_color = if enabled { theme::TEXT } else { theme::TEXT_MUTED };
+    ui.painter().text(
+        egui::Pos2::new(row_rect.left(), row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        label_color,
+    );
+    let combo_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(row_rect.left() + label_width, row_rect.top() + 1.0),
+        egui::Pos2::new(row_rect.right(), row_rect.bottom() - 1.0),
+    );
+    let response = ui.interact(
+        combo_rect,
+        ui.id().with(("symbol-props-choice", label)),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    let fill = if enabled { theme::WIDGET } else { theme::PANEL };
+    let border = if enabled && response.hovered() { theme::ACCENT } else { theme::BORDER };
+    ui.painter().rect_filled(combo_rect, 2.0, fill);
+    ui.painter().rect_stroke(
+        combo_rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let text = options.get(*selected).map_or("", String::as_str);
+    let text_color = if enabled { theme::TEXT } else { theme::TEXT_MUTED };
+    ui.painter().with_clip_rect(combo_rect.shrink2(egui::vec2(4.0, 0.0))).text(
+        egui::Pos2::new(combo_rect.left() + 7.0, combo_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        text_color,
+    );
+    let arrow_center = egui::Pos2::new(combo_rect.right() - 10.0, combo_rect.center().y + 1.0);
+    let arrow_stroke = egui::Stroke::new(1.4_f32, text_color);
+    ui.painter().line_segment([arrow_center + egui::vec2(-3.5, -2.0), arrow_center], arrow_stroke);
+    ui.painter().line_segment([arrow_center, arrow_center + egui::vec2(3.5, -2.0)], arrow_stroke);
+    if !enabled {
+        return false;
+    }
+    let mut changed = false;
+    egui::Popup::menu(&response).width(combo_rect.width().max(120.0)).show(|ui| {
+        for (index, option) in options.iter().enumerate() {
+            if ui.selectable_label(*selected == index, option).clicked() {
+                *selected = index;
+                changed = true;
+                ui.close();
+            }
+        }
+    });
+    changed
+}
+
+fn symbol_properties_fields_group(
+    ui: &mut egui::Ui,
+    dialog: &mut SymbolPropertiesDialog,
+    size: egui::Vec2,
+) -> bool {
+    dialog.footprint_browse_rect = None;
+    let mut browse_footprint = false;
+    kicad_dialog_group(ui, "Fields", size, |ui| {
+        let width = ui.available_width().max(400.0);
+        let height = ui.available_height().max(120.0);
+        let grid_height = (height - 24.0 - 6.0).max(82.0);
+        let (grid_rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, grid_height), egui::Sense::hover());
+        let header_height = 22.0;
+        let header_rect =
+            egui::Rect::from_min_size(grid_rect.min, egui::vec2(grid_rect.width(), header_height));
+        let fixed = [54.0_f32, 80.0, 64.0, 64.0, 48.0, 48.0];
+        let name_width = 78.0_f32.min((grid_rect.width() * 0.11).max(58.0));
+        let fixed_sum: f32 = fixed.iter().sum();
+        let value_width = (grid_rect.width() - name_width - fixed_sum).max(80.0);
+        let widths =
+            [name_width, value_width, fixed[0], fixed[1], fixed[2], fixed[3], fixed[4], fixed[5]];
+        let labels = ["Name", "Value", "Show", "Show Name", "H Align", "V Align", "Italic", "Bold"];
+        let grid_line = Color32::from_rgb(64, 64, 64);
+        let header_fill = Color32::from_rgb(47, 47, 47);
+        let cell_fill = Color32::from_rgb(40, 40, 40);
+        let mut edges = [0.0_f32; 9];
+        edges[0] = grid_rect.left();
+        for (index, column_width) in widths.iter().enumerate() {
+            edges[index + 1] = edges[index] + *column_width;
+        }
+        for column in 0..8 {
+            let cell_rect = egui::Rect::from_min_max(
+                egui::Pos2::new(edges[column], grid_rect.top()),
+                egui::Pos2::new(edges[column + 1].min(grid_rect.right()), header_rect.bottom()),
+            );
+            ui.painter().rect_filled(cell_rect, 0.0, header_fill);
+            ui.painter().rect_stroke(
+                cell_rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, grid_line),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().with_clip_rect(cell_rect).text(
+                cell_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                labels[column],
+                egui::FontId::proportional(12.0),
+                theme::TEXT,
+            );
+        }
+        let body_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(grid_rect.left(), header_rect.bottom()),
+            grid_rect.max,
+        );
+        let row_height = 28.0;
+        let mut selected = dialog.selected_field;
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+        egui::ScrollArea::vertical()
+            .id_salt("kaicad-symbol-properties-fields-scroll")
+            .max_height(body_rect.height())
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                if dialog.fields.is_empty() {
+                    let (blank_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(body_rect.width(), row_height),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(blank_rect, 0.0, cell_fill);
+                    return;
+                }
+                for row_index in 0..dialog.fields.len() {
+                    let row_selected = selected == Some(row_index);
+                    let (row_rect, row_response) = ui.allocate_exact_size(
+                        egui::vec2(body_rect.width(), row_height),
+                        egui::Sense::click(),
+                    );
+                    if row_response.clicked() {
+                        selected = Some(row_index);
+                    }
+                    for column in 0..8 {
+                        let cell_rect = egui::Rect::from_min_max(
+                            egui::Pos2::new(edges[column], row_rect.top()),
+                            egui::Pos2::new(
+                                edges[column + 1].min(row_rect.right()),
+                                row_rect.bottom(),
+                            ),
+                        );
+                        let fill =
+                            if row_selected && column <= 1 { theme::SELECTION } else { cell_fill };
+                        ui.painter().rect_filled(cell_rect, 0.0, fill);
+                        ui.painter().rect_stroke(
+                            cell_rect,
+                            0.0,
+                            egui::Stroke::new(1.0_f32, grid_line),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let row = &mut dialog.fields[row_index];
+                    let cell_rect = |column: usize| {
+                        egui::Rect::from_min_max(
+                            egui::Pos2::new(edges[column], row_rect.top()),
+                            egui::Pos2::new(
+                                edges[column + 1].min(row_rect.right()),
+                                row_rect.bottom(),
+                            ),
+                        )
+                    };
+                    let name_rect = cell_rect(0);
+                    if row.is_new {
+                        let mut name_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(name_rect.shrink2(egui::vec2(4.0, 2.0)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        name_ui.set_clip_rect(name_rect.intersect(ui.clip_rect()));
+                        let response = name_ui.add(
+                            egui::TextEdit::singleline(&mut row.name)
+                                .frame(false)
+                                .margin(egui::Margin::symmetric(0, 0))
+                                .desired_width(name_ui.available_width())
+                                .text_color(if row_selected {
+                                    Color32::WHITE
+                                } else {
+                                    theme::TEXT
+                                }),
+                        );
+                        if response.clicked() || response.has_focus() {
+                            selected = Some(row_index);
+                        }
+                    } else {
+                        ui.painter().with_clip_rect(name_rect.shrink2(egui::vec2(4.0, 0.0))).text(
+                            egui::Pos2::new(name_rect.left() + 5.0, name_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &row.name,
+                            egui::FontId::proportional(12.0),
+                            if row_selected { Color32::WHITE } else { theme::TEXT },
+                        );
+                    }
+                    let value_rect = cell_rect(1);
+                    let show_footprint_browse = row.name == "Footprint" && row_selected;
+                    let browse_reserve = if show_footprint_browse { 22.0 } else { 0.0 };
+                    let mut value_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(value_rect.shrink2(egui::vec2(4.0, 2.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    value_ui.set_clip_rect(value_rect.intersect(ui.clip_rect()));
+                    let response = value_ui.add(
+                        egui::TextEdit::singleline(&mut row.value)
+                            .frame(false)
+                            .margin(egui::Margin::symmetric(0, 0))
+                            .desired_width((value_ui.available_width() - browse_reserve).max(20.0))
+                            .text_color(if row_selected { Color32::WHITE } else { theme::TEXT }),
+                    );
+                    if response.clicked() || response.has_focus() {
+                        selected = Some(row_index);
+                    }
+                    if show_footprint_browse {
+                        let button_rect = egui::Rect::from_min_size(
+                            egui::Pos2::new(value_rect.right() - 22.0, value_rect.top() + 2.0),
+                            egui::vec2(20.0, (value_rect.height() - 4.0).max(16.0)),
+                        );
+                        let browse_response = ui.interact(
+                            button_rect,
+                            ui.id().with(("symbol-field-footprint-browse", row_index)),
+                            egui::Sense::click(),
+                        );
+                        let fill = if browse_response.hovered() {
+                            theme::WIDGET_HOVER
+                        } else {
+                            theme::WIDGET
+                        };
+                        ui.painter().rect_filled(button_rect, 2.0, fill);
+                        if browse_response.hovered() {
+                            ui.painter().rect_stroke(
+                                button_rect,
+                                2.0,
+                                egui::Stroke::new(1.0_f32, theme::ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        paint_library_book_icon(
+                            ui.painter(),
+                            button_rect,
+                            if browse_response.hovered() { Color32::WHITE } else { theme::TEXT },
+                        );
+                        let clicked = browse_response.clicked();
+                        let _ = browse_response.on_hover_text("Select footprint from library");
+                        if clicked {
+                            browse_footprint = true;
+                            selected = Some(row_index);
+                        }
+                        dialog.footprint_browse_rect = Some(button_rect);
+                    }
+                    let show_rect = cell_rect(2);
+                    let show_response = ui.interact(
+                        show_rect,
+                        ui.id().with(("symbol-field-show", row_index)),
+                        egui::Sense::click(),
+                    );
+                    paint_kicad_checkbox_box(
+                        ui.painter(),
+                        egui::Rect::from_center_size(show_rect.center(), egui::vec2(13.0, 13.0)),
+                        row.visible,
+                        true,
+                        show_response.hovered(),
+                    );
+                    if show_response.clicked() {
+                        row.visible = !row.visible;
+                        selected = Some(row_index);
+                    }
+                    let _ = show_response.on_hover_text("Show this field on the schematic");
+                    for column in [3_usize, 6, 7] {
+                        let rect = cell_rect(column);
+                        let response = ui.interact(
+                            rect,
+                            ui.id().with(("symbol-field-style", row_index, column)),
+                            egui::Sense::hover(),
+                        );
+                        paint_kicad_checkbox_box(
+                            ui.painter(),
+                            egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)),
+                            false,
+                            false,
+                            false,
+                        );
+                        let _ = response
+                            .on_hover_text("This field style is not editable in KaiCad yet.");
+                    }
+                    let h_rect = cell_rect(4);
+                    let h_response = ui.interact(
+                        h_rect,
+                        ui.id().with(("symbol-field-h-align", row_index)),
+                        egui::Sense::click(),
+                    );
+                    ui.painter().with_clip_rect(h_rect).text(
+                        h_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        row.horizontal.label(),
+                        egui::FontId::proportional(12.0),
+                        if row_selected { Color32::WHITE } else { theme::TEXT },
+                    );
+                    if h_response.clicked() {
+                        selected = Some(row_index);
+                    }
+                    egui::Popup::menu(&h_response).width(h_rect.width().max(72.0)).show(|ui| {
+                        for option in FieldHorizontalAlign::ALL {
+                            if ui
+                                .selectable_label(row.horizontal == option, option.label())
+                                .clicked()
+                            {
+                                row.horizontal = option;
+                                ui.close();
+                            }
+                        }
+                    });
+                    let v_rect = cell_rect(5);
+                    let v_response = ui.interact(
+                        v_rect,
+                        ui.id().with(("symbol-field-v-align", row_index)),
+                        egui::Sense::click(),
+                    );
+                    ui.painter().with_clip_rect(v_rect).text(
+                        v_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        row.vertical.label(),
+                        egui::FontId::proportional(12.0),
+                        if row_selected { Color32::WHITE } else { theme::TEXT },
+                    );
+                    if v_response.clicked() {
+                        selected = Some(row_index);
+                    }
+                    egui::Popup::menu(&v_response).width(v_rect.width().max(72.0)).show(|ui| {
+                        for option in FieldVerticalAlign::ALL {
+                            if ui.selectable_label(row.vertical == option, option.label()).clicked()
+                            {
+                                row.vertical = option;
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        dialog.selected_field = selected;
+        ui.add_space(6.0);
+        let mandatory_count =
+            dialog.fields.iter().filter(|row| symbol_field_mandatory(&row.name)).count();
+        let can_move_up = selected.is_some_and(|index| index > mandatory_count);
+        let can_move_down = selected
+            .is_some_and(|index| index >= mandatory_count && index + 1 < dialog.fields.len());
+        let can_delete = selected.is_some();
+        let mut clicked_add = false;
+        let mut clicked_move_up = false;
+        let mut clicked_move_down = false;
+        let mut clicked_delete = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            clicked_add =
+                symbol_field_action_button(ui, DialogFieldActionIcon::Add, true, "Add field");
+            clicked_move_up = symbol_field_action_button(
+                ui,
+                DialogFieldActionIcon::MoveUp,
+                can_move_up,
+                "Move up",
+            );
+            clicked_move_down = symbol_field_action_button(
+                ui,
+                DialogFieldActionIcon::MoveDown,
+                can_move_down,
+                "Move down",
+            );
+            ui.add_space(22.0);
+            clicked_delete = symbol_field_action_button(
+                ui,
+                DialogFieldActionIcon::Delete,
+                can_delete,
+                "Delete field",
+            );
+        });
+        if clicked_add && dialog.fields.len() < 64 {
+            let mut number = dialog.fields.len() + 1;
+            let name = loop {
+                let candidate = format!("Field{number}");
+                if !dialog.fields.iter().any(|row| row.name == candidate) {
+                    break candidate;
+                }
+                number += 1;
+            };
+            dialog.fields.push(SymbolPropertyFieldRow {
+                name,
+                value: String::new(),
+                visible: false,
+                horizontal: FieldHorizontalAlign::Left,
+                vertical: FieldVerticalAlign::Center,
+                is_new: true,
+            });
+            dialog.selected_field = Some(dialog.fields.len() - 1);
+            dialog.error = None;
+        }
+        if clicked_move_up
+            && let Some(index) = dialog.selected_field
+            && index > mandatory_count
+        {
+            dialog.fields.swap(index, index - 1);
+            dialog.selected_field = Some(index - 1);
+        }
+        if clicked_move_down
+            && let Some(index) = dialog.selected_field
+            && index >= mandatory_count
+            && index + 1 < dialog.fields.len()
+        {
+            dialog.fields.swap(index, index + 1);
+            dialog.selected_field = Some(index + 1);
+        }
+        if clicked_delete && let Some(index) = dialog.selected_field {
+            if dialog.fields.get(index).is_some_and(|row| symbol_field_mandatory(&row.name)) {
+                dialog.error = Some(format!("The first {mandatory_count} fields are mandatory."));
+            } else if index < dialog.fields.len() {
+                dialog.fields.remove(index);
+                dialog.error = None;
+                dialog.selected_field = if dialog.fields.is_empty() {
+                    None
+                } else {
+                    Some(index.min(dialog.fields.len() - 1))
+                };
+            }
+        }
+    });
+    browse_footprint
+}
+
+fn symbol_properties_general_group(ui: &mut egui::Ui, dialog: &mut SymbolPropertiesDialog) {
+    let width = ui.available_width().max(100.0);
+    let label_width = (width * 0.19).clamp(56.0, 72.0);
+    let unit_options: Vec<String> = if dialog.unit_count > 1 {
+        (1..=dialog.unit_count).map(|unit| unit.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut unit_index =
+        (dialog.unit.saturating_sub(1) as usize).min(unit_options.len().saturating_sub(1));
+    if kicad_dialog_choice_row(
+        ui,
+        "Unit:",
+        label_width,
+        &unit_options,
+        &mut unit_index,
+        dialog.unit_count > 1,
+    ) {
+        dialog.unit = unit_index as u32 + 1;
+    }
+    ui.add_space(3.0);
+    let body_options: Vec<String> = if dialog.body_style_count == 2 {
+        vec!["Standard".to_string(), "Alternate".to_string()]
+    } else if dialog.body_style_count > 2 {
+        (1..=dialog.body_style_count).map(|style| style.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut body_index =
+        (dialog.body_style.saturating_sub(1) as usize).min(body_options.len().saturating_sub(1));
+    if kicad_dialog_choice_row(
+        ui,
+        "Body style:",
+        label_width,
+        &body_options,
+        &mut body_index,
+        dialog.body_style_count > 1,
+    ) {
+        dialog.body_style = body_index as u32 + 1;
+    }
+    ui.add_space(3.0);
+    let angle_options = ["0", "+90", "-90", "180"].map(String::from);
+    let mut angle_index = dialog.angle_index.min(3);
+    if kicad_dialog_choice_row(ui, "Angle:", label_width, &angle_options, &mut angle_index, true) {
+        dialog.angle_index = angle_index;
+    }
+    ui.add_space(3.0);
+    let mirror_options = ["Not mirrored", "Around X axis", "Around Y axis"].map(String::from);
+    let mut mirror_index = match dialog.mirror {
+        None => 0,
+        Some(ComponentMirror::X) => 1,
+        Some(ComponentMirror::Y) => 2,
+    };
+    if kicad_dialog_choice_row(ui, "Mirror:", label_width, &mirror_options, &mut mirror_index, true)
+    {
+        dialog.mirror = match mirror_index {
+            1 => Some(ComponentMirror::X),
+            2 => Some(ComponentMirror::Y),
+            _ => None,
+        };
+    }
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 46.0;
+        let _ = kicad_dialog_checkbox(
+            ui,
+            &mut dialog.show_pin_numbers,
+            "Show pin numbers",
+            dialog.has_symbol,
+        );
+        let _ = kicad_dialog_checkbox(
+            ui,
+            &mut dialog.show_pin_names,
+            "Show pin names",
+            dialog.has_symbol,
+        );
+    });
+}
+
+fn symbol_properties_attributes_group(ui: &mut egui::Ui, dialog: &mut SymbolPropertiesDialog) {
+    let _ = kicad_dialog_checkbox(
+        ui,
+        &mut dialog.exclude_from_simulation,
+        "Exclude from simulation",
+        true,
+    );
+    ui.add_space(8.0);
+    let _ = kicad_dialog_checkbox(
+        ui,
+        &mut dialog.exclude_from_bill_of_materials,
+        "Exclude from bill of materials",
+        true,
+    );
+    ui.add_space(6.0);
+    let _ = kicad_dialog_checkbox(ui, &mut dialog.exclude_from_board, "Exclude from board", true);
+    ui.add_space(6.0);
+    let _ = kicad_dialog_checkbox(
+        ui,
+        &mut dialog.exclude_from_position_files,
+        "Exclude from position files",
+        true,
+    );
+    ui.add_space(6.0);
+    let _ = kicad_dialog_checkbox(ui, &mut dialog.do_not_populate, "Do not populate", true);
+}
+
+fn symbol_properties_library_buttons(
+    ui: &mut egui::Ui,
+    width: f32,
+    request: &mut SymbolPropertiesRequest,
+) {
+    ui.add_space(2.0);
+    if kicad_dialog_button(
+        ui,
+        "Update Symbol from Library...",
+        width,
+        28.0,
+        DialogButtonIcon::None,
+        true,
+    )
+    .clicked()
+    {
+        *request = SymbolPropertiesRequest::UpdateFromLibrary;
+    }
+    ui.add_space(10.0);
+    if kicad_dialog_button(ui, "Change Symbol...", width, 28.0, DialogButtonIcon::None, true)
+        .clicked()
+    {
+        *request = SymbolPropertiesRequest::ChangeSymbol;
+    }
+    ui.add_space(10.0);
+    if kicad_dialog_button(ui, "Edit Symbol...", width, 28.0, DialogButtonIcon::None, true)
+        .clicked()
+    {
+        *request = SymbolPropertiesRequest::EditSymbol;
+    }
+    ui.add_space(18.0);
+    if kicad_dialog_button(ui, "Edit Library Symbol...", width, 28.0, DialogButtonIcon::None, true)
+        .clicked()
+    {
+        *request = SymbolPropertiesRequest::EditLibrarySymbol;
+    }
+}
+
+fn symbol_properties_lower_row(
+    ui: &mut egui::Ui,
+    dialog: &mut SymbolPropertiesDialog,
+    width: f32,
+    height: f32,
+    request: &mut SymbolPropertiesRequest,
+) {
+    let gap = 12.0;
+    let usable = (width - gap * 2.0).max(600.0);
+    let general_width = (usable * 0.40).floor();
+    let attributes_width = (usable * 0.29).floor();
+    let buttons_width = (usable - general_width - attributes_width).max(180.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        kicad_dialog_group(ui, "General", egui::vec2(general_width, height), |ui| {
+            symbol_properties_general_group(ui, dialog)
+        });
+        kicad_dialog_group(ui, "Attributes", egui::vec2(attributes_width, height), |ui| {
+            symbol_properties_attributes_group(ui, dialog)
+        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(buttons_width, height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_width(buttons_width);
+                ui.set_max_width(buttons_width);
+                symbol_properties_library_buttons(ui, buttons_width, request);
+            },
+        );
+    });
+}
+
+fn symbol_properties_pin_functions_page(
+    ui: &mut egui::Ui,
+    dialog: &SymbolPropertiesDialog,
+    size: egui::Vec2,
+) {
+    let (page_rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let grid_rect = page_rect.shrink2(egui::vec2(8.0, 8.0));
+    let header_height = 24.0;
+    let header_rect =
+        egui::Rect::from_min_size(grid_rect.min, egui::vec2(grid_rect.width(), header_height));
+    let number_width = 160.0_f32.min((grid_rect.width() * 0.2).max(100.0));
+    let type_width = 140.0_f32.min((grid_rect.width() * 0.18).max(100.0));
+    let shape_width = 140.0_f32.min((grid_rect.width() * 0.18).max(100.0));
+    let flex = (grid_rect.width() - number_width - type_width - shape_width).max(120.0);
+    let base_width = flex / 2.0;
+    let alternate_width = flex - base_width;
+    let widths = [number_width, base_width, alternate_width, type_width, shape_width];
+    let labels =
+        ["Number", "Base Name", "Alternate Assignment", "Electrical Type", "Graphic Style"];
+    let grid_line = Color32::from_rgb(64, 64, 64);
+    let header_fill = Color32::from_rgb(47, 47, 47);
+    let cell_fill = Color32::from_rgb(40, 40, 40);
+    let mut edges = [0.0_f32; 6];
+    edges[0] = grid_rect.left();
+    for (index, column_width) in widths.iter().enumerate() {
+        edges[index + 1] = edges[index] + *column_width;
+    }
+    for column in 0..5 {
+        let cell_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(edges[column], grid_rect.top()),
+            egui::Pos2::new(edges[column + 1].min(grid_rect.right()), header_rect.bottom()),
+        );
+        ui.painter().rect_filled(cell_rect, 0.0, header_fill);
+        ui.painter().rect_stroke(
+            cell_rect,
+            0.0,
+            egui::Stroke::new(1.0_f32, grid_line),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().with_clip_rect(cell_rect).text(
+            cell_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            labels[column],
+            egui::FontId::proportional(12.0),
+            theme::TEXT,
+        );
+    }
+    let body_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(grid_rect.left(), header_rect.bottom()),
+        grid_rect.max,
+    );
+    let row_height = 27.0;
+    let mut body_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+    egui::ScrollArea::vertical()
+        .id_salt("kaicad-symbol-properties-pin-functions-scroll")
+        .max_height(body_rect.height())
+        .auto_shrink([false, false])
+        .show(&mut body_ui, |ui| {
+            if dialog.pins.is_empty() {
+                let (blank_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(body_rect.width(), row_height),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(blank_rect, 0.0, cell_fill);
+                return;
+            }
+            for pin in &dialog.pins {
+                let (row_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(body_rect.width(), row_height),
+                    egui::Sense::hover(),
+                );
+                let values = [
+                    &pin.number,
+                    &pin.name,
+                    &pin.alternate,
+                    &pin.electrical_type,
+                    &pin.graphic_style,
+                ];
+                for column in 0..5 {
+                    let cell_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(edges[column], row_rect.top()),
+                        egui::Pos2::new(edges[column + 1].min(row_rect.right()), row_rect.bottom()),
+                    );
+                    ui.painter().rect_filled(cell_rect, 0.0, cell_fill);
+                    ui.painter().rect_stroke(
+                        cell_rect,
+                        0.0,
+                        egui::Stroke::new(1.0_f32, grid_line),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().with_clip_rect(cell_rect.shrink2(egui::vec2(4.0, 0.0))).text(
+                        egui::Pos2::new(cell_rect.left() + 6.0, cell_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        values[column],
+                        egui::FontId::proportional(12.0),
+                        theme::TEXT,
+                    );
+                }
+            }
+        });
+}
+
+fn symbol_properties_embedded_files_page(ui: &mut egui::Ui, size: egui::Vec2) {
+    let (page_rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let list_rect = page_rect.shrink2(egui::vec2(8.0, 8.0));
+    ui.painter().rect_filled(list_rect, 0.0, Color32::from_rgb(40, 40, 40));
+    ui.painter().rect_stroke(
+        list_rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        list_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "No embedded files.",
+        egui::FontId::proportional(12.0),
+        theme::TEXT_MUTED,
+    );
+}
+
+fn symbol_properties_bottom_bar(
+    ui: &mut egui::Ui,
+    dialog: &mut SymbolPropertiesDialog,
+    width: f32,
+) -> SymbolPropertiesRequest {
+    let mut request = SymbolPropertiesRequest::None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let link_label = "Library link:";
+        let label_galley = ui.painter().layout_no_wrap(
+            link_label.to_string(),
+            egui::FontId::proportional(12.0),
+            theme::TEXT,
+        );
+        let label_width = label_galley.size().x.max(68.0);
+        let (label_rect, _) =
+            ui.allocate_exact_size(egui::vec2(label_width, 24.0), egui::Sense::hover());
+        ui.painter().text(
+            egui::Pos2::new(label_rect.left(), label_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            link_label,
+            egui::FontId::proportional(12.0),
+            theme::TEXT,
+        );
+        let simulation_width = 132.0;
+        let cancel_width = 96.0;
+        let ok_width = 82.0;
+        let link_width =
+            (width - label_width - simulation_width - cancel_width - ok_width - 40.0).max(120.0);
+        let (link_rect, _) =
+            ui.allocate_exact_size(egui::vec2(link_width, 24.0), egui::Sense::hover());
+        ui.painter().rect_filled(link_rect, 0.0, Color32::from_rgb(18, 18, 18));
+        ui.painter().with_clip_rect(link_rect.shrink2(egui::vec2(4.0, 0.0))).text(
+            egui::Pos2::new(link_rect.left() + 4.0, link_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &dialog.library_id,
+            egui::FontId::proportional(12.0),
+            theme::TEXT,
+        );
+        if kicad_dialog_button(
+            ui,
+            "Simulation Model...",
+            simulation_width,
+            27.0,
+            DialogButtonIcon::None,
+            true,
+        )
+        .clicked()
+        {
+            request = SymbolPropertiesRequest::SimulationModel;
+        }
+        if kicad_dialog_button(ui, "Cancel", cancel_width, 27.0, DialogButtonIcon::Cancel, true)
+            .clicked()
+        {
+            request = SymbolPropertiesRequest::Cancel;
+        }
+        if kicad_dialog_button(ui, "OK", ok_width, 27.0, DialogButtonIcon::Check, true).clicked() {
+            request = SymbolPropertiesRequest::Ok;
+        }
+    });
+    request
+}
+
+fn component_field_visible(component: &core::component::Component, name: &str) -> bool {
+    component
+        .property_placements
+        .iter()
+        .find(|placement| placement.name == name)
+        .map_or(matches!(name, "Reference" | "Value"), |placement| placement.visible)
 }
 
 fn property_new_field_row(
@@ -17158,6 +21931,199 @@ mod tests {
         assert_eq!(app.state.design().footprints.len(), 1);
     }
 
+    #[test]
+    fn pcb3_board_tools_rules_and_zone_ui_render_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_board();
+        let positive = app.state.create_net("USB_P").expect("positive net");
+        let negative = app.state.create_net("USB_N").expect("negative net");
+        app.state.set_tool(StudioTool::Zone);
+        assert_eq!(app.state.draw_tool(), Some(BoardDrawTool::Zone));
+        for point in [
+            Point::new(10.0, 10.0),
+            Point::new(45.0, 10.0),
+            Point::new(45.0, 30.0),
+            Point::new(10.0, 30.0),
+        ] {
+            assert_eq!(app.state.draw_click(point).expect("zone point"), None);
+        }
+        press_key(&context, &mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.state.design().zones.len(), 1);
+        let BoardSelection::Zone(zone_id) = app.state.selection().expect("zone selection") else {
+            panic!("zone should be selected");
+        };
+        assert_eq!(app.state.pour_zones().expect("pour"), 1);
+        assert!(!app.state.design().zones[0].fills.is_empty());
+        assert!(app.state.undo_edit());
+        assert!(app.state.design().zones[0].fills.is_empty());
+        assert!(app.state.redo_edit());
+
+        app.state.set_tool(StudioTool::Keepout);
+        for point in [Point::new(50.0, 10.0), Point::new(60.0, 10.0), Point::new(60.0, 20.0)] {
+            assert_eq!(app.state.draw_click(point).expect("keepout point"), None);
+        }
+        assert!(matches!(app.state.finish_draw().expect("keepout"), BoardSelection::Zone(_)));
+        assert_eq!(app.state.design().zones.len(), 2);
+
+        app.state.set_tool(StudioTool::Line);
+        assert_eq!(app.state.draw_click(Point::new(2.0, 2.0)).expect("line start"), None);
+        assert!(matches!(
+            app.state.draw_click(Point::new(8.0, 2.0)).expect("line end"),
+            Some(BoardSelection::Graphic(_))
+        ));
+        app.state.set_tool(StudioTool::Text);
+        assert!(matches!(
+            app.state.draw_click(Point::new(4.0, 4.0)).expect("text"),
+            Some(BoardSelection::Graphic(_))
+        ));
+        app.state.set_tool(StudioTool::Arc);
+        assert_eq!(app.state.draw_click(Point::new(2.0, 6.0)).expect("arc a"), None);
+        assert_eq!(app.state.draw_click(Point::new(5.0, 8.0)).expect("arc b"), None);
+        assert!(matches!(
+            app.state.draw_click(Point::new(8.0, 6.0)).expect("arc c"),
+            Some(BoardSelection::Graphic(_))
+        ));
+        app.state.set_tool(StudioTool::Polygon);
+        assert_eq!(app.state.draw_click(Point::new(3.0, 3.0)).expect("poly a"), None);
+        assert_eq!(app.state.draw_click(Point::new(7.0, 3.0)).expect("poly b"), None);
+        assert_eq!(app.state.draw_click(Point::new(7.0, 7.0)).expect("poly c"), None);
+        assert!(matches!(
+            app.state.finish_draw().expect("polygon finish"),
+            BoardSelection::Graphic(_)
+        ));
+
+        app.state.set_tool(StudioTool::Polygon);
+        assert_eq!(app.state.draw_click(Point::new(1.0, 1.0)).expect("preview a"), None);
+        assert_eq!(app.state.draw_click(Point::new(3.0, 1.0)).expect("preview b"), None);
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.state.draw_points().is_empty());
+        assert_eq!(app.state.tool(), StudioTool::Polygon);
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.state.tool(), StudioTool::Inspect);
+
+        let outline = app.state.design().outline.points.clone();
+        let mut moved = outline.clone();
+        moved[0].x -= 1.0;
+        app.state.update_outline(&moved).expect("outline update");
+        assert_eq!(app.state.design().outline.points, moved);
+        assert!(app.state.undo_edit());
+        assert_eq!(app.state.design().outline.points, outline);
+
+        app.open_board_rules_editor();
+        assert!(app.show_board_rules);
+        app.rule_min_track_width = "0.30 mm".into();
+        app.rule_clearance = "8 mil".into();
+        app.rule_min_via_drill = "0.4 mm".into();
+        app.rule_min_annular_ring = "0.15 mm".into();
+        app.rule_class_rows.push(NetClassRow {
+            name: "HighSpeed".into(),
+            members: "USB_P, USB_N".into(),
+            clearance: "0.35 mm".into(),
+            track_width: "0.25 mm".into(),
+            via_drill: "0.35 mm".into(),
+        });
+        app.rule_custom_rows.push(CustomRuleRow {
+            name: "Top thick".into(),
+            net_class: "HighSpeed".into(),
+            layer: "F.Cu".into(),
+            min_clearance: "0.4 mm".into(),
+            min_track_width: "0.3 mm".into(),
+            min_via_drill: "".into(),
+            min_annular_ring: "".into(),
+        });
+        app.rule_pair_rows.push(DiffPairRow {
+            name: "USB".into(),
+            positive_net: Some(positive),
+            negative_net: Some(negative),
+            gap: "0.2 mm".into(),
+            max_length_delta: "1.0 mm".into(),
+        });
+        app.apply_board_rules_editor();
+        assert_eq!(app.state.design().net_classes.len(), 1);
+        assert_eq!(app.state.design().custom_rules.len(), 1);
+        assert_eq!(app.state.design().differential_pairs.len(), 1);
+        assert!((app.state.design().rules.min_track_width - 0.30).abs() < 1e-9);
+        assert!((app.state.design().rules.clearance - 0.2032).abs() < 1e-9);
+        app.rule_clearance = "bad".into();
+        app.apply_board_rules_editor();
+        assert!(matches!(app.state.notice().kind, NoticeKind::Error));
+        app.rule_clearance = "8 mil".into();
+        assert!(app.state.undo_edit());
+        assert_eq!(app.state.design().net_classes.len(), 0);
+        assert_eq!(app.state.design().rules.min_track_width, DrcRules::default().min_track_width);
+
+        app.state.select_object(BoardSelection::Zone(zone_id));
+        let screen = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 3000.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let render = |context: &egui::Context, app: &mut StudioApp| {
+            let output = context.run(screen(), |ctx| {
+                app.menu_bar(ctx);
+                app.editor_toolbar(ctx);
+                app.left_panel(ctx);
+                app.board_left_panels(ctx);
+                app.right_panel(ctx);
+                app.status_bar(ctx);
+                app.central_panel(ctx);
+                app.board_rules_window(ctx);
+            });
+            assert!(!output.shapes.is_empty());
+            output
+        };
+        let output = render(&context, &mut app);
+        let texts = rendered_text(&output);
+        assert!(texts.iter().any(|text| text.contains("Use the Zone or Keepout tool")
+            || text.contains("Zones & keepouts")));
+        assert!(texts.iter().any(|text| text.contains("Board rules & classes")));
+        assert!(
+            texts.iter().any(|text| text.contains("Thermal relief")),
+            "rendered texts: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text.contains("Islands")), "rendered texts: {texts:?}");
+        app.state
+            .update_zone_properties(
+                zone_id,
+                ZoneUpdate {
+                    thermal_gap: Some(Some(0.5)),
+                    thermal_bridge_width: Some(Some(0.4)),
+                    island_removal: Some(pcb::IslandRemoval::Always),
+                    ..ZoneUpdate::default()
+                },
+            )
+            .expect("zone thermal properties");
+        let zone = app.state.design().zones.iter().find(|zone| zone.id == zone_id).expect("zone");
+        assert_eq!(zone.thermal_gap, Some(0.5));
+        assert_eq!(zone.thermal_bridge_width, Some(0.4));
+        assert_eq!(zone.island_removal, pcb::IslandRemoval::Always);
+        assert!(zone.fills.is_empty(), "thermal change should clear fills");
+        let _ = app.state.pour_zones();
+        let zone = app.state.design().zones.iter().find(|zone| zone.id == zone_id).expect("zone");
+        assert!(!zone.fills.is_empty(), "repour should refill the zone");
+        let output = render(&context, &mut app);
+        let texts = rendered_text(&output);
+        assert!(texts.iter().any(|text| text.contains("Thermal relief")));
+        let graphics: Vec<BoardSelection> = app
+            .state
+            .design()
+            .graphics
+            .iter()
+            .map(|graphic| BoardSelection::Graphic(graphic.id))
+            .collect();
+        for selection in graphics {
+            app.state.select_object(selection);
+            render(&context, &mut app);
+        }
+        app.state.set_tool(StudioTool::Line);
+        app.state.draw_click(Point::new(5.0, 5.0)).expect("draw preview point");
+        render(&context, &mut app);
+        assert!(!app.state.design().graphics.is_empty());
+    }
+
     fn write_mod_footprint(
         directory: &Path,
         file_name: &str,
@@ -17322,13 +22288,34 @@ mod tests {
             "route end did not survive round trip"
         );
         assert!(reopened.report().is_valid(), "{:?}", reopened.report().violations);
-        let preserved = serde_json::to_string(&design.footprints[0].preserved)
-            .expect("preserved nodes serialize");
-        assert!(preserved.contains("fp_line"), "source footprint graphics were lost");
+        assert!(
+            design.footprints[0]
+                .graphics
+                .iter()
+                .any(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Line { .. })),
+            "source footprint graphics were lost"
+        );
+        assert!(
+            !design.footprints[0].preserved.iter().any(|node| node.head == "fp_line"),
+            "footprint graphics should be modeled, not preserved"
+        );
         assert_eq!(design.footprints[0].pad_positions.len(), 2);
         assert_eq!(design.footprints[0].pad_positions[0].shape, "roundrect");
 
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn drc_markers_start_hidden_and_reset_when_a_board_is_replaced() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        assert!(!app.show_drc_markers);
+        app.new_demo_board();
+        assert!(!app.show_drc_markers);
+        press_key(&context, &mut app, egui::Key::F5, egui::Modifiers::NONE);
+        assert!(app.show_drc_markers, "F5 should run DRC and show markers");
+        app.new_board();
+        assert!(!app.show_drc_markers, "a new board should hide old DRC markers");
     }
 
     #[test]
@@ -17997,7 +22984,17 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         draw_schematic(
-                            ui, rect, transform, &document, false, None, false, false, None, None,
+                            ui,
+                            rect,
+                            transform,
+                            &document,
+                            false,
+                            None,
+                            false,
+                            false,
+                            None,
+                            None,
+                            &theme::SchematicColors::default_theme(),
                         );
                     });
                 },
@@ -18313,7 +23310,17 @@ mod tests {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     draw_schematic(
-                        ui, rect, transform, &document, false, None, false, false, None, None,
+                        ui,
+                        rect,
+                        transform,
+                        &document,
+                        false,
+                        None,
+                        false,
+                        false,
+                        None,
+                        None,
+                        &theme::SchematicColors::default_theme(),
                     );
                 });
             },
@@ -18379,6 +23386,114 @@ mod tests {
         );
         assert_eq!(viewport_size([0.0, 0.0], 1.0), [1, 1]);
         assert_eq!(viewport_size([f32::NAN, 600.0], 1.0), [1, 600]);
+    }
+
+    #[test]
+    fn pending_board_view_scales_the_old_texture_to_follow_pan_and_zoom() {
+        let design = demo_design();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
+        let base = RenderKey {
+            width: 800,
+            height: 600,
+            view: ViewMode::TwoD,
+            revision: 1,
+            board_view: BoardView::default(),
+        };
+        let panned = RenderKey {
+            board_view: BoardView {
+                center: Some([45.0, 28.0]),
+                zoom: 2.0,
+                visible_layers: Vec::new(),
+            },
+            ..base.clone()
+        };
+        let mut viewport = Viewport::new();
+        viewport.texture_key = Some(base.clone());
+        let image_rect = viewport.image_rect(rect, &design, &panned);
+
+        let old_transform = BoardTransform::for_view(&design, 800, 600, base.board_view.clone())
+            .expect("old transform");
+        let new_transform =
+            BoardTransform::for_view(&design, 800, 600, panned.board_view).expect("new transform");
+        // The old texture covers the old image bounds; its centre is the board
+        // centre [40, 25], which must land where the new view puts that point.
+        let old_width = 800.0;
+        let old_height = 600.0;
+        let old_corner = old_transform.pixel_to_board(0.0, 0.0);
+        let [expected_min_x, expected_min_y] =
+            new_transform.board_to_pixel(old_corner[0], old_corner[1]);
+        let [expected_max_x, expected_max_y] = {
+            let corner = old_transform.pixel_to_board(old_width, old_height);
+            new_transform.board_to_pixel(corner[0], corner[1])
+        };
+        let expected_min = rect.min
+            + egui::vec2(
+                expected_min_x as f32 / 800.0 * rect.width(),
+                expected_min_y as f32 / 600.0 * rect.height(),
+            );
+        let expected_max = rect.min
+            + egui::vec2(
+                expected_max_x as f32 / 800.0 * rect.width(),
+                expected_max_y as f32 / 600.0 * rect.height(),
+            );
+        assert!((image_rect.min - expected_min).length() < 0.05);
+        assert!((image_rect.max - expected_max).length() < 0.05);
+        assert!(image_rect.width() > rect.width() * 1.5);
+        assert_eq!(viewport.image_rect(rect, &design, &base), rect);
+    }
+
+    #[test]
+    fn board_viewport_renders_off_thread_and_shows_the_old_texture_while_panning() {
+        let context = egui::Context::default();
+        let design = demo_design();
+        let mut viewport = Viewport::new();
+        let target = RenderKey {
+            width: 160,
+            height: 120,
+            view: ViewMode::TwoD,
+            revision: 0,
+            board_view: BoardView::default(),
+        };
+        let started = Instant::now();
+        assert!(viewport.prepare(&context, &design, target.clone()).is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the first frame must not wait for the rasterizer"
+        );
+        let mut texture = None;
+        for _ in 0..200 {
+            thread::sleep(Duration::from_millis(5));
+            if let Some(id) = viewport.prepare(&context, &design, target.clone()) {
+                texture = Some(id);
+                break;
+            }
+        }
+        let texture = texture.expect("background render should finish");
+        assert_eq!(viewport.texture_key.as_ref(), Some(&target));
+
+        let panned = RenderKey {
+            board_view: BoardView {
+                center: Some([45.0, 28.0]),
+                zoom: 2.0,
+                visible_layers: Vec::new(),
+            },
+            ..target.clone()
+        };
+        let started = Instant::now();
+        assert_eq!(viewport.prepare(&context, &design, panned.clone()), Some(texture));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_ne!(viewport.texture_key.as_ref(), Some(&panned));
+
+        let mut updated = None;
+        for _ in 0..300 {
+            thread::sleep(Duration::from_millis(5));
+            let id = viewport.prepare(&context, &design, panned.clone());
+            if viewport.texture_key.as_ref() == Some(&panned) {
+                updated = id;
+                break;
+            }
+        }
+        assert!(updated.is_some(), "settled view should render in the worker");
     }
 
     fn schematic_canvas_rect() -> egui::Rect {
@@ -19886,6 +25001,7 @@ mod tests {
         app.show_properties = false;
         press_key(&context, &mut app, egui::Key::E, egui::Modifiers::NONE);
         assert!(app.show_properties);
+        assert!(app.symbol_properties_dialog.is_some());
         assert_eq!(app.focus_property_field, None);
         press_key(&context, &mut app, egui::Key::U, egui::Modifiers::NONE);
         assert_eq!(app.focus_property_field, Some("Reference"));
@@ -20065,6 +25181,201 @@ mod tests {
         let root = app.schematic.as_ref().expect("schematic").root_sheet().expect("root");
         let wire = root.wires.iter().find(|wire| wire.id == wire_id).expect("wire");
         assert_eq!(wire.points, vec![Point::new(10.16, 15.24), Point::new(25.4, 15.24)]);
+    }
+
+    #[test]
+    fn pointer_drag_moves_selected_wire_vertex_with_live_preview_and_undo() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("wire start");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("wire end");
+        document.finish_wire().expect("finish wire");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        document.set_tool(SchematicTool::Select);
+        assert_eq!(
+            document.select_at(Point::new(15.24, 10.16), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        app.schematic = Some(document);
+        let transform = {
+            let document = app.schematic.as_ref().expect("schematic");
+            SchematicTransform::for_view(document.data(), 1184.0, 784.0, document.view())
+                .expect("transform")
+        };
+        let vertex = Point::new(20.32, 10.16);
+        let target_point = Point::new(22.86, 12.7);
+        let start = schematic_canvas_point(&transform, vertex);
+        let target = schematic_canvas_point(&transform, target_point);
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(start, true, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(target)],
+            egui::Modifiers::NONE,
+        );
+        let preview = app.schematic_drag.clone().expect("vertex drag preview");
+        assert!(preview.wire_vertex.is_some());
+        assert!((preview.delta.x - 2.54).abs() < 1e-6);
+        assert!((preview.delta.y - 2.54).abs() < 1e-6);
+        let wire = &app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0];
+        assert_eq!(wire.points[1], vertex, "document stays unchanged until release");
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 1);
+
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(target, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.schematic_drag.is_none());
+        let wire = &app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0];
+        assert_eq!(wire.points[0], Point::new(10.16, 10.16));
+        assert!((wire.points[1].x - target_point.x).abs() < 1e-6);
+        assert!((wire.points[1].y - target_point.y).abs() < 1e-6);
+        assert!(app.schematic_notice.text.contains("wire vertex"));
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 2);
+        app.undo_schematic();
+        let wire = &app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0];
+        assert_eq!(wire.points[1], vertex);
+    }
+
+    #[test]
+    fn pointer_drag_moves_selected_wire_segment_with_live_preview_and_undo() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("wire start");
+        document.wire_click(Point::new(20.32, 10.16), true).expect("wire end");
+        document.finish_wire().expect("finish wire");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        let label_id =
+            document.place_label(Point::new(20.32, 10.16), LabelType::Local, "OUT").expect("label");
+        document.set_tool(SchematicTool::Select);
+        assert_eq!(
+            document.select_at(Point::new(15.24, 10.16), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        let undo_len = document.undo_len();
+        app.schematic = Some(document);
+        let transform = {
+            let document = app.schematic.as_ref().expect("schematic");
+            SchematicTransform::for_view(document.data(), 1184.0, 784.0, document.view())
+                .expect("transform")
+        };
+        let start_point = Point::new(15.24, 10.16);
+        let target_point = Point::new(17.78, 12.7);
+        let start = schematic_canvas_point(&transform, start_point);
+        let target = schematic_canvas_point(&transform, target_point);
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(start, true, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(target)],
+            egui::Modifiers::NONE,
+        );
+        let preview = app.schematic_drag.clone().expect("segment drag preview");
+        assert!(preview.wire_segment.is_some());
+        assert!(preview.wire_vertex.is_none());
+        assert!((preview.delta.x - 2.54).abs() < 1e-6);
+        assert!((preview.delta.y - 2.54).abs() < 1e-6);
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let root = document.root_sheet().expect("root");
+            let wire = &root.wires[0];
+            assert_eq!(wire.points, vec![Point::new(10.16, 10.16), Point::new(20.32, 10.16)]);
+            let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+            assert!((label.position.x - 20.32).abs() < 1e-6);
+            assert!((label.position.y - 10.16).abs() < 1e-6);
+            assert_eq!(document.undo_len(), undo_len);
+        }
+
+        let _ = run_schematic_canvas(
+            &context,
+            &mut app,
+            vec![pointer_button_event(target, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.schematic_drag.is_none());
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let root = document.root_sheet().expect("root");
+            let wire = &root.wires[0];
+            assert!((wire.points[0].x - 12.7).abs() < 1e-6);
+            assert!((wire.points[0].y - 12.7).abs() < 1e-6);
+            assert!((wire.points[1].x - 22.86).abs() < 1e-6);
+            assert!((wire.points[1].y - 12.7).abs() < 1e-6);
+            let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+            assert!((label.position.x - 22.86).abs() < 1e-6);
+            assert!((label.position.y - 12.7).abs() < 1e-6);
+            assert_eq!(document.undo_len(), undo_len + 1);
+        }
+        assert!(app.schematic_notice.text.contains("wire segment"));
+        app.undo_schematic();
+        let root = app.schematic.as_ref().expect("schematic").root_sheet().expect("root");
+        assert_eq!(root.wires[0].points, vec![Point::new(10.16, 10.16), Point::new(20.32, 10.16)]);
+        let label = root.labels.iter().find(|label| label.id == label_id).expect("label");
+        assert!((label.position.x - 20.32).abs() < 1e-6);
+        assert!((label.position.y - 10.16).abs() < 1e-6);
+    }
+
+    #[test]
+    fn split_and_dogleg_actions_update_selected_wire_and_notice() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("wire start");
+        document.wire_click(Point::new(20.32, 15.24), true).expect("wire end");
+        document.finish_wire().expect("finish wire");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        assert_eq!(
+            document.select_at(Point::new(15.24, 12.7), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        app.schematic = Some(document);
+
+        app.dogleg_schematic_wire_at(Point::new(15.24, 12.7), 0.5);
+        assert!(app.schematic_notice.text.contains("45-degree bend"));
+        {
+            let wire =
+                &app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0];
+            assert_eq!(wire.points.len(), 3);
+            let first_dx = (wire.points[1].x - wire.points[0].x).abs();
+            let first_dy = (wire.points[1].y - wire.points[0].y).abs();
+            assert!((first_dx - first_dy).abs() < 1e-9);
+        }
+        app.split_schematic_wire_at(Point::new(12.7, 12.7), 0.5);
+        assert!(app.schematic_notice.text.contains("Split the selected wire"));
+        let root = app.schematic.as_ref().expect("schematic").root_sheet().expect("root");
+        assert_eq!(root.wires.len(), 2);
+        assert_eq!(root.wires[0].points.len(), 2);
+        assert_eq!(root.wires[1].points.len(), 3);
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 3);
     }
 
     #[test]
@@ -21066,6 +26377,199 @@ mod tests {
         assert!(app.schematic_notice.text.contains("Hiding hidden symbol pins"));
     }
 
+    #[test]
+    fn symbol_properties_dialog_and_show_checkboxes_work_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(path).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        assert!(
+            app.schematic
+                .as_mut()
+                .expect("schematic")
+                .set_selected_component_field("MPN", "ABC-123")
+                .expect("add custom field")
+        );
+        let render_canvas = |app: &mut StudioApp| {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| app.central_panel(ctx),
+            );
+            rendered_text(&output)
+        };
+        let texts = render_canvas(&mut app);
+        for label in ["R1", "10k", "ABC-123"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "visible field {label} missing in {texts:?}"
+            );
+        }
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        app.run_schematic_action(SchematicAction::EditProperties);
+        assert!(app.show_properties);
+        assert_eq!(app.focus_property_field, None);
+        {
+            let dialog = app.symbol_properties_dialog.as_ref().expect("dialog");
+            assert_eq!(dialog.target, component_id);
+            for name in ["Reference", "Value", "Footprint", "MPN"] {
+                assert!(
+                    dialog.fields.iter().any(|row| row.name == name),
+                    "missing dialog row {name}"
+                );
+            }
+        }
+        let dialog_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(dialog_input(), |ctx| app.symbol_properties_window(ctx));
+        let output = context.run(dialog_input(), |ctx| app.symbol_properties_window(ctx));
+        let dialog_texts = rendered_text(&output);
+        for label in [
+            "Symbol Properties",
+            "General",
+            "Pin Functions",
+            "Embedded Files",
+            "Fields",
+            "Name",
+            "Value",
+            "Show",
+            "Show Name",
+            "H Align",
+            "V Align",
+            "Italic",
+            "Bold",
+            "Unit:",
+            "Body style:",
+            "Angle:",
+            "Mirror:",
+            "Show pin numbers",
+            "Show pin names",
+            "Attributes",
+            "Exclude from simulation",
+            "Exclude from bill of materials",
+            "Exclude from board",
+            "Exclude from position files",
+            "Do not populate",
+            "Update Symbol from Library...",
+            "Change Symbol...",
+            "Edit Symbol...",
+            "Edit Library Symbol...",
+            "Library link:",
+            "Simulation Model...",
+            "Cancel",
+            "OK",
+            "Reference",
+            "Footprint",
+            "MPN",
+        ] {
+            assert!(
+                dialog_texts.iter().any(|text| text == label),
+                "dialog label {label} missing in {dialog_texts:?}"
+            );
+        }
+        {
+            let dialog = app.symbol_properties_dialog.as_ref().expect("dialog");
+            assert_eq!(dialog.pins.len(), 2);
+            assert_eq!(dialog.pins[0].number, "1");
+            assert_eq!(dialog.pins[0].electrical_type, "Passive");
+            assert_eq!(dialog.pins[0].graphic_style, "Line");
+            assert_eq!(dialog.unit_count, 1);
+            assert_eq!(dialog.body_style_count, 1);
+        }
+        app.symbol_properties_dialog.as_mut().expect("dialog").tab =
+            SymbolPropertiesTab::PinFunctions;
+        let output = context.run(dialog_input(), |ctx| app.symbol_properties_window(ctx));
+        let pin_texts = rendered_text(&output);
+        for label in [
+            "Number",
+            "Base Name",
+            "Alternate Assignment",
+            "Electrical Type",
+            "Graphic Style",
+            "Passive",
+            "Line",
+        ] {
+            assert!(
+                pin_texts.iter().any(|text| text == label),
+                "pin tab label {label} missing in {pin_texts:?}"
+            );
+        }
+        app.symbol_properties_dialog.as_mut().expect("dialog").tab =
+            SymbolPropertiesTab::EmbeddedFiles;
+        let output = context.run(dialog_input(), |ctx| app.symbol_properties_window(ctx));
+        let embedded_texts = rendered_text(&output);
+        assert!(embedded_texts.iter().any(|text| text == "No embedded files."));
+        app.symbol_properties_dialog.as_mut().expect("dialog").tab = SymbolPropertiesTab::General;
+        let _ = context.run(dialog_input(), |ctx| app.symbol_properties_window(ctx));
+        {
+            let dialog = app.symbol_properties_dialog.as_mut().expect("dialog");
+            let value =
+                dialog.fields.iter_mut().find(|row| row.name == "Value").expect("Value row");
+            value.value = "47k".to_string();
+            value.visible = false;
+            dialog.fields.iter_mut().find(|row| row.name == "MPN").expect("MPN row").visible =
+                false;
+        }
+        app.apply_symbol_properties_dialog();
+        assert!(app.symbol_properties_dialog.is_none());
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before + 1);
+        {
+            let component = &app.schematic.as_ref().expect("schematic").data().components[0];
+            assert!(
+                component
+                    .properties
+                    .iter()
+                    .any(|property| property.name == "Value" && property.value == "47k")
+            );
+            let placement_visible = |name: &str| {
+                component
+                    .property_placements
+                    .iter()
+                    .find(|placement| placement.name == name)
+                    .map(|placement| placement.visible)
+            };
+            assert_eq!(placement_visible("Value"), Some(false));
+            assert_eq!(placement_visible("MPN"), Some(false));
+        }
+        assert_eq!(app.schematic_notice.text, "Updated symbol properties.");
+        let texts = render_canvas(&mut app);
+        assert!(texts.iter().any(|text| text == "R1"));
+        assert!(!texts.iter().any(|text| text == "47k"));
+        assert!(!texts.iter().any(|text| text == "ABC-123"));
+        app.run_schematic_menu_command(SchematicMenuCommand::ShowHiddenFields, &context);
+        assert!(app.show_hidden_fields);
+        let texts = render_canvas(&mut app);
+        assert!(texts.iter().any(|text| text == "47k"), "hidden value missing in {texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "ABC-123"),
+            "hidden custom field missing in {texts:?}"
+        );
+        app.run_schematic_menu_command(SchematicMenuCommand::ShowHiddenFields, &context);
+        assert!(!app.show_hidden_fields);
+        app.undo_schematic();
+        let texts = render_canvas(&mut app);
+        assert!(texts.iter().any(|text| text == "10k"), "restored value missing in {texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "ABC-123"),
+            "restored custom field missing in {texts:?}"
+        );
+    }
+
     fn write_test_symbol_library(
         directory: &Path,
         stem: &str,
@@ -21726,5 +27230,692 @@ mod tests {
         assert_eq!(app.schematic.as_ref().expect("schematic").active_bus_aliases()[1].name, "CTRL");
         press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(app.bus_alias_editor.is_none());
+    }
+
+    #[test]
+    fn symbol_properties_dialog_applies_general_tab_fields_atomically() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(path).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.open_symbol_properties_dialog();
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        {
+            let dialog = app.symbol_properties_dialog.as_mut().expect("dialog");
+            assert!(!dialog.show_pin_numbers);
+            assert!(dialog.show_pin_names);
+            dialog.show_pin_numbers = true;
+            dialog.show_pin_names = false;
+            dialog.fields.push(SymbolPropertyFieldRow {
+                name: "Field5".to_string(),
+                value: "NEW".to_string(),
+                visible: true,
+                horizontal: FieldHorizontalAlign::Right,
+                vertical: FieldVerticalAlign::Bottom,
+                is_new: true,
+            });
+            let reference = dialog
+                .fields
+                .iter_mut()
+                .find(|row| row.name == "Reference")
+                .expect("Reference row");
+            reference.value = "R2".to_string();
+            let value =
+                dialog.fields.iter_mut().find(|row| row.name == "Value").expect("Value row");
+            value.value = "47k".to_string();
+            value.visible = false;
+            let footprint = dialog
+                .fields
+                .iter_mut()
+                .find(|row| row.name == "Footprint")
+                .expect("Footprint row");
+            footprint.horizontal = FieldHorizontalAlign::Right;
+            let datasheet = dialog
+                .fields
+                .iter_mut()
+                .find(|row| row.name == "Datasheet")
+                .expect("Datasheet row");
+            datasheet.vertical = FieldVerticalAlign::Bottom;
+            dialog.exclude_from_simulation = true;
+            dialog.do_not_populate = true;
+            dialog.angle_index = 1;
+            dialog.mirror = Some(ComponentMirror::Y);
+        }
+        app.apply_symbol_properties_dialog();
+        assert!(app.symbol_properties_dialog.is_none());
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before + 1);
+        {
+            let data = app.schematic.as_ref().expect("schematic").data();
+            let component = &data.components[0];
+            assert_eq!(component.reference_designator, "R2");
+            assert!(
+                component
+                    .properties
+                    .iter()
+                    .any(|property| property.name == "Reference" && property.value == "R2")
+            );
+            assert!(
+                component
+                    .properties
+                    .iter()
+                    .any(|property| property.name == "Value" && property.value == "47k")
+            );
+            let placement = |name: &str| {
+                component
+                    .property_placements
+                    .iter()
+                    .find(|placement| placement.name == name)
+                    .expect("field placement")
+            };
+            assert!(!placement("Value").visible);
+            assert!(placement("Footprint").justify_right);
+            assert!(!placement("Footprint").justify_left);
+            assert!(!placement("Footprint").visible);
+            assert!(placement("Datasheet").justify_bottom);
+            assert!(!placement("Datasheet").justify_top);
+            let added = placement("Field5");
+            assert!(added.visible);
+            assert!(added.justify_right);
+            assert!(added.justify_bottom);
+            assert_eq!(component.placement.rotation, 90.0);
+            assert_eq!(component.placement.mirror, Some(ComponentMirror::Y));
+            assert!(ComponentAttribute::ExcludeFromSimulation.excluded(component));
+            assert!(ComponentAttribute::DoNotPopulate.excluded(component));
+            assert!(!ComponentAttribute::ExcludeFromBillOfMaterials.excluded(component));
+            assert!(!ComponentAttribute::ExcludeFromBoard.excluded(component));
+            assert!(!ComponentAttribute::ExcludeFromPositionFiles.excluded(component));
+            let symbol = resolve_schematic_symbol(data, component).expect("symbol");
+            assert!(symbol.pin_numbers_visible);
+            assert!(!symbol.pin_names_visible);
+        }
+        assert!(app.schematic.as_mut().expect("schematic").undo());
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before);
+        {
+            let data = app.schematic.as_ref().expect("schematic").data();
+            let component = &data.components[0];
+            assert_eq!(component.reference_designator, "R1");
+            assert!(!component.properties.iter().any(|property| property.name == "Field5"));
+            assert_eq!(component.placement.rotation, 0.0);
+            assert_eq!(component.placement.mirror, None);
+            let symbol = resolve_schematic_symbol(data, component).expect("symbol");
+            assert!(!symbol.pin_numbers_visible);
+            assert!(symbol.pin_names_visible);
+        }
+    }
+
+    fn write_footprint_chooser_fixture(directory: &Path) {
+        let pretty = directory.join("LocalLib.pretty");
+        std::fs::create_dir_all(&pretty).expect("pretty dir");
+        let footprint = |name: &str, description: &str, pads: &str| {
+            format!(
+                "(footprint \"{name}\" (version 20240108) (generator \"test\") (layer \"F.Cu\") (descr \"{description}\") (tags \"test tag\") {pads})\n"
+            )
+        };
+        std::fs::write(
+            pretty.join("R_0402_1005Metric.kicad_mod"),
+            footprint(
+                "R_0402_1005Metric",
+                "Resistor 0402",
+                "(pad \"1\" smd rect (at -0.5 0) (size 0.6 0.6) (layers \"F.Cu\")) (pad \"2\" smd rect (at 0.5 0) (size 0.6 0.6) (layers \"F.Cu\"))",
+            ),
+        )
+        .expect("write R footprint");
+        std::fs::write(
+            pretty.join("SOIC-8.kicad_mod"),
+            footprint(
+                "SOIC-8",
+                "SOIC 8",
+                "(pad \"1\" smd rect (at -1 0) (size 0.6 0.6) (layers \"F.Cu\")) (pad \"2\" smd rect (at 0 0) (size 0.6 0.6) (layers \"F.Cu\")) (pad \"3\" smd rect (at 1 0) (size 0.6 0.6) (layers \"F.Cu\")) (pad \"4\" smd rect (at 2 0) (size 0.6 0.6) (layers \"F.Cu\"))",
+            ),
+        )
+        .expect("write SOIC footprint");
+        std::fs::write(
+            directory.join("fp-lib-table"),
+            "(fp_lib_table (version 7)\n  (lib (name \"LocalLib\")(type \"KiCad\")(uri \"${KIPRJMOD}/LocalLib.pretty\")(options \"\")(descr \"Local test library\")))",
+        )
+        .expect("write footprint table");
+    }
+
+    fn open_chooser_fixture_app(context: &egui::Context) -> (StudioApp, PathBuf) {
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("fixture directory");
+        write_footprint_chooser_fixture(&directory);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let schematic_path = directory.join("compat.kicad_sch");
+        std::fs::copy(&fixture, &schematic_path).expect("copy fixture");
+        let mut app = StudioApp::from_context(context, None);
+        app.launch_editor();
+        assert!(app.open_schematic_now(schematic_path));
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.open_symbol_properties_dialog();
+        let row_index = app
+            .symbol_properties_dialog
+            .as_ref()
+            .expect("dialog")
+            .fields
+            .iter()
+            .position(|row| row.name == "Footprint")
+            .expect("Footprint row");
+        let dialog = app.symbol_properties_dialog.as_mut().expect("dialog");
+        dialog.fields[row_index].value = "LocalLib:R_0402_1005Metric".to_string();
+        dialog.selected_field = Some(row_index);
+        (app, directory)
+    }
+
+    #[test]
+    fn footprint_chooser_filters_previews_and_applies_to_symbol_dialog() {
+        let context = egui::Context::default();
+        let (mut app, directory) = open_chooser_fixture_app(&context);
+        app.open_footprint_chooser();
+        {
+            let state = app.footprint_chooser.as_ref().expect("chooser state");
+            assert_eq!(state.pin_count, 2);
+            assert_eq!(state.selected_library.as_deref(), Some("LocalLib"));
+            let choice = state
+                .selected
+                .and_then(|index| app.footprint_catalog.choices().get(index))
+                .expect("preselected footprint");
+            assert_eq!(choice.library_id, "LocalLib:R_0402_1005Metric");
+        }
+        let chooser_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(chooser_input(), |ctx| app.footprint_chooser_window(ctx));
+        let output = context.run(chooser_input(), |ctx| app.footprint_chooser_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Footprint Chooser",
+            "Libraries",
+            "Footprints",
+            "Filter by pin count (2)",
+            "R_0402_1005Metric",
+            "Description: Resistor 0402",
+            "Tags: test tag",
+            "Pin count: 2",
+            "OK",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "chooser label {label} missing in {texts:?}"
+            );
+        }
+        let mut state = app.footprint_chooser.clone().expect("chooser state");
+        state.filter_by_pin_count = true;
+        let filtered = app.filtered_footprint_indices(&state);
+        let local_ids: Vec<&str> = filtered
+            .iter()
+            .filter_map(|index| app.footprint_catalog.choices().get(*index))
+            .filter(|choice| choice.library == "LocalLib")
+            .map(|choice| choice.library_id.as_str())
+            .collect();
+        assert_eq!(local_ids, vec!["LocalLib:R_0402_1005Metric"]);
+        state.filter_by_pin_count = false;
+        state.filters = vec!["SOIC-*".to_string()];
+        state.filter_by_footprint_filters = true;
+        state.selected_library = None;
+        let filtered = app.filtered_footprint_indices(&state);
+        let matched: Vec<&str> = filtered
+            .iter()
+            .filter_map(|index| app.footprint_catalog.choices().get(*index))
+            .filter(|choice| choice.library == "LocalLib")
+            .map(|choice| choice.library_id.as_str())
+            .collect();
+        assert_eq!(matched, vec!["LocalLib:SOIC-8"]);
+        state.filter_by_footprint_filters = false;
+        state.query = "r_0402*".to_string();
+        let filtered = app.filtered_footprint_indices(&state);
+        let matched: Vec<&str> = filtered
+            .iter()
+            .filter_map(|index| app.footprint_catalog.choices().get(*index))
+            .filter(|choice| choice.library == "LocalLib")
+            .map(|choice| choice.library_id.as_str())
+            .collect();
+        assert_eq!(matched, vec!["LocalLib:R_0402_1005Metric"]);
+
+        let footprint_before = app.schematic.as_ref().expect("schematic").data().components[0]
+            .properties
+            .iter()
+            .find(|property| property.name == "Footprint")
+            .map(|property| property.value.clone())
+            .expect("footprint property");
+        let choice = app.footprint_catalog.find("LocalLib:SOIC-8").expect("SOIC choice").clone();
+        app.footprint_chooser = None;
+        app.apply_footprint_choice(&choice);
+        {
+            let dialog = app.symbol_properties_dialog.as_ref().expect("dialog");
+            assert!(
+                dialog
+                    .fields
+                    .iter()
+                    .any(|row| row.name == "Footprint" && row.value == "LocalLib:SOIC-8")
+            );
+        }
+        let component_footprint = |app: &StudioApp| {
+            app.schematic.as_ref().expect("schematic").data().components[0]
+                .properties
+                .iter()
+                .find(|property| property.name == "Footprint")
+                .map(|property| property.value.clone())
+                .expect("footprint property")
+        };
+        assert_eq!(component_footprint(&app), footprint_before);
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        assert!(app.apply_symbol_properties_dialog());
+        assert_eq!(component_footprint(&app), "LocalLib:SOIC-8");
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before + 1);
+        app.undo_schematic();
+        assert_eq!(component_footprint(&app), footprint_before);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn footprint_chooser_window_extends_downward() {
+        let context = egui::Context::default();
+        let (mut app, directory) = open_chooser_fixture_app(&context);
+        app.open_footprint_chooser();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let window_id = egui::Id::new("kaicad-footprint-chooser-window");
+        let mut frame = |events: Vec<egui::Event>| {
+            let _ = context.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..egui::RawInput::default() },
+                |ctx| app.footprint_chooser_window(ctx),
+            );
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let before = context.memory(|mem| mem.area_rect(window_id)).expect("chooser rect");
+        assert!(before.height() > 560.0, "default chooser rect {before:?}");
+        let corner = egui::pos2(before.max.x - 2.0, before.max.y - 2.0);
+        frame(vec![egui::Event::PointerMoved(corner)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let target = corner + egui::vec2(0.0, 120.0);
+        frame(vec![egui::Event::PointerMoved(target)]);
+        frame(vec![egui::Event::PointerMoved(target)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        frame(vec![]);
+        let after = context.memory(|mem| mem.area_rect(window_id)).expect("chooser rect");
+        assert!(after.height() > before.height() + 80.0, "before {before:?} after {after:?}");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn footprint_book_button_opens_chooser_only_for_selected_footprint_row() {
+        let context = egui::Context::default();
+        let (mut app, directory) = open_chooser_fixture_app(&context);
+        let dialog = app.symbol_properties_dialog.as_mut().expect("dialog");
+        dialog.selected_field = Some(0);
+        let screen = || egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let _ = context.run(
+            egui::RawInput { screen_rect: Some(screen()), ..egui::RawInput::default() },
+            |ctx| app.symbol_properties_window(ctx),
+        );
+        assert!(
+            app.symbol_properties_dialog.as_ref().expect("dialog").footprint_browse_rect.is_none(),
+            "the library button belongs to the selected Footprint row"
+        );
+        let row_index = app
+            .symbol_properties_dialog
+            .as_ref()
+            .expect("dialog")
+            .fields
+            .iter()
+            .position(|row| row.name == "Footprint")
+            .expect("Footprint row");
+        app.symbol_properties_dialog.as_mut().expect("dialog").selected_field = Some(row_index);
+        let _ = context.run(
+            egui::RawInput { screen_rect: Some(screen()), ..egui::RawInput::default() },
+            |ctx| app.symbol_properties_window(ctx),
+        );
+        let button_rect = app
+            .symbol_properties_dialog
+            .as_ref()
+            .expect("dialog")
+            .footprint_browse_rect
+            .expect("book button rect");
+        let pos = button_rect.center();
+        let press = egui::RawInput {
+            screen_rect: Some(screen()),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(press, |ctx| app.symbol_properties_window(ctx));
+        let release = egui::RawInput {
+            screen_rect: Some(screen()),
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(release, |ctx| app.symbol_properties_window(ctx));
+        let state = app.footprint_chooser.as_ref().expect("chooser opened from book button");
+        assert_eq!(state.pin_count, 2);
+        assert_eq!(state.selected_library.as_deref(), Some("LocalLib"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn schematic_theme_selection_creation_and_rendering_work() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        let directory = temp_dir();
+        app.schematic_theme_dir = Some(directory.join("colors"));
+        app.refresh_schematic_themes();
+        assert_eq!(app.schematic_theme_id, theme::DEFAULT_SCHEMATIC_THEME_ID);
+        assert_eq!(app.schematic_colors, theme::SchematicColors::default_theme());
+        let mut custom = theme::SchematicColors::default_theme();
+        custom.set("background", Color32::from_rgb(12, 34, 56));
+        let path = theme::save_schematic_theme_in(
+            app.schematic_theme_dir.as_ref().expect("theme dir"),
+            "My Theme",
+            &custom,
+        )
+        .expect("save theme");
+        app.refresh_schematic_themes();
+        let id = path.display().to_string();
+        assert!(app.schematic_themes.iter().any(|theme| theme.id == id && theme.is_editable()));
+        assert!(app.apply_schematic_theme_by_id(&id));
+        assert_eq!(app.schematic_theme_id, id);
+        assert_eq!(app.schematic_colors.background, Color32::from_rgb(12, 34, 56));
+        app.new_schematic_theme_name = "Fresh Theme".to_string();
+        app.create_schematic_theme();
+        assert!(!app.show_new_schematic_theme);
+        assert_eq!(app.schematic_theme_error, None);
+        let created = app
+            .schematic_themes
+            .iter()
+            .find(|theme| theme.name == "Fresh Theme")
+            .cloned()
+            .expect("created theme");
+        assert_eq!(app.schematic_theme_id, created.id);
+        assert_eq!(app.schematic_colors.background, Color32::from_rgb(12, 34, 56));
+        assert!(Path::new(&created.id).is_file());
+        app.new_schematic_theme_name = "Fresh Theme".to_string();
+        app.create_schematic_theme();
+        assert!(app.schematic_theme_error.is_some());
+        assert!(app.apply_schematic_theme_by_id(theme::CLASSIC_SCHEMATIC_THEME_ID));
+        assert_eq!(app.schematic_colors.background, Color32::from_rgb(255, 255, 255));
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ctx| app.central_panel(ctx),
+        );
+        assert!(
+            output.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Rect(rect) if rect.fill == theme::SchematicColors::classic().background
+            )),
+            "classic background was not painted"
+        );
+        app.show_preferences = true;
+        let preferences_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(preferences_input(), |ctx| app.preferences_window(ctx));
+        let output = context.run(preferences_input(), |ctx| app.preferences_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Color theme",
+            "New Theme...",
+            "Background",
+            "Installed KiCad themes are read-only. Create a new theme to edit colors.",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "preferences label {label} missing in {texts:?}"
+            );
+        }
+        app.show_preferences = false;
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn schematic_theme_persists_in_project_settings() {
+        let directory = temp_dir();
+        let (project_path, root_path, _child, _board) = write_project_fixture(&directory);
+        let theme_dir = directory.join("colors");
+        let mut custom = theme::SchematicColors::classic();
+        custom.set("background", Color32::from_rgb(7, 8, 9));
+        let theme_path = theme::save_schematic_theme_in(&theme_dir, "Project Theme", &custom)
+            .expect("save theme");
+        let theme_id = theme_path.display().to_string();
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.schematic_theme_dir = Some(theme_dir.clone());
+        app.refresh_schematic_themes();
+        app.open_project(project_path.clone());
+        app.open_schematic(root_path);
+        assert!(app.apply_schematic_theme_by_id(&theme_id));
+        app.persist_project_display_settings();
+        let saved = kicad_parser::ProjectFile::load(&project_path).expect("project reload");
+        assert_eq!(saved.value["kaicad"]["schematic_theme"], theme_id);
+        let mut second = StudioApp::from_context(&context, None);
+        second.schematic_theme_dir = Some(theme_dir);
+        second.refresh_schematic_themes();
+        second.open_project(project_path);
+        assert_eq!(second.schematic_theme_id, theme_id);
+        assert_eq!(second.schematic_colors.background, Color32::from_rgb(7, 8, 9));
+        second.close_project_now();
+        assert_eq!(second.schematic_theme_id, theme::DEFAULT_SCHEMATIC_THEME_ID);
+        assert_eq!(second.schematic_colors, theme::SchematicColors::default_theme());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn collect_text_positions(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                out.push((text.galley.text().to_string(), rect));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_positions(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_board_ui(
+        context: &egui::Context,
+        app: &mut StudioApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 768.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            },
+            |context| {
+                app.menu_bar(context);
+                app.editor_toolbar(context);
+                app.left_panel(context);
+                app.board_left_panels(context);
+                app.right_panel(context);
+                app.status_bar(context);
+                app.central_panel(context);
+            },
+        )
+    }
+
+    fn board_ui_positions(
+        context: &egui::Context,
+        app: &mut StudioApp,
+    ) -> Vec<(String, egui::Rect)> {
+        let output = run_board_ui(context, app, Vec::new());
+        let mut positions = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_positions(&clipped.shape, &mut positions);
+        }
+        positions
+    }
+
+    fn click_board_point(context: &egui::Context, app: &mut StudioApp, pos: egui::Pos2) {
+        let _ = run_board_ui(context, app, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_board_ui(
+            context,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_board_ui(
+            context,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
+    fn wait_for_viewport_key(
+        context: &egui::Context,
+        app: &mut StudioApp,
+        matches: impl Fn(&RenderKey) -> bool,
+    ) -> bool {
+        for _ in 0..400 {
+            thread::sleep(Duration::from_millis(5));
+            let _ = run_board_ui(context, app, Vec::new());
+            if app.viewport.texture_key.as_ref().is_some_and(&matches) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn board_appearance_lists_all_layers_and_filters_the_render() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_demo_board();
+        assert!(wait_for_viewport_key(&context, &mut app, |key| key.view == ViewMode::TwoD));
+        let positions = board_ui_positions(&context, &mut app);
+        for label in ["F.Cu", "B.Cu", "F.SilkS"] {
+            assert!(
+                positions.iter().any(|(text, _)| text == label),
+                "layer {label} missing from Appearance"
+            );
+        }
+        let (_, rect) = positions
+            .iter()
+            .rfind(|(text, rect)| text == "F.Cu" && rect.min.x > 600.0)
+            .expect("F.Cu label")
+            .clone();
+        click_board_point(&context, &mut app, egui::pos2(rect.min.x - 30.0, rect.center().y));
+        assert!(!app.layer_visibility.is_visible(0));
+        assert!(
+            wait_for_viewport_key(&context, &mut app, |key| {
+                key.board_view.visible_layers == vec![1, 2]
+            }),
+            "hiding F.Cu should redraw with the other layers: {:?}",
+            app.viewport.texture_key
+        );
+        assert_eq!(app.viewport.error, None);
+        let (_, rect) = board_ui_positions(&context, &mut app)
+            .into_iter()
+            .find(|(text, _)| text == "Show all")
+            .expect("Show all button");
+        click_board_point(&context, &mut app, rect.center());
+        assert!(app.layer_visibility.is_visible(0));
+        assert!(
+            wait_for_viewport_key(&context, &mut app, |key| {
+                key.board_view.visible_layers.is_empty()
+            }),
+            "Show all should clear the layer filter"
+        );
+    }
+
+    #[test]
+    fn board_view_3d_toggle_renders_in_the_worker() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_demo_board();
+        assert!(wait_for_viewport_key(&context, &mut app, |key| key.view == ViewMode::TwoD));
+        let (_, rect) = board_ui_positions(&context, &mut app)
+            .into_iter()
+            .rfind(|(text, _)| text == "3D")
+            .expect("3D button");
+        click_board_point(&context, &mut app, rect.center());
+        assert_eq!(app.state.view(), ViewMode::ThreeD);
+        assert!(
+            wait_for_viewport_key(&context, &mut app, |key| key.view == ViewMode::ThreeD),
+            "3D view should render: error {:?}",
+            app.viewport.error
+        );
+        assert_eq!(app.viewport.error, None);
+    }
+
+    #[test]
+    fn three_d_render_respects_the_visible_layer_filter() {
+        let design = demo_design();
+        let snapshot = render_snapshot(&design);
+        let key = RenderKey {
+            width: 320,
+            height: 240,
+            view: ViewMode::ThreeD,
+            revision: 0,
+            board_view: BoardView { visible_layers: vec![1], ..BoardView::default() },
+        };
+        let image = render_request(&mut None, &snapshot, &key).expect("3D render");
+        let red = Color32::from_rgb(200, 52, 52);
+        assert!(
+            !image.pixels.contains(&red),
+            "hidden F.Cu should draw no red copper in the 3D view"
+        );
+        assert!(
+            image.pixels.iter().any(|pixel| pixel.b() as i32 > pixel.r() as i32 + 40),
+            "visible B.Cu should still draw blue copper in the 3D view"
+        );
     }
 }

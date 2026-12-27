@@ -5,6 +5,8 @@ use std::path::Path;
 
 use uuid::Uuid;
 
+use crate::board::{BoardGraphic, BoardGraphicKind};
+
 /// A PCB footprint representing a component's physical dimensions and properties.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Footprint {
@@ -29,9 +31,55 @@ pub struct Footprint {
     pub layer: String,
     pub pad_positions: Vec<PadPosition>,
     pub outline: Outline,
+    /// Footprint graphics in footprint-local coordinates.
+    ///
+    /// The renderer rotates these around [`Self::position`] and mirrors local
+    /// `y` when the footprint is flipped to the other board side.
+    #[serde(default)]
+    pub graphics: Vec<BoardGraphic>,
+    /// Placement of the reference designator field, when the source has one.
+    #[serde(default)]
+    pub reference_text: Option<FootprintText>,
+    /// Placement of the value field, when the source has one.
+    #[serde(default)]
+    pub value_text: Option<FootprintText>,
     /// Source constructs with no KaiCad model field, retained for export.
     #[serde(default)]
     pub preserved: Vec<core::PreservedNode>,
+}
+
+/// Placement and style of a footprint text field.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FootprintText {
+    /// Text anchor in footprint-local millimetres.
+    pub position: core::Point,
+    /// Text angle in degrees relative to the footprint orientation.
+    #[serde(default)]
+    pub rotation: f64,
+    /// Font height in millimetres.
+    #[serde(default = "default_footprint_text_size")]
+    pub size: f64,
+    /// Board layer id that holds the text.
+    pub layer: u16,
+    /// Whether the field is hidden.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+fn default_footprint_text_size() -> f64 {
+    1.27
+}
+
+impl Default for FootprintText {
+    fn default() -> Self {
+        Self {
+            position: core::Point::default(),
+            rotation: 0.0,
+            size: default_footprint_text_size(),
+            layer: 37,
+            hidden: false,
+        }
+    }
 }
 
 fn default_footprint_layer() -> String {
@@ -50,6 +98,9 @@ impl Default for Footprint {
             layer: default_footprint_layer(),
             pad_positions: Vec::new(),
             outline: Outline::default(),
+            graphics: Vec::new(),
+            reference_text: None,
+            value_text: None,
             preserved: Vec::new(),
         }
     }
@@ -144,6 +195,16 @@ impl Footprint {
                 pad.rotation = normalize_degrees(180.0 - pad.rotation);
             }
         }
+        for graphic in &mut self.graphics {
+            flip_graphic_local(graphic);
+        }
+        for text in [self.reference_text.as_mut(), self.value_text.as_mut()].into_iter().flatten() {
+            text.position.y = -text.position.y;
+            if text.rotation.is_finite() {
+                text.rotation = normalize_degrees(180.0 - text.rotation);
+            }
+            text.layer = flip_layer_id(text.layer);
+        }
     }
 
     /// Place one pad in board coordinates.
@@ -177,6 +238,60 @@ impl Footprint {
     /// Place every pad in board coordinates in footprint order.
     pub fn placed_pads(&self) -> Vec<PlacedPad> {
         (0..self.pad_positions.len()).filter_map(|index| self.placed_pad(index)).collect()
+    }
+}
+
+/// Mirror one footprint-local graphic across the local `x` axis and swap its
+/// top and bottom layer when the footprint flips sides.
+fn flip_graphic_local(graphic: &mut BoardGraphic) {
+    let mirror = |point: &mut core::Point| point.y = -point.y;
+    match &mut graphic.kind {
+        BoardGraphicKind::Line { start, end } | BoardGraphicKind::Rectangle { start, end } => {
+            mirror(start);
+            mirror(end);
+        }
+        BoardGraphicKind::Circle { center, end } => {
+            mirror(center);
+            mirror(end);
+        }
+        BoardGraphicKind::Arc { start, mid, end } => {
+            mirror(start);
+            mirror(mid);
+            mirror(end);
+        }
+        BoardGraphicKind::Polygon { points } => {
+            for point in points {
+                mirror(point);
+            }
+        }
+        BoardGraphicKind::Text { position, rotation, .. } => {
+            mirror(position);
+            if rotation.is_finite() {
+                *rotation = normalize_degrees(180.0 - *rotation);
+            }
+        }
+    }
+    graphic.layer = flip_layer_id(graphic.layer);
+}
+
+/// Swap standard top/bottom layer ids; other layer ids stay unchanged.
+fn flip_layer_id(layer: u16) -> u16 {
+    match layer {
+        0 => 31,
+        31 => 0,
+        32 => 33,
+        33 => 32,
+        34 => 35,
+        35 => 34,
+        36 => 37,
+        37 => 36,
+        38 => 39,
+        39 => 38,
+        46 => 47,
+        47 => 46,
+        48 => 49,
+        49 => 48,
+        other => other,
     }
 }
 
@@ -820,5 +935,41 @@ mod tests {
         assert!((flipped.center.x - 9.0).abs() < 1e-9);
         assert!((flipped.center.y - 12.0).abs() < 1e-9);
         assert_eq!(flipped.rotation, 180.0);
+    }
+
+    #[test]
+    fn flip_mirrors_graphics_and_field_text_to_the_back_layers() {
+        let mut footprint = Footprint {
+            reference_designator: "R1".into(),
+            position: core::Point::new(10.0, 10.0),
+            graphics: vec![super::BoardGraphic {
+                layer: 37,
+                kind: super::BoardGraphicKind::Line {
+                    start: core::Point::new(-1.0, 2.0),
+                    end: core::Point::new(1.0, -2.0),
+                },
+                ..super::BoardGraphic::default()
+            }],
+            reference_text: Some(super::FootprintText {
+                position: core::Point::new(0.0, -2.0),
+                rotation: 30.0,
+                layer: 37,
+                ..super::FootprintText::default()
+            }),
+            ..Footprint::default()
+        };
+        footprint.flip();
+        assert_eq!(footprint.graphics[0].layer, 36);
+        match &footprint.graphics[0].kind {
+            super::BoardGraphicKind::Line { start, end } => {
+                assert_eq!(*start, core::Point::new(-1.0, -2.0));
+                assert_eq!(*end, core::Point::new(1.0, 2.0));
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+        let text = footprint.reference_text.as_ref().expect("reference text");
+        assert_eq!(text.layer, 36);
+        assert_eq!(text.position, core::Point::new(0.0, 2.0));
+        assert_eq!(text.rotation, 150.0);
     }
 }

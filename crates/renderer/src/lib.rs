@@ -113,7 +113,7 @@ impl Camera {
             return Self::default();
         }
         let center_x = (bounds.min.x + bounds.max.x) / 2.0;
-        let center_y = (bounds.min.y + bounds.max.y) / 2.0;
+        let center_y = -(bounds.min.y + bounds.max.y) / 2.0;
         let span = (bounds.max.x - bounds.min.x).max(bounds.max.y - bounds.min.y).max(1.0);
         Self {
             eye: [center_x + span * 0.55, center_y - span * 1.15, 0.8 + span * 0.95],
@@ -129,11 +129,14 @@ impl Camera {
 /// `center` is the board point shown at the centre of the image. The default
 /// (`center: None`, `zoom: 1.0`) reproduces the automatically fitted view.
 ///
-/// `visible_layers` restricts which copper layers are drawn. It is empty by
-/// default, meaning every layer is visible. The filter applies to tracks in
-/// both [`ViewMode::TwoD`] and [`ViewMode::ThreeD`]. A via is drawn when any
-/// copper layer in its start/end span is visible. Pads have no layer in
-/// `pcb::footprint::PadPosition`, so they are always visible.
+/// `visible_layers` restricts which board layers are drawn. It is empty by
+/// default, meaning every layer is visible; a list that matches no layer hides
+/// everything. The filter applies to copper tracks, arcs, zones and vias as
+/// well as board graphics and the outline (`Edge.Cuts`) in both
+/// [`ViewMode::TwoD`] and [`ViewMode::ThreeD`]. A via is drawn when any copper
+/// layer in its start/end span is visible. Surface-mount pads follow their
+/// footprint copper layer; through-hole pads stay visible while any copper
+/// layer is visible.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardView {
     /// Board point at the image centre, or `None` for the outline centre.
@@ -155,7 +158,7 @@ impl Default for BoardView {
 /// The transform matches the framing used by [`ViewMode::TwoD`] exactly, so a
 /// click in the presented viewport can be converted back into board
 /// coordinates. Pixel coordinates have their origin at the top-left of the
-/// rendered image; board Y increases upward.
+/// rendered image; board Y increases downward, matching KiCad file coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoardTransform {
     center_x: f64,
@@ -243,7 +246,7 @@ impl BoardTransform {
     pub fn board_to_pixel(&self, x: f64, y: f64) -> [f64; 2] {
         [
             self.image_width / 2.0 + (x - self.center_x) * self.scale,
-            self.image_height / 2.0 - (y - self.center_y) * self.scale,
+            self.image_height / 2.0 + (y - self.center_y) * self.scale,
         ]
     }
 
@@ -251,7 +254,7 @@ impl BoardTransform {
     pub fn pixel_to_board(&self, x: f64, y: f64) -> [f64; 2] {
         [
             self.center_x + (x - self.image_width / 2.0) / self.scale,
-            self.center_y - (y - self.image_height / 2.0) / self.scale,
+            self.center_y + (y - self.image_height / 2.0) / self.scale,
         ]
     }
 }
@@ -274,7 +277,8 @@ impl Renderer {
             .ok_or_else(|| RendererError::InvalidConfig("window size is unusable".to_string()))?;
         let pixels = framebuffer::pixel_count(config.window.width, config.window.height)
             .ok_or_else(|| RendererError::InvalidConfig("window size is unusable".to_string()))?;
-        Ok(Self { config, framebuffer, depth: vec![f64::INFINITY; pixels] })
+        let _ = pixels;
+        Ok(Self { config, framebuffer, depth: Vec::new() })
     }
 
     /// The current image. It is cleared by [`render`](Self::render) and
@@ -286,7 +290,9 @@ impl Renderer {
     /// Clear the framebuffer to the configured background colour.
     pub fn render(&mut self) -> Result<(), RendererError> {
         self.framebuffer.clear(self.config.background);
-        self.depth.fill(f64::INFINITY);
+        if !self.depth.is_empty() {
+            self.depth.fill(f64::INFINITY);
+        }
         Ok(())
     }
 
@@ -299,21 +305,30 @@ impl Renderer {
     /// Render the 2D board with an explicit zoom and pan.
     ///
     /// The [`BoardView`] applies to [`ViewMode::TwoD`]; use
-    /// [`render_pcb`](Self::render_pcb) for a fitted view or the 3D perspective.
+    /// [`render_pcb_with_view`](Self::render_pcb_with_view) for the same view
+    /// and layer filter in either projection, or [`render_pcb`](Self::render_pcb)
+    /// for a fitted view with every layer visible.
     pub fn render_pcb_view(
         &mut self,
         design: &PcbDesign,
         board_view: BoardView,
     ) -> Result<(), RendererError> {
         let camera = Camera::fit(design);
-        scene::render_pcb(
-            design,
-            &mut self.framebuffer,
-            &mut self.depth,
-            ViewMode::TwoD,
-            &camera,
-            board_view,
-        )
+        self.render_with_camera_and_view(design, ViewMode::TwoD, &camera, board_view)
+    }
+
+    /// Render a board in `view` with its fitted camera and layer filter.
+    ///
+    /// [`BoardView::center`] and [`BoardView::zoom`] apply only to
+    /// [`ViewMode::TwoD`]; the layer filter applies to both views.
+    pub fn render_pcb_with_view(
+        &mut self,
+        design: &PcbDesign,
+        view: ViewMode,
+        board_view: BoardView,
+    ) -> Result<(), RendererError> {
+        let camera = Camera::fit(design);
+        self.render_with_camera_and_view(design, view, &camera, board_view)
     }
 
     /// Render a board with an explicit camera. The camera is ignored by
@@ -324,14 +339,27 @@ impl Renderer {
         view: ViewMode,
         camera: &Camera,
     ) -> Result<(), RendererError> {
-        scene::render_pcb(
-            design,
-            &mut self.framebuffer,
-            &mut self.depth,
-            view,
-            camera,
-            BoardView::default(),
-        )
+        self.render_with_camera_and_view(design, view, camera, BoardView::default())
+    }
+
+    fn render_with_camera_and_view(
+        &mut self,
+        design: &PcbDesign,
+        view: ViewMode,
+        camera: &Camera,
+        board_view: BoardView,
+    ) -> Result<(), RendererError> {
+        if view == ViewMode::ThreeD {
+            let pixels =
+                framebuffer::pixel_count(self.framebuffer.width(), self.framebuffer.height())
+                    .ok_or_else(|| {
+                        RendererError::InvalidConfig("framebuffer has no pixels".to_string())
+                    })?;
+            if self.depth.len() != pixels {
+                self.depth.resize(pixels, f64::INFINITY);
+            }
+        }
+        scene::render_pcb(design, &mut self.framebuffer, &mut self.depth, view, camera, board_view)
     }
 
     /// Write the current framebuffer as a binary PPM image.
@@ -460,6 +488,15 @@ mod tests {
             assert!((round_x - x).abs() < 1e-9, "x {x} became {round_x}");
             assert!((round_y - y).abs() < 1e-9, "y {y} became {round_y}");
         }
+    }
+
+    #[test]
+    fn board_transform_uses_kicad_y_down_orientation() {
+        let design = test_design();
+        let transform = BoardTransform::for_board(&design, 160, 120).expect("transform");
+        let [_, top] = transform.board_to_pixel(10.0, 0.0);
+        let [_, bottom] = transform.board_to_pixel(10.0, 16.0);
+        assert!(top < bottom, "smaller board Y must appear higher in the image");
     }
 
     #[test]

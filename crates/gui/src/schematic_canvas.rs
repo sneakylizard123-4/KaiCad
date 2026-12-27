@@ -3,7 +3,6 @@
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke};
 
 use crate::schematic::{SCHEMATIC_PAGE_HEIGHT, SCHEMATIC_PAGE_WIDTH, SchematicTransform};
-use crate::theme;
 
 const FRAME_MARGIN_MM: f64 = 10.0;
 const FRAME_REPEAT_MM: f64 = 2.0;
@@ -60,6 +59,7 @@ pub(crate) fn draw_grid(
     transform: &SchematicTransform,
     visible: bool,
     pitch_mm: f64,
+    grid_color: Color32,
 ) {
     if !visible || !pitch_mm.is_finite() || pitch_mm <= 0.0 {
         return;
@@ -80,7 +80,7 @@ pub(crate) fn draw_grid(
     while x <= max_x && painted < 4_000 {
         let mut y = start_y;
         while y <= max_y && painted < 4_000 {
-            painter.circle_filled(point(transform, origin, x, y), 0.7, theme::schematic::GRID);
+            painter.circle_filled(point(transform, origin, x, y), 0.7, grid_color);
             painted += 1;
             y += pitch_mm;
         }
@@ -94,8 +94,8 @@ pub(crate) fn draw_worksheet(
     origin: Pos2,
     transform: &SchematicTransform,
     info: WorksheetInfo<'_>,
+    color: Color32,
 ) {
-    let color = theme::schematic::WORKSHEET;
     let stroke = Stroke::new(mm(transform, FRAME_LINE_MM).max(0.6), color);
     let right = SCHEMATIC_PAGE_WIDTH - FRAME_MARGIN_MM;
     let bottom = SCHEMATIC_PAGE_HEIGHT - FRAME_MARGIN_MM;
@@ -243,6 +243,7 @@ mod tests {
             SchematicTransform::for_view(&data, 900.0, 650.0, renderer::BoardView::default())
                 .expect("transform");
         let ctx = egui::Context::default();
+        let palette = crate::theme::SchematicColors::default_theme();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let painter = ui.painter();
@@ -258,8 +259,9 @@ mod tests {
                         sheet_count: "1",
                         ..WorksheetInfo::default()
                     },
+                    palette.worksheet,
                 );
-                draw_grid(painter, ui.max_rect(), &transform, true, 1.27);
+                draw_grid(painter, ui.max_rect(), &transform, true, 1.27, palette.grid);
                 painter.circle_filled(
                     point(&transform, ui.max_rect().min, 20.0, 20.0),
                     2.0,

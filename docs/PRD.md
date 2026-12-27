@@ -191,7 +191,12 @@ undoable commit, uses connected drag to keep attached wire ends and markers
 with one undo step, edits wire start/end points in Properties, normalizes
 automatic junctions after edits, nudges/rotates/mirrors/deletes components while preserving
 instance records, edits Reference/Value/Footprint/custom fields atomically with
-field visibility/style/position controls, and places wires, junctions,
+per-field Show checkboxes, the KiCad-style E Symbol Properties dialog (General,
+Pin Functions and Embedded Files tabs; fields grid, unit/body style, angle,
+mirror, pin visibility and exclusion attributes; Footprint book-button library
+chooser) and field visibility/style/position controls, selects schematic color
+themes (KiCad Default/Classic, read-only installed KiCad themes and editable
+KaiCad themes persisted per project), and places wires, junctions,
 no-connects, local/global/hierarchical labels, directive labels, rule areas,
 library symbols and power symbols through shared undo/redo; directive/rule-area
 class assignments resolve into net and component classes for ERC. Continuous wire chains commit as one edit, Backspace
@@ -202,9 +207,11 @@ Schematic Hierarchy pane (Ctrl+H, active-sheet editing, Back/Up/Forward, child
 creation and sheet-pin sync), Net Navigator, Symbol Fields Table, Electrical
 Rules Checker window/markers and automatic Selection Filter cover editing,
 bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
-context menus expose common actions. Footprint placement, full library
-management/editing, lasso/pin selection, wire segment drag/split and
-T-interior connection handling, a full class-assignment
+context menus expose common actions, including wire split and 45-degree dogleg.
+Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit.
+Standalone Assign Footprints/CvPcb-style batch footprint assignment, theme
+import/export and non-schematic theme colors, full library
+management/editing, lasso/pin selection, dialog font-style flags (Show Name/Italic/Bold), Edit Symbol/Edit Library Symbol/Simulation Model actions and Embedded Files management, T-interior connection handling, a full class-assignment
 inspector and schematic-to-PCB rule transfer, remaining graphic tools and
 text boxes/tables/images, remaining rule-area semantics and pin-conflict ERC
 configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
