@@ -17,7 +17,7 @@ KaiCad?** It is a source-inventory companion to the
 - **KaiCad reference:** current workspace on 2026-12-27: `crates/core`,
   `gui`, `schematic`, `pcb`, `renderer`, `kicad-parser`, `kai-cad`, `plugin`,
   `store`, `ai`, `collab`, current tests and documentation. Verified baseline:
-  **735 passing workspace tests**.
+  **744 passing workspace tests**.
 - **Method:** walked the KiCad top-level application and `common/` source trees,
   counted source/dialog/CLI command units, inspected key source files where
   behavior mattered, and checked each area against KaiCad code, tests and docs.
@@ -109,7 +109,7 @@ The rest of this document lists what is still absent.
 
 ### 1.1 Capture, editing and item types
 
-KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, directive labels and rule areas with class resolution, geometry-derived connectivity, Net Navigator and an interactive ERC window with KiCad-keyed rule IDs, pin-conflict matrix, severity overrides and persistent exclusions, but still lacks many KiCad item types and commands (text boxes/tables/images, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, pin selection, remaining ERC providers/conflict-matrix editing, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
+KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, directive labels and rule areas with class resolution, geometry-derived connectivity, Net Navigator and an interactive ERC window with KiCad-keyed rule IDs, pin-conflict matrix, severity overrides and persistent exclusions, but still lacks many KiCad item types and commands (tables, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining ERC providers/conflict-matrix editing, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
 `sch_screen.cpp`, `sch_symbol.cpp`, `sch_sheet.cpp`, `sch_sheet_pin.cpp`,
 `sch_label.cpp`, `sch_field.cpp`, `sch_shape.cpp`, `sch_text.cpp`,
 `sch_textbox.cpp`, `sch_table.cpp`, `sch_tablecell.cpp`, `sch_bitmap.cpp`,
@@ -161,18 +161,21 @@ Unported workflows include:
   custom-field add/reorder/remove, unit/body style, angle, mirror,
   pin-number/name visibility and exclusion attributes in the KiCad-style E
   Symbol Properties dialog with General, Pin Functions and Embedded Files tabs;
-  it also edits font size/angle/X/Y position, Symbol Fields Table
-  Value/Footprint values, selected label names and literal find/replace-all;
-  sheet lines, polylines, rectangles, circles, arcs and text exist. Unported:
+  it also edits font size/angle/X/Y position, Symbol Fields Table Value,
+  Footprint and custom-field values with sortable columns and CSV export,
+  selected label names, and literal replace-all over all-sheet labels; search
+  supports match case, whole words, wildcards, regular expressions and
+  cross-sheet labels with Find Next/Previous; Page Settings edits paper size
+  and title-block title/date/revision/company; sheet lines, polylines,
+  rectangles, circles, arcs and text exist. Unported:
   dialog Show Name/Italic/Bold font-style flags, renaming existing custom fields
   in the dialog, pin-function assignment editing, embedded-file management,
   Edit Symbol/Edit Library Symbol/Simulation Model actions, ellipses, Bezier
   curves, text boxes, tables, bitmap images, groups, align/distribute, arrays,
   lock/override, general wire/label/shape property dialogs, general
   text/graphics bulk editing, field autoplacement, multi-object property
-  editing, full Find & Replace (find next/previous, hidden/metadata search,
-  wildcard/regex, cross-sheet search) and custom Symbol Fields Table columns
-  (`sch_find_replace_tool.cpp`,
+  editing, title-block comment editing and Symbol Fields Table grouping and
+  per-symbol field selection (`sch_find_replace_tool.cpp`,
   `fields_grid_table.cpp`, `autoplace_fields.cpp`, `sch_table.cpp`,
   `sch_shape.cpp`, `sch_textbox.cpp`, `sch_bitmap.cpp`,
   `dialog_global_edit_text_and_graphics`, etc.).
@@ -186,7 +189,9 @@ Unported workflows include:
   points edit in Properties, Split Wire Here creates two same-style pieces,
   45° Dogleg Here adds a 45-degree plus orthogonal elbow, and automatic
   junctions normalize after edits, and whole wire segments drag with live
-  preview while moving attached wire ends and markers. Unported: T-interior junction reshaping, multi-bend dogleg routing, drag-net collision
+  preview while moving attached wire ends and markers. New automatic and manual
+  junctions split crossed wires into same-style pieces, like KiCad's
+  `BreakSegments`. Unported: multi-bend dogleg routing, drag-net collision
   handling, full KiCad net-name priority and sheet-pin/global-label
   connectivity beyond the modeled subset.
 - **Reusable design:** schematic design blocks (`sch_design_block_utils.cpp`),

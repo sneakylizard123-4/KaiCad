@@ -56,9 +56,10 @@ pub use launcher::{
 pub use schematic::{
     AnnotationMode, AnnotationNumbering, AnnotationOptions, AnnotationScope, AnnotationSortOrder,
     MAX_SCHEMATIC_HISTORY, MAX_SCHEMATIC_ZOOM, MIN_SCHEMATIC_ZOOM, NoConnectClick,
-    SCHEMATIC_ZOOM_STEP, SchematicDocument, SchematicEditError, SchematicSearchHit,
-    SchematicSearchKind, SchematicSelection, SchematicSelectionMode, SchematicTool,
-    SchematicTransform, SelectionFilter, SymbolUpdateReport, WIRE_GRID, WireClick, WireLineMode,
+    SCHEMATIC_ZOOM_STEP, SchematicAlign, SchematicDistribute, SchematicDocument,
+    SchematicEditError, SchematicSearchHit, SchematicSearchKind, SchematicSearchOptions,
+    SchematicSelection, SchematicSelectionMode, SchematicTool, SchematicTransform, SelectionFilter,
+    SymbolUpdateReport, WIRE_GRID, WireClick, WireLineMode,
 };
 pub use schematic_library::{
     CatalogChoice, CatalogEntry, DefaultSymbolIndex, LibraryAvailability, SymbolCatalog,

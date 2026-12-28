@@ -75,6 +75,14 @@ pub(crate) enum SchematicMenuCommand {
     EditTextAndGraphicsProperties,
     ChangeSymbols,
     EditSheetPageNumber,
+    AlignLeft,
+    AlignHorizontalCenter,
+    AlignRight,
+    AlignTop,
+    AlignVerticalCenter,
+    AlignBottom,
+    DistributeHorizontally,
+    DistributeVertically,
     ExcludeFromSimulation,
     ExcludeFromBillOfMaterials,
     ExcludeFromBoard,
@@ -156,6 +164,14 @@ impl SchematicMenuCommand {
             Self::EditTextAndGraphicsProperties => "Edit Text & Graphics Properties...",
             Self::ChangeSymbols => "Change Symbols...",
             Self::EditSheetPageNumber => "Edit Sheet Page Number...",
+            Self::AlignLeft => "Align Left",
+            Self::AlignHorizontalCenter => "Align Horizontal Center",
+            Self::AlignRight => "Align Right",
+            Self::AlignTop => "Align Top",
+            Self::AlignVerticalCenter => "Align Vertical Center",
+            Self::AlignBottom => "Align Bottom",
+            Self::DistributeHorizontally => "Distribute Horizontally",
+            Self::DistributeVertically => "Distribute Vertically",
             Self::ExcludeFromSimulation => "Exclude from Simulation",
             Self::ExcludeFromBillOfMaterials => "Exclude from Bill of Materials",
             Self::ExcludeFromBoard => "Exclude from Board",
@@ -247,6 +263,14 @@ impl SchematicMenuCommand {
                 | Self::SelectAll
                 | Self::Delete
                 | Self::UnselectAll
+                | Self::AlignLeft
+                | Self::AlignHorizontalCenter
+                | Self::AlignRight
+                | Self::AlignTop
+                | Self::AlignVerticalCenter
+                | Self::AlignBottom
+                | Self::DistributeHorizontally
+                | Self::DistributeVertically
                 | Self::ExcludeFromSimulation
                 | Self::ExcludeFromBillOfMaterials
                 | Self::ExcludeFromBoard
@@ -329,6 +353,18 @@ const EXPORT_SUBMENU: &[MenuEntry] = &[
     Command(SchematicMenuCommand::ExportForOlderVersion),
 ];
 
+const ALIGN_SUBMENU: &[MenuEntry] = &[
+    Command(SchematicMenuCommand::AlignLeft),
+    Command(SchematicMenuCommand::AlignHorizontalCenter),
+    Command(SchematicMenuCommand::AlignRight),
+    Command(SchematicMenuCommand::AlignTop),
+    Command(SchematicMenuCommand::AlignVerticalCenter),
+    Command(SchematicMenuCommand::AlignBottom),
+    Separator,
+    Command(SchematicMenuCommand::DistributeHorizontally),
+    Command(SchematicMenuCommand::DistributeVertically),
+];
+
 const ATTRIBUTES_SUBMENU: &[MenuEntry] = &[
     Command(SchematicMenuCommand::ExcludeFromSimulation),
     Command(SchematicMenuCommand::ExcludeFromBillOfMaterials),
@@ -397,6 +433,7 @@ const EDIT_MENU: &[MenuEntry] = &[
     Command(SchematicMenuCommand::EditTextAndGraphicsProperties),
     Command(SchematicMenuCommand::ChangeSymbols),
     Command(SchematicMenuCommand::EditSheetPageNumber),
+    Submenu("Align/Distribute", ALIGN_SUBMENU),
     Submenu("Attributes", ATTRIBUTES_SUBMENU),
 ];
 

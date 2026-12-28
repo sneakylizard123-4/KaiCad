@@ -1,10 +1,10 @@
 //! Import and export for the supported subset of KiCad `.kicad_sch` files.
 //!
 //! KaiCad's schematic model covers placed components, wires, buses, bus
-//! entries, labels, junctions, no-connects, sheet symbols and basic sheet
-//! graphics. Constructs with no model field — text boxes, tables, images and
-//! instance paths — are retained as opaque source data and re-emitted on
-//! export. Bus aliases, buses, bus entries, directive labels and rule areas
+//! entries, labels, junctions, no-connects, sheet symbols and sheet graphics
+//! including text boxes, Bezier curves and embedded PNG images. Constructs
+//! with no model field — tables and instance paths — are retained as opaque
+//! source data and re-emitted on export. Bus aliases, buses, bus entries, directive labels and rule areas
 //! are parsed into typed data for expansion, unfolding, class assignment and
 //! electrical rule checks.
 
@@ -32,6 +32,185 @@ pub struct SchematicImport {
     pub data: core::project::SchematicData,
     /// Deterministic messages describing constructs retained opaquely.
     pub warnings: Vec<String>,
+}
+
+/// Title-block text and paper size stored at the top level of a schematic file.
+///
+/// The preserved source nodes remain the storage for these values so unknown
+/// title-block data and formatting survive round trips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchematicTitleBlock {
+    /// KiCad paper name such as `A4`, `A3`, `USLetter` or `USLegal`.
+    pub paper: String,
+    /// Whether the page is in portrait orientation.
+    pub portrait: bool,
+    /// Drawing sheet title.
+    pub title: String,
+    /// Drawing sheet date text.
+    pub date: String,
+    /// Drawing sheet revision text.
+    pub revision: String,
+    /// Drawing sheet company text.
+    pub company: String,
+    /// Comment lines 1 through 9 in order; empty strings are omitted on write.
+    pub comments: Vec<String>,
+}
+
+impl Default for SchematicTitleBlock {
+    fn default() -> Self {
+        Self {
+            paper: "A4".to_string(),
+            portrait: false,
+            title: String::new(),
+            date: String::new(),
+            revision: String::new(),
+            company: String::new(),
+            comments: Vec::new(),
+        }
+    }
+}
+
+/// Landscape page size in millimetres for a KiCad paper name.
+///
+/// Names and dimensions follow KiCad's `PAGE_INFO::standardPageSizes` table.
+/// `portrait` swaps width and height.
+pub fn paper_size_mm(paper: &str, portrait: bool) -> Option<(f64, f64)> {
+    let (width, height) = match paper {
+        "A5" => (210.0, 148.0),
+        "A4" => (297.0, 210.0),
+        "A3" => (420.0, 297.0),
+        "A2" => (594.0, 420.0),
+        "A1" => (841.0, 594.0),
+        "A0" => (1189.0, 841.0),
+        "A" | "USLetter" => (279.4, 215.9),
+        "B" | "USLedger" => (431.8, 279.4),
+        "C" => (558.8, 431.8),
+        "D" => (863.6, 558.8),
+        "E" => (1117.6, 863.6),
+        "USLegal" => (355.6, 215.9),
+        _ => return None,
+    };
+    if portrait { Some((height, width)) } else { Some((width, height)) }
+}
+
+/// Read the paper size and title block from a preserved schematic source.
+///
+/// Missing or malformed nodes yield defaults: A4 landscape and empty text.
+pub fn read_title_block(source: Option<&SourceDocument>) -> SchematicTitleBlock {
+    let mut block = SchematicTitleBlock::default();
+    let Some(source) = source else {
+        return block;
+    };
+    if let Some(node) = source.preserved.iter().find(|node| node.head == "paper")
+        && let Ok(expression) = parse_document(&node.source)
+        && let Some(items) = expression.items()
+    {
+        if let Some(paper) = items.get(1).and_then(SExpr::atom) {
+            block.paper = paper.to_string();
+        }
+        block.portrait =
+            items.iter().skip(2).filter_map(SExpr::atom).any(|flag| flag == "portrait");
+    }
+    if let Some(node) = source.preserved.iter().find(|node| node.head == "title_block")
+        && let Ok(expression) = parse_document(&node.source)
+        && let Some(items) = expression.items()
+    {
+        for child in items.iter().skip(1) {
+            let Some(child_items) = child.items() else {
+                continue;
+            };
+            let Some(head) = child_items.first().and_then(SExpr::atom) else {
+                continue;
+            };
+            match head {
+                "title" => {
+                    if let Some(value) = child_items.get(1).and_then(SExpr::atom) {
+                        block.title = value.to_string();
+                    }
+                }
+                "date" => {
+                    if let Some(value) = child_items.get(1).and_then(SExpr::atom) {
+                        block.date = value.to_string();
+                    }
+                }
+                "rev" => {
+                    if let Some(value) = child_items.get(1).and_then(SExpr::atom) {
+                        block.revision = value.to_string();
+                    }
+                }
+                "company" => {
+                    if let Some(value) = child_items.get(1).and_then(SExpr::atom) {
+                        block.company = value.to_string();
+                    }
+                }
+                "comment" => {
+                    let index = child_items
+                        .get(1)
+                        .and_then(SExpr::atom)
+                        .and_then(|value| value.parse::<usize>().ok());
+                    let value = child_items.get(2).and_then(SExpr::atom);
+                    if let (Some(index), Some(value)) = (index, value)
+                        && (1..=9).contains(&index)
+                    {
+                        if block.comments.len() < index {
+                            block.comments.resize(index, String::new());
+                        }
+                        block.comments[index - 1] = value.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    block
+}
+
+/// Write paper size and title block back into a schematic source.
+///
+/// Unsupported paper names return [`ParseError::Unsupported`]. Existing
+/// comments stay in `block.comments`; other preserved constructs are not
+/// changed.
+pub fn write_title_block(
+    source: &mut Option<SourceDocument>,
+    block: &SchematicTitleBlock,
+) -> Result<(), ParseError> {
+    if paper_size_mm(&block.paper, block.portrait).is_none() {
+        return Err(ParseError::Unsupported(format!("unsupported paper size '{}'", block.paper)));
+    }
+    let source = source.get_or_insert_with(|| SourceDocument::new("kicad_sch"));
+    let paper_source = if block.portrait {
+        format!("(paper {} portrait)", quote(&block.paper))
+    } else {
+        format!("(paper {})", quote(&block.paper))
+    };
+    upsert_preserved(source, "paper", paper_source);
+    let mut title_source = String::from("(title_block");
+    for (head, value) in [
+        ("title", &block.title),
+        ("date", &block.date),
+        ("rev", &block.revision),
+        ("company", &block.company),
+    ] {
+        if !value.is_empty() {
+            title_source.push_str(&format!(" ({head} {})", quote(value)));
+        }
+    }
+    for (index, comment) in block.comments.iter().enumerate() {
+        if !comment.is_empty() {
+            title_source.push_str(&format!(" (comment {} {})", index + 1, quote(comment)));
+        }
+    }
+    title_source.push(')');
+    upsert_preserved(source, "title_block", title_source);
+    Ok(())
+}
+
+fn upsert_preserved(source: &mut SourceDocument, head: &str, text: String) {
+    if let Some(node) = source.preserved.iter_mut().find(|node| node.head == head) {
+        node.source = text;
+    } else {
+        source.preserved.push(PreservedNode { head: head.to_string(), source: text });
+    }
 }
 
 /// Parse `.kicad_sch` source into schematic data and conversion warnings.
@@ -81,7 +260,10 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
                 root_sheet.directive_labels.push(parse_directive_label(item)?);
             }
             Some("rule_area") => root_sheet.rule_areas.push(parse_rule_area(item)?),
-            Some(head @ ("polyline" | "rectangle" | "circle" | "arc" | "text")) => {
+            Some(
+                head @ ("polyline" | "bezier" | "rectangle" | "circle" | "arc" | "text"
+                | "text_box" | "image"),
+            ) => {
                 root_sheet.graphics.push(parse_sheet_graphic(item, head)?);
             }
             Some("junction") => root_sheet.junctions.push(parse_junction(item)?),
@@ -1186,6 +1368,22 @@ fn parse_sheet_graphic(node: &SExpr, head: &str) -> Result<SheetGraphic, ParseEr
                 preserved: preserved_children(node, &["pts", "uuid"]),
             })
         }
+        "bezier" => {
+            let points = parse_graphic_points(node, "pts")?;
+            if points.len() < 4 {
+                return Err(ParseError::Unsupported(
+                    "bezier curve has fewer than four control points".to_string(),
+                ));
+            }
+            let seed = format!("kicad-schematic-bezier|{}", node.to_source());
+            Ok(SheetGraphic::Bezier {
+                id: by_position(seed),
+                points,
+                width,
+                fill,
+                preserved: preserved_children(node, &["pts", "uuid"]),
+            })
+        }
         "rectangle" => {
             let start = parse_graphic_point(node, "start")?;
             let end = parse_graphic_point(node, "end")?;
@@ -1257,6 +1455,71 @@ fn parse_sheet_graphic(node: &SExpr, head: &str) -> Result<SheetGraphic, ParseEr
                 rotation,
                 font_size,
                 preserved: preserved_children(node, &["at", "uuid"]),
+            })
+        }
+        "text_box" => {
+            let items = node.items().unwrap_or_default();
+            let text = items.get(1).and_then(SExpr::atom).unwrap_or_default().to_string();
+            let (position, rotation) = parse_at(node)?;
+            let size = node
+                .child("size")
+                .map(|size| {
+                    Ok::<Point, ParseError>(Point::new(
+                        number_at(size, 1, "text box width")?,
+                        number_at(size, 2, "text box height")?,
+                    ))
+                })
+                .transpose()?
+                .unwrap_or_else(|| Point::new(0.0, 0.0));
+            let font_size = node
+                .child("effects")
+                .and_then(|effects| effects.iter().find(|item| item.head() == Some("font")))
+                .and_then(|font| SExpr::items(font))
+                .and_then(|font| font.iter().find(|item| item.head() == Some("size")))
+                .and_then(SExpr::items)
+                .and_then(|size| size.get(1))
+                .and_then(SExpr::atom)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(1.27);
+            let seed =
+                format!("kicad-schematic-text-box|{text}|{}|{}|{rotation}", position.x, position.y);
+            Ok(SheetGraphic::TextBox {
+                id: by_position(seed),
+                text,
+                position,
+                size,
+                rotation,
+                font_size,
+                width,
+                fill,
+                preserved: preserved_children(node, &["at", "size", "uuid"]),
+            })
+        }
+        "image" => {
+            let (position, rotation) = parse_at(node)?;
+            let scale = node
+                .child("scale")
+                .and_then(|scale| number_at(scale, 1, "image scale").ok())
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or(1.0);
+            let data = node
+                .child("data")
+                .map(|items| items.iter().skip(1).filter_map(SExpr::atom).collect::<String>())
+                .unwrap_or_default();
+            let seed = format!(
+                "kicad-schematic-image|{}|{}|{scale}|{rotation}|{}",
+                position.x,
+                position.y,
+                data.len()
+            );
+            Ok(SheetGraphic::Image {
+                id: by_position(seed),
+                position,
+                scale,
+                rotation,
+                data,
+                preserved: preserved_children(node, &["at", "scale", "uuid", "data"]),
             })
         }
         other => Err(ParseError::Unsupported(format!("unsupported sheet graphic '{other}'"))),
@@ -1925,6 +2188,18 @@ fn write_sheet_graphic(output: &mut String, graphic: &SheetGraphic) {
             let _ = write!(output, " (uuid {})", quote(&id.to_string()));
             output.push_str(")\n");
         }
+        SheetGraphic::Bezier { points, width, fill, preserved, .. } => {
+            let _ = write!(output, "  (bezier (pts");
+            for point in points {
+                let _ = write!(output, " (xy {} {})", number(point.x), number(point.y));
+            }
+            output.push(')');
+            write_graphic_style(output, *width, *fill, preserved);
+            write_preserved_children(output, preserved, &["pts", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
         SheetGraphic::Rectangle { start, end, width, fill, preserved, .. } => {
             let _ = write!(
                 output,
@@ -1986,6 +2261,50 @@ fn write_sheet_graphic(output: &mut String, graphic: &SheetGraphic) {
             write_preserved_children(output, preserved, &["at", "uuid"]);
             let id = graphic.id();
             let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+        SheetGraphic::TextBox {
+            text,
+            position,
+            size,
+            rotation,
+            font_size,
+            width,
+            fill,
+            preserved,
+            ..
+        } => {
+            let _ = write!(
+                output,
+                "  (text_box {} (at {} {} {}) (size {} {})",
+                quote(text),
+                number(position.x),
+                number(position.y),
+                number(*rotation),
+                number(size.x),
+                number(size.y)
+            );
+            write_graphic_style(output, *width, *fill, preserved);
+            if !has_head(preserved, "effects") {
+                let _ = write!(output, " (effects (font (size {0} {0})))", number(*font_size));
+            }
+            write_preserved_children(output, preserved, &["at", "size", "uuid"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {})", quote(&id.to_string()));
+            output.push_str(")\n");
+        }
+        SheetGraphic::Image { position, scale, rotation, data, preserved, .. } => {
+            let _ = write!(output, "  (image (at {} {}", number(position.x), number(position.y));
+            if *rotation != 0.0 {
+                let _ = write!(output, " {}", number(*rotation));
+            }
+            output.push(')');
+            if *scale != 1.0 {
+                let _ = write!(output, " (scale {})", number(*scale));
+            }
+            write_preserved_children(output, preserved, &["at", "scale", "uuid", "data"]);
+            let id = graphic.id();
+            let _ = write!(output, " (uuid {}) (data {})", quote(&id.to_string()), quote(data));
             output.push_str(")\n");
         }
     }
@@ -2369,6 +2688,57 @@ fn quote(value: &str) -> String {
     quoted
 }
 
+#[cfg(test)]
+mod title_block_tests {
+    use super::{
+        paper_size_mm, parse_schematic, read_title_block, write_schematic, write_title_block,
+    };
+
+    #[test]
+    fn title_block_and_paper_size_round_trip_and_update() {
+        let input = r#"(kicad_sch (version 20231120) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A3")
+  (title_block (title "Old") (date "2025-01-01") (rev "A") (company "KaiCad") (comment 1 "Note, one"))
+  (lib_symbols)
+)"#;
+        let parsed = parse_schematic(input).expect("parse title block");
+        let block = read_title_block(parsed.data.source.as_ref());
+        assert_eq!(block.paper, "A3");
+        assert!(!block.portrait);
+        assert_eq!(block.title, "Old");
+        assert_eq!(block.date, "2025-01-01");
+        assert_eq!(block.revision, "A");
+        assert_eq!(block.company, "KaiCad");
+        assert_eq!(block.comments, vec!["Note, one".to_string()]);
+
+        let mut data = parsed.data;
+        let mut updated = block.clone();
+        updated.paper = "USLetter".to_string();
+        updated.portrait = true;
+        updated.title = "New \"quoted\"".to_string();
+        updated.revision = "B".to_string();
+        write_title_block(&mut data.source, &updated).expect("write title block");
+        let text = write_schematic(&data).expect("write schematic");
+        assert!(text.contains("(paper \"USLetter\" portrait)"), "{text}");
+        assert!(text.contains("(title \"New \\\"quoted\\\"\")"), "{text}");
+        assert!(text.contains("(comment 1 \"Note, one\")"), "{text}");
+        let reparsed = parse_schematic(&text).expect("reparse title block");
+        assert_eq!(read_title_block(reparsed.data.source.as_ref()), updated);
+
+        let mut unsupported = updated.clone();
+        unsupported.paper = "NoSuchPaper".to_string();
+        let before = data.source.clone();
+        assert!(write_title_block(&mut data.source, &unsupported).is_err());
+        assert_eq!(data.source, before);
+
+        assert_eq!(paper_size_mm("A4", false), Some((297.0, 210.0)));
+        assert_eq!(paper_size_mm("A4", true), Some((210.0, 297.0)));
+        assert_eq!(paper_size_mm("USLetter", false), Some((279.4, 215.9)));
+        assert_eq!(paper_size_mm("NoSuchPaper", false), None);
+    }
+}
+
 fn number(value: f64) -> String {
     let mut text = format!("{value:.6}");
     while text.contains('.') && text.ends_with('0') {
@@ -2476,8 +2846,12 @@ mod tests {
         assert_eq!(sheet.buses[0].points.len(), 3);
         assert_eq!(sheet.bus_entries.len(), 1);
         assert_eq!(sheet.bus_entries[0].end(), core::Point::new(17.54, 7.46));
-        assert_eq!(sheet.graphics.len(), 5);
-        assert!(imported.warnings.iter().any(|warning| warning.contains("text_box")));
+        assert_eq!(sheet.graphics.len(), 6);
+        assert!(matches!(
+            &sheet.graphics[5],
+            core::sheet::SheetGraphic::TextBox { text, size, rotation, .. }
+                if text == "opaque" && size.x == 10.0 && size.y == 10.0 && *rotation == 0.0
+        ));
 
         let exported = write_schematic(&imported.data).expect("export");
         assert!(exported.contains(" (bus (pts"));
@@ -2495,8 +2869,9 @@ mod tests {
         assert_eq!(reopened_sheet.buses.len(), 1);
         assert_eq!(reopened_sheet.buses[0].id, sheet.buses[0].id);
         assert_eq!(reopened_sheet.bus_entries[0].size, sheet.bus_entries[0].size);
-        assert_eq!(reopened_sheet.graphics.len(), 5);
+        assert_eq!(reopened_sheet.graphics.len(), 6);
         assert_eq!(reopened_sheet.graphics[4].id(), sheet.graphics[4].id());
+        assert_eq!(reopened_sheet.graphics[5].id(), sheet.graphics[5].id());
     }
 
     #[test]

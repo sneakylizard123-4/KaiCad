@@ -32,8 +32,9 @@ pub use pcb::{
 };
 pub use project::ProjectBundle;
 pub use schematic::{
-    ProjectFile, SchematicImport, load_schematic, load_schematic_hierarchy, parse_schematic,
-    save_schematic, save_schematic_hierarchy, set_embedded_symbol, sheet_document, write_schematic,
+    ProjectFile, SchematicImport, SchematicTitleBlock, load_schematic, load_schematic_hierarchy,
+    paper_size_mm, parse_schematic, read_title_block, save_schematic, save_schematic_hierarchy,
+    set_embedded_symbol, sheet_document, write_schematic, write_title_block,
 };
 use uuid::Uuid;
 

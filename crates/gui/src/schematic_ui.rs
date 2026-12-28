@@ -223,7 +223,7 @@ define_schematic_actions! {
     Open => ("Open...", Some("Open existing document"), Some("Ctrl+O"), DirectoryOpen, true),
     Save => ("Save", Some("Save changes"), Some("Ctrl+S"), Save, true),
     SchematicSetup => ("Schematic Setup...", Some("Edit schematic setup including annotation styles and electrical rules"), None, OptionsSchematic, true),
-    PageSettings => ("Page Settings...", Some("Settings for paper size and title block info"), None, SheetSet, false),
+    PageSettings => ("Page Settings...", Some("Settings for paper size and title block info"), None, SheetSet, true),
     Print => ("Print...", None, Some("Ctrl+P"), Print, false),
     Plot => ("Plot...", None, None, Plot, false),
     Paste => ("Paste", Some("Paste item(s) from clipboard"), Some("Ctrl+V"), Paste, true),
@@ -294,7 +294,7 @@ define_schematic_actions! {
     PlacePinsFromSheet => ("Place Pins from Sheet", Some("Add sheet pins from existing hierarchical labels found on that sheet"), None, AddHierarchicalPin, true),
     SyncAllSheetPins => ("Sync All Sheet Pins...", Some("Synchronize all sheet pins and hierarchical labels"), None, ImportHierarchicalLabel, true),
     DrawText => ("Draw Text", None, Some("T"), Text, true),
-    DrawTextBoxes => ("Draw Text Boxes", None, None, AddTextBox, false),
+    DrawTextBoxes => ("Draw Text Boxes", None, None, AddTextBox, true),
     DrawTables => ("Draw Tables", None, None, Table, false),
     DrawRectangles => ("Draw Rectangles", None, None, AddRectangle, true),
     DrawCircles => ("Draw Circles", None, None, AddCircle, true),
@@ -305,10 +305,10 @@ define_schematic_actions! {
     DrawArcTangent => ("Draw Arc: Tangent", Some("Draw arcs tangent to the previous arc or to the line or arc ending at the start point"), None, AddArcTangent, false),
     DrawArcStartDirectionEnd => ("Draw Arc: Start, Direction, End", Some("Draw arcs by clicking the start point, a point giving the start direction, then the end point"), None, AddArcStartDirectionEnd, false),
     DrawEllipticalArcs => ("Draw Elliptical Arcs", None, None, AddEllipseArc, false),
-    DrawBezierCurve => ("Draw Bezier Curve", None, None, AddBezier, false),
+    DrawBezierCurve => ("Draw Bezier Curve", None, None, AddBezier, true),
     DrawPolygons => ("Draw Polygons", None, None, AddGraphicalPolygon, false),
     DrawLines => ("Draw Lines", None, Some("I"), AddGraphicalSegments, true),
-    PlaceImages => ("Place Images", None, None, Image, false),
+    PlaceImages => ("Place Images", None, None, Image, true),
     InteractiveDeleteTool => ("Interactive Delete Tool", Some("Delete clicked items"), None, InteractiveDelete, true),
 
     // Existing native operations needed for correct non-toolbar shortcuts.
@@ -649,7 +649,7 @@ mod tests {
         assert!(A::PlaceSymbols.tooltip().contains(" [A]"));
         assert!(!A::PlaceSymbols.tooltip().contains("Not implemented in KaiCad"));
         assert!(
-            A::DrawTextBoxes.tooltip().ends_with("Not implemented in KaiCad"),
+            A::DrawEllipses.tooltip().ends_with("Not implemented in KaiCad"),
             "unimplemented tools must still be marked"
         );
     }
@@ -733,6 +733,9 @@ mod tests {
                 assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
                 assert!(response.enabled());
                 let response = assets.action_button(ui, A::DrawTextBoxes, true, false);
+                assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
+                assert!(response.enabled());
+                let response = assets.action_button(ui, A::DrawTables, true, false);
                 assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
                 assert!(!response.enabled());
 

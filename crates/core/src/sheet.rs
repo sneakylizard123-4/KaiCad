@@ -434,6 +434,22 @@ pub enum SheetGraphic {
         #[serde(default)]
         preserved: Vec<crate::PreservedNode>,
     },
+    /// A Bezier curve through its control points.
+    Bezier {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Control points in order.
+        points: Vec<crate::geometry::Point>,
+        /// Stroke width in millimetres; zero means the KiCad default.
+        #[serde(default)]
+        width: f64,
+        /// Whether the curve is filled.
+        #[serde(default)]
+        fill: bool,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
     /// A rectangle.
     Rectangle {
         /// Stable object UUID.
@@ -508,6 +524,54 @@ pub enum SheetGraphic {
         #[serde(default)]
         preserved: Vec<crate::PreservedNode>,
     },
+    /// A bordered text box drawn on a sheet.
+    TextBox {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Text content.
+        text: String,
+        /// Top-left corner in schematic millimetres.
+        position: crate::geometry::Point,
+        /// Box width and height in schematic millimetres.
+        size: crate::geometry::Point,
+        /// Text rotation in degrees.
+        #[serde(default)]
+        rotation: f64,
+        /// Text height in schematic millimetres.
+        #[serde(default = "default_sheet_text_size")]
+        font_size: f64,
+        /// Stroke width in millimetres; zero means the KiCad default.
+        #[serde(default)]
+        width: f64,
+        /// Whether the box is filled.
+        #[serde(default)]
+        fill: bool,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+    /// An embedded PNG bitmap image.
+    Image {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Image anchor (top-left corner) in schematic millimetres.
+        position: crate::geometry::Point,
+        /// Scale factor; 1.0 draws at 300 DPI.
+        #[serde(default = "default_sheet_image_scale")]
+        scale: f64,
+        /// Counter-clockwise rotation in degrees.
+        #[serde(default)]
+        rotation: f64,
+        /// PNG image bytes encoded as base64 text.
+        data: String,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+}
+
+fn default_sheet_image_scale() -> f64 {
+    1.0
 }
 
 fn default_sheet_text_size() -> f64 {
@@ -519,10 +583,13 @@ impl SheetGraphic {
     pub fn id(&self) -> Uuid {
         match self {
             Self::Polyline { id, .. }
+            | Self::Bezier { id, .. }
             | Self::Rectangle { id, .. }
             | Self::Circle { id, .. }
             | Self::Arc { id, .. }
-            | Self::Text { id, .. } => *id,
+            | Self::Text { id, .. }
+            | Self::TextBox { id, .. }
+            | Self::Image { id, .. } => *id,
         }
     }
 
@@ -530,10 +597,12 @@ impl SheetGraphic {
     pub fn width(&self) -> f64 {
         match self {
             Self::Polyline { width, .. }
+            | Self::Bezier { width, .. }
             | Self::Rectangle { width, .. }
             | Self::Circle { width, .. }
-            | Self::Arc { width, .. } => *width,
-            Self::Text { .. } => 0.0,
+            | Self::Arc { width, .. }
+            | Self::TextBox { width, .. } => *width,
+            Self::Text { .. } | Self::Image { .. } => 0.0,
         }
     }
 }

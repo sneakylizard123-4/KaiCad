@@ -10,16 +10,39 @@ const FRAME_PITCH_MM: f64 = 50.0;
 const FRAME_LINE_MM: f64 = 0.15;
 
 /// Text substituted into KiCad's default drawing-sheet title block.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct WorksheetInfo<'a> {
     pub(crate) title: &'a str,
     pub(crate) file_name: &'a str,
     pub(crate) revision: &'a str,
     pub(crate) date: &'a str,
     pub(crate) company: &'a str,
+    pub(crate) comments: &'a [String],
     pub(crate) sheet_path: &'a str,
     pub(crate) sheet: &'a str,
     pub(crate) sheet_count: &'a str,
+    pub(crate) paper: &'a str,
+    pub(crate) page_width: f64,
+    pub(crate) page_height: f64,
+}
+
+impl Default for WorksheetInfo<'_> {
+    fn default() -> Self {
+        Self {
+            title: "",
+            file_name: "",
+            revision: "",
+            date: "",
+            company: "",
+            comments: &[],
+            sheet_path: "",
+            sheet: "",
+            sheet_count: "",
+            paper: "A4",
+            page_width: SCHEMATIC_PAGE_WIDTH,
+            page_height: SCHEMATIC_PAGE_HEIGHT,
+        }
+    }
 }
 
 pub(crate) fn point(transform: &SchematicTransform, origin: Pos2, x: f64, y: f64) -> Pos2 {
@@ -97,17 +120,14 @@ pub(crate) fn draw_worksheet(
     color: Color32,
 ) {
     let stroke = Stroke::new(mm(transform, FRAME_LINE_MM).max(0.6), color);
-    let right = SCHEMATIC_PAGE_WIDTH - FRAME_MARGIN_MM;
-    let bottom = SCHEMATIC_PAGE_HEIGHT - FRAME_MARGIN_MM;
+    let page_width = info.page_width;
+    let page_height = info.page_height;
+    let right = page_width - FRAME_MARGIN_MM;
+    let bottom = page_height - FRAME_MARGIN_MM;
 
     for inset in [FRAME_MARGIN_MM, FRAME_MARGIN_MM + FRAME_REPEAT_MM] {
         painter.rect_stroke(
-            rect(
-                transform,
-                origin,
-                [inset, inset],
-                [SCHEMATIC_PAGE_WIDTH - inset, SCHEMATIC_PAGE_HEIGHT - inset],
-            ),
+            rect(transform, origin, [inset, inset], [page_width - inset, page_height - inset]),
             0.0,
             stroke,
             egui::StrokeKind::Inside,
@@ -215,12 +235,17 @@ fn draw_title_block(
     text(87.0, 6.9, format!("Date: {}", info.date), RichText::new(""));
     text(109.0, 4.1, "KaiCad 0.1".to_string(), RichText::new(""));
     text(24.0, 6.9, format!("Rev: {}", info.revision), RichText::new("").strong());
-    text(109.0, 6.9, "Size: A4".to_string(), RichText::new(""));
+    text(109.0, 6.9, format!("Size: {}", info.paper), RichText::new(""));
     text(24.0, 4.1, format!("Id: {}/{}", info.sheet, info.sheet_count), RichText::new(""));
     text(109.0, 10.7, format!("Title: {}", info.title), RichText::new("").strong().italics());
     text(109.0, 14.3, format!("File: {}", info.file_name), RichText::new(""));
     text(109.0, 17.0, format!("Sheet: {}", info.sheet_path), RichText::new(""));
     text(109.0, 20.0, info.company.to_string(), RichText::new("").strong());
+    for (index, comment) in info.comments.iter().take(4).enumerate() {
+        if !comment.is_empty() {
+            text(109.0, 22.4 + index as f64 * 1.8, comment.clone(), RichText::new(""));
+        }
+    }
 }
 
 #[cfg(test)]

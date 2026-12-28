@@ -413,10 +413,13 @@ fn remap_reused_instance(
     for graphic in &mut child_root.graphics {
         match graphic {
             core::sheet::SheetGraphic::Polyline { id, .. }
+            | core::sheet::SheetGraphic::Bezier { id, .. }
             | core::sheet::SheetGraphic::Rectangle { id, .. }
             | core::sheet::SheetGraphic::Circle { id, .. }
             | core::sheet::SheetGraphic::Arc { id, .. }
-            | core::sheet::SheetGraphic::Text { id, .. } => {
+            | core::sheet::SheetGraphic::Text { id, .. }
+            | core::sheet::SheetGraphic::TextBox { id, .. }
+            | core::sheet::SheetGraphic::Image { id, .. } => {
                 *id = instance_uuid(instance_id, "graphic", *id);
             }
         }
