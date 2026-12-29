@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use core::Point;
 use uuid::Uuid;
 
-use crate::board::{IslandRemoval, ZoneFill, polygon_contains, polygon_distance_to_point};
+use crate::board::{
+    EdgeGrid, IslandRemoval, ZoneFill, polygon_contains, polygon_distance_to_point,
+};
 use crate::{BoardZone, PadCopper, PcbDesign, sample_arc};
 
 /// Default pour grid pitch in millimetres.
@@ -382,12 +384,13 @@ fn point_anchor(center: Point, threshold: f64) -> Option<Anchor> {
 
 struct CellContext<'a> {
     polygons: &'a [(&'a [Point], Bounds4)],
-    outline: Option<(&'a [(Point, Point)], Bounds4)>,
+    outline: Option<(&'a EdgeGrid, Bounds4)>,
     keepouts: &'a [Obstacle],
     obstacles: &'a [Obstacle],
     thermals: &'a [Thermal],
     half: f64,
     half_diagonal: f64,
+    edge_clearance: f64,
 }
 
 fn cell_is_free(context: &CellContext<'_>, x: f64, y: f64) -> bool {
@@ -406,11 +409,22 @@ fn cell_is_free(context: &CellContext<'_>, x: f64, y: f64) -> bool {
     if !inside_zone(center) || !corners.iter().all(|corner| inside_zone(*corner)) {
         return false;
     }
-    if let Some((edges, bounds)) = context.outline {
+    if let Some((grid, bounds)) = context.outline {
         if !bounds.contains(x, y, 0.0) {
             return false;
         }
-        if !outline_active_contains(edges, &center, &corners) {
+        if !outline_active_contains(grid.edges(), &center, &corners) {
+            return false;
+        }
+        if context.edge_clearance > 0.0
+            && grid.min_distance_to_rect(
+                corners[0].x,
+                corners[0].y,
+                corners[2].x,
+                corners[2].y,
+                context.edge_clearance,
+            ) < context.edge_clearance - 1e-9
+        {
             return false;
         }
     }
@@ -573,14 +587,10 @@ fn pour_layer(
         .iter()
         .filter_map(|polygon| Bounds4::from_points(polygon).map(|bounds| (*polygon, bounds)))
         .collect();
-    let outline_edges: Option<(Vec<(Point, Point)>, Bounds4)> = if outline_active {
+    let outline_edges: Option<(EdgeGrid, Bounds4)> = if outline_active {
         let bounds = Bounds4::from_points(outline).expect("outline finiteness checked above");
-        let edges = outline
-            .iter()
-            .enumerate()
-            .map(|(index, start)| (*start, outline[(index + 1) % outline.len()]))
-            .collect();
-        Some((edges, bounds))
+        let grid = EdgeGrid::new(outline).expect("outline finiteness checked above");
+        Some((grid, bounds))
     } else {
         None
     };
@@ -779,14 +789,20 @@ fn pour_layer(
         Some(mark_anchor_mask(&anchors, origin_x, origin_y, columns, rows, pitch))
     };
 
+    let edge_clearance = design
+        .rules
+        .min_copper_edge_clearance
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(0.0);
     let context = CellContext {
         polygons: &polygon_shapes,
-        outline: outline_edges.as_ref().map(|(edges, bounds)| (edges.as_slice(), *bounds)),
+        outline: outline_edges.as_ref().map(|(grid, bounds)| (grid, *bounds)),
         keepouts: &keepouts,
         obstacles: &obstacles,
         thermals: &thermals,
         half,
         half_diagonal,
+        edge_clearance,
     };
     let mut free = vec![false; columns.saturating_mul(rows)];
     for row in 0..rows {
@@ -941,6 +957,45 @@ mod tests {
             report.violations
         );
         assert!(report.is_valid(), "{:?}", report.violations);
+    }
+
+    #[test]
+    fn pour_keeps_copper_edge_clearance() {
+        let mut design = board();
+        design.rules.min_copper_edge_clearance = Some(0.5);
+        let gnd = design.create_net("GND").expect("net");
+        design.zones.push(BoardZone {
+            id: Uuid::from_u128(30),
+            net_id: Some(gnd),
+            layers: vec![0],
+            polygons: vec![vec![
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 0.0),
+                Point::new(20.0, 20.0),
+                Point::new(0.0, 20.0),
+            ]],
+            ..BoardZone::default()
+        });
+
+        fill_zones(&mut design, PourConfig { pitch: 0.25 }).expect("pour");
+        let fills = &design.zones[0].fills;
+        assert!(!fills.is_empty());
+        for fill in fills {
+            for point in &fill.points {
+                let edge_distance = point.x.min(20.0 - point.x).min(point.y).min(20.0 - point.y);
+                assert!(
+                    edge_distance >= 0.5 - 1e-9,
+                    "fill point {point:?} is {edge_distance} mm from the edge"
+                );
+            }
+        }
+        let report = run_drc(&design, &design.rules);
+        assert_eq!(
+            report.violations.iter().filter(|v| v.rule_id == "copper-edge-clearance").count(),
+            0,
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]

@@ -14,11 +14,12 @@ use std::path::Path;
 
 use core::component::{
     Component, ComponentMirror, ComponentPin, ComponentPlacement, ComponentProperty,
-    ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE,
+    ComponentPropertyPlacement, DEFAULT_PROPERTY_FONT_SIZE, SymbolInstanceReference,
 };
 use core::sheet::{
     Bus, BusAlias, BusEntry, BusPoint, DirectiveField, DirectiveLabel, Junction, Label,
-    LabelPosition, LabelType, NoConnect, RuleArea, Sheet, SheetGraphic, SheetPin, Wire, WirePoint,
+    LabelPosition, LabelType, NoConnect, RuleArea, Sheet, SheetGraphic, SheetInstancePage,
+    SheetPin, Wire, WirePoint,
 };
 use core::{Point, PreservedNode, SourceDocument, Symbol};
 use uuid::Uuid;
@@ -260,9 +261,10 @@ pub fn parse_schematic(input: &str) -> Result<SchematicImport, ParseError> {
                 root_sheet.directive_labels.push(parse_directive_label(item)?);
             }
             Some("rule_area") => root_sheet.rule_areas.push(parse_rule_area(item)?),
+            Some("group") => root_sheet.groups.push(parse_sheet_group(item)?),
             Some(
                 head @ ("polyline" | "bezier" | "rectangle" | "circle" | "arc" | "text"
-                | "text_box" | "image"),
+                | "text_box" | "image" | "table"),
             ) => {
                 root_sheet.graphics.push(parse_sheet_graphic(item, head)?);
             }
@@ -378,7 +380,10 @@ pub fn write_schematic(data: &core::project::SchematicData) -> Result<String, Pa
         write_component(&mut output, component)?;
     }
     for sheet in data.sheets.iter().filter(|sheet| sheet.parent == Some(root.id)) {
-        write_sheet(&mut output, sheet);
+        write_sheet(&mut output, sheet, data);
+    }
+    for group in &root.groups {
+        write_sheet_group(&mut output, group);
     }
 
     for head in ["sheet_instances", "symbol_instances", "embedded_fonts"] {
@@ -441,20 +446,139 @@ pub fn save_schematic_hierarchy(
     let path = path.as_ref();
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     save_schematic(&sheet_document(data, None), path)?;
-    let mut written = BTreeSet::new();
+    let mut groups: Vec<(String, Vec<&Sheet>)> = Vec::new();
     for sheet in data.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
         if sheet.file_name.is_empty() {
             continue;
         }
-        let child_path = base.join(&sheet.file_name);
-        if !written.insert(child_path.clone()) {
-            continue;
+        match groups.iter_mut().find(|(file_name, _)| *file_name == sheet.file_name) {
+            Some((_, sheets)) => sheets.push(sheet),
+            None => groups.push((sheet.file_name.clone(), vec![sheet])),
         }
-        let mut document = sheet_document(data, Some(sheet.id));
+    }
+    for (file_name, instances) in groups {
+        let child_path = base.join(&file_name);
+        let mut document = sheet_document(data, Some(instances[0].id));
         document.sheets[0].parent = None;
+        merge_shared_instance_tables(data, &mut document, &instances);
         save_schematic(&document, &child_path)?;
     }
     Ok(())
+}
+
+/// Merge per-instance reference and page tables from every sheet using one file.
+///
+/// `document` is the file-local document built from `instances[0]`. The shared
+/// child file is written once, so every instance contributes its path record.
+pub(crate) fn merge_shared_instance_tables(
+    data: &core::project::SchematicData,
+    document: &mut core::project::SchematicData,
+    instances: &[&Sheet],
+) {
+    if instances.is_empty() {
+        return;
+    }
+    let orders: Vec<Vec<&Component>> = instances
+        .iter()
+        .map(|sheet| {
+            data.components
+                .iter()
+                .filter(|component| sheet.components.contains(&component.id))
+                .collect()
+        })
+        .collect();
+    let paths: Vec<Option<String>> =
+        instances.iter().map(|sheet| data.sheet_instance_path(sheet.id)).collect();
+    for (index, component) in document.components.iter_mut().enumerate() {
+        let Some(first) = orders[0].get(index) else {
+            continue;
+        };
+        if first.id != component.id {
+            continue;
+        }
+        let mut table = component.instance_references.clone();
+        for (slot, components) in orders.iter().enumerate() {
+            let Some(source) = components.get(index) else {
+                continue;
+            };
+            let Some(path) = paths[slot].as_ref() else {
+                continue;
+            };
+            if slot > 0
+                && (source.library_id != first.library_id
+                    || source.placement.position != first.placement.position)
+            {
+                continue;
+            }
+            let reference = source.reference_designator.clone();
+            if let Some(entry) = table.iter_mut().find(|entry| entry.path == *path) {
+                entry.reference = reference;
+            } else {
+                let project = table.first().map(|entry| entry.project.clone()).unwrap_or_default();
+                table.push(SymbolInstanceReference {
+                    project,
+                    path: path.clone(),
+                    reference,
+                    unit: Some(source.placement.unit.max(1)),
+                    preserved: Vec::new(),
+                });
+            }
+        }
+        component.instance_references = table;
+    }
+
+    // Direct child sheet symbols in the shared file keep one page record per
+    // parent instance path.
+    if document.sheets.len() <= 1 {
+        return;
+    }
+    let first_parent_path = paths[0].clone();
+    for (child_index, child) in document.sheets.iter_mut().enumerate().skip(1) {
+        if child.instance_pages.is_empty()
+            && let (Some(page), Some(path)) = (child.page_number, first_parent_path.as_ref())
+        {
+            child.instance_pages.push(SheetInstancePage {
+                project: String::new(),
+                path: path.clone(),
+                page,
+                preserved: Vec::new(),
+            });
+        }
+        for other_parent in instances.iter().skip(1) {
+            let other_children: Vec<&Sheet> =
+                data.sheets.iter().filter(|sheet| sheet.parent == Some(other_parent.id)).collect();
+            let Some(other) = other_children.get(child_index - 1) else {
+                continue;
+            };
+            if other.file_name != child.file_name {
+                continue;
+            }
+            let mut entries = other.instance_pages.clone();
+            if let Some(page) = other.page_number
+                && let Some(path) = data.sheet_instance_path(other_parent.id)
+            {
+                if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+                    entry.page = page;
+                } else if entries.is_empty() {
+                    entries.push(SheetInstancePage {
+                        project: String::new(),
+                        path,
+                        page,
+                        preserved: Vec::new(),
+                    });
+                }
+            }
+            for entry in entries {
+                if let Some(existing) =
+                    child.instance_pages.iter_mut().find(|existing| existing.path == entry.path)
+                {
+                    existing.page = entry.page;
+                } else {
+                    child.instance_pages.push(entry);
+                }
+            }
+        }
+    }
 }
 
 /// Build the file-local data for the root or one child sheet.
@@ -822,6 +946,12 @@ impl ProjectFile {
     /// project settings remain untouched in [`ProjectFile::value`].
     pub fn drc_rules(&self) -> pcb::DrcRules {
         let mut rules = pcb::DrcRules::default();
+        // KiCad DRC takes the default netclass clearance as the base copper
+        // gap. The board min_clearance value is a separate lower bound and is
+        // commonly zero, meaning unset.
+        if let Some(clearance) = self.default_netclass_clearance() {
+            rules.clearance = clearance;
+        }
         let Some(value) = self.value.pointer("/board/design_settings/rules") else {
             return rules;
         };
@@ -832,7 +962,7 @@ impl ProjectFile {
                 .filter(|value| value.is_finite() && *value > 0.0)
         };
         if let Some(value) = number("min_clearance") {
-            rules.clearance = value;
+            rules.clearance = rules.clearance.max(value);
         }
         if let Some(value) = number("min_track_width") {
             rules.min_track_width = value;
@@ -840,7 +970,137 @@ impl ProjectFile {
         if let Some(value) = number("min_via_annular_width") {
             rules.min_annular_ring = value;
         }
+        rules.min_copper_edge_clearance = number("min_copper_edge_clearance");
         rules
+    }
+
+    fn default_netclass_clearance(&self) -> Option<f64> {
+        self.value
+            .pointer("/net_settings/classes")
+            .and_then(serde_json::Value::as_array)?
+            .iter()
+            .find(|entry| {
+                entry
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case("Default"))
+            })
+            .and_then(|entry| entry.get("clearance"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite() && *value > 0.0)
+    }
+
+    /// Build board net classes from the project net settings.
+    ///
+    /// Explicit assignments and project patterns are resolved against the
+    /// board's net names. The Default class becomes the board-wide clearance
+    /// in [`ProjectFile::drc_rules`] and is not duplicated here.
+    pub fn net_classes_for(&self, board: &pcb::PcbDesign) -> Vec<pcb::NetClass> {
+        let Some(classes) =
+            self.value.pointer("/net_settings/classes").and_then(serde_json::Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let assignments = self
+            .value
+            .pointer("/net_settings/netclass_assignments")
+            .and_then(serde_json::Value::as_object);
+        let patterns = self
+            .value
+            .pointer("/net_settings/netclass_patterns")
+            .and_then(serde_json::Value::as_array);
+        let positive = |entry: &serde_json::Value, key: &str| {
+            entry
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+        };
+        let mut result = Vec::new();
+        for entry in classes {
+            let Some(name) = entry.get("name").and_then(serde_json::Value::as_str).map(str::trim)
+            else {
+                continue;
+            };
+            if name.is_empty() || name.eq_ignore_ascii_case("Default") {
+                continue;
+            }
+            fn wildcard_matches(pattern: &str, text: &str) -> bool {
+                let pattern = pattern.as_bytes();
+                let text = text.as_bytes();
+                let (mut p, mut t) = (0usize, 0usize);
+                let mut star = None;
+                let mut retry = 0usize;
+                while t < text.len() {
+                    if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
+                        p += 1;
+                        t += 1;
+                    } else if p < pattern.len() && pattern[p] == b'*' {
+                        star = Some(p);
+                        retry = t;
+                        p += 1;
+                    } else if let Some(star) = star {
+                        p = star + 1;
+                        retry += 1;
+                        t = retry;
+                    } else {
+                        return false;
+                    }
+                }
+                while p < pattern.len() && pattern[p] == b'*' {
+                    p += 1;
+                }
+                p == pattern.len()
+            }
+            let mut members = Vec::new();
+            if let Some(assignments) = assignments {
+                for (net, value) in assignments {
+                    let assigned = value.as_str().is_some_and(|class| class.trim() == name)
+                        || value.as_array().is_some_and(|classes| {
+                            classes.iter().any(|class| {
+                                class.as_str().is_some_and(|class| class.trim() == name)
+                            })
+                        });
+                    if assigned && !members.contains(net) {
+                        members.push(net.clone());
+                    }
+                }
+            }
+            if let Some(patterns) = patterns {
+                for pattern in patterns {
+                    if pattern.get("netclass").and_then(serde_json::Value::as_str) != Some(name) {
+                        continue;
+                    }
+                    let Some(pattern) = pattern.get("pattern").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    for net in &board.nets {
+                        if wildcard_matches(pattern, &net.name) && !members.contains(&net.name) {
+                            members.push(net.name.clone());
+                        }
+                    }
+                }
+            }
+            members.sort();
+            members.dedup();
+            result.push(pcb::constraints::NetClass {
+                name: name.to_string(),
+                members,
+                clearance: positive(entry, "clearance"),
+                track_width: positive(entry, "track_width"),
+                via_diameter: positive(entry, "via_diameter"),
+                via_drill: positive(entry, "via_drill"),
+                diff_pair_width: positive(entry, "diff_pair_width"),
+                diff_pair_gap: positive(entry, "diff_pair_gap"),
+            });
+        }
+        result
+    }
+
+    /// Apply project DRC limits and net classes to a loaded board.
+    pub fn apply_to_board(&self, board: &mut pcb::PcbDesign) {
+        board.rules = self.drc_rules();
+        board.net_classes = self.net_classes_for(board);
     }
 
     /// Net-class names declared in the project's `net_settings.classes` list.
@@ -978,6 +1238,7 @@ fn parse_component(
             format!("kicad-schematic-component|{index}|{lib_id}|{reference}").as_bytes(),
         )
     });
+    let instance_references = parse_component_instance_references(node);
 
     let mut preserved = Vec::new();
     for child in items.iter().skip(1) {
@@ -1001,6 +1262,7 @@ fn parse_component(
         pins,
         property_placements,
         preserved,
+        instance_references,
     })
 }
 
@@ -1496,6 +1758,7 @@ fn parse_sheet_graphic(node: &SExpr, head: &str) -> Result<SheetGraphic, ParseEr
                 preserved: preserved_children(node, &["at", "size", "uuid"]),
             })
         }
+        "table" => parse_sheet_table(node),
         "image" => {
             let (position, rotation) = parse_at(node)?;
             let scale = node
@@ -1524,6 +1787,181 @@ fn parse_sheet_graphic(node: &SExpr, head: &str) -> Result<SheetGraphic, ParseEr
         }
         other => Err(ParseError::Unsupported(format!("unsupported sheet graphic '{other}'"))),
     }
+}
+
+fn parse_table_bool(group: Option<&[SExpr]>, key: &str, default: bool) -> bool {
+    group
+        .and_then(|group| group.iter().find(|item| item.head() == Some(key)))
+        .and_then(SExpr::items)
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .map(|value| matches!(value, "yes" | "true" | "1"))
+        .unwrap_or(default)
+}
+
+fn parse_sheet_table(node: &SExpr) -> Result<SheetGraphic, ParseError> {
+    let child_items = |name: &str| -> Option<&[SExpr]> {
+        node.items()?.iter().find(|item| item.head() == Some(name)).and_then(SExpr::items)
+    };
+    let mut column_widths = Vec::new();
+    if let Some(widths) = node.child("column_widths") {
+        for item in widths.iter().skip(1) {
+            if let Some(value) = item.atom().and_then(|value| value.parse::<f64>().ok())
+                && value.is_finite()
+                && value > 0.0
+            {
+                column_widths.push(value);
+            }
+        }
+    }
+    let mut row_heights = Vec::new();
+    if let Some(heights) = node.child("row_heights") {
+        for item in heights.iter().skip(1) {
+            if let Some(value) = item.atom().and_then(|value| value.parse::<f64>().ok())
+                && value.is_finite()
+                && value > 0.0
+            {
+                row_heights.push(value);
+            }
+        }
+    }
+    if column_widths.is_empty() || row_heights.is_empty() {
+        return Err(ParseError::Unsupported("table has no columns or rows".to_string()));
+    }
+    let mut cells = Vec::new();
+    let mut position = Point::default();
+    if let Some(cells_node) = node.child("cells") {
+        for child in cells_node.iter().skip(1) {
+            if child.head() != Some("table_cell") {
+                continue;
+            }
+            let text = child
+                .items()
+                .and_then(|items| items.get(1))
+                .and_then(SExpr::atom)
+                .unwrap_or_default()
+                .to_string();
+            if cells.is_empty() {
+                let (at, _) = parse_at(child).unwrap_or_default();
+                position = at;
+            }
+            let (col_span, row_span) = match child.child("span") {
+                Some(items) => (
+                    items.get(1).and_then(SExpr::atom).and_then(|v| v.parse().ok()).unwrap_or(1),
+                    items.get(2).and_then(SExpr::atom).and_then(|v| v.parse().ok()).unwrap_or(1),
+                ),
+                None => (1, 1),
+            };
+            let rotation = parse_at(child).map(|(_, rotation)| rotation).unwrap_or(0.0);
+            let font_size = child
+                .child("effects")
+                .and_then(|effects| effects.iter().find(|item| item.head() == Some("font")))
+                .and_then(|font| font.child("size"))
+                .and_then(|size| size.get(1))
+                .and_then(SExpr::atom)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(1.27);
+            cells.push(core::sheet::SheetTableCell {
+                text,
+                col_span,
+                row_span,
+                rotation,
+                font_size,
+            });
+        }
+    }
+    let expected = column_widths.len().saturating_mul(row_heights.len());
+    if cells.is_empty() {
+        return Err(ParseError::Unsupported("table has no cells".to_string()));
+    }
+    cells.resize_with(expected, core::sheet::SheetTableCell::default);
+    let border = child_items("border");
+    let separators = child_items("separators");
+    let stroke_width = |group: Option<&[SExpr]>| -> f64 {
+        group
+            .and_then(|group| group.iter().find(|item| item.head() == Some("stroke")))
+            .and_then(SExpr::items)
+            .and_then(|stroke| stroke.iter().find(|item| item.head() == Some("width")))
+            .and_then(SExpr::items)
+            .and_then(|width| width.get(1))
+            .and_then(SExpr::atom)
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0)
+    };
+    let border_width = stroke_width(border);
+    let separator_width = stroke_width(separators);
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!(
+                "kicad-schematic-table|{}|{}|{}|{}",
+                position.x,
+                position.y,
+                column_widths.len(),
+                row_heights.len()
+            )
+            .as_bytes(),
+        )
+    });
+    Ok(SheetGraphic::Table {
+        id,
+        position,
+        column_widths,
+        row_heights,
+        cells,
+        border_external: parse_table_bool(border, "external", true),
+        border_header: parse_table_bool(border, "header", true),
+        separator_rows: parse_table_bool(separators, "rows", true),
+        separator_cols: parse_table_bool(separators, "cols", true),
+        border_width,
+        separator_width,
+        preserved: preserved_children(
+            node,
+            &["uuid", "cells", "column_widths", "row_heights", "border", "separators"],
+        ),
+    })
+}
+
+fn parse_sheet_group(node: &SExpr) -> Result<core::sheet::SheetGroup, ParseError> {
+    let name = node
+        .items()
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .unwrap_or_default()
+        .to_string();
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("kicad-schematic-group|{name}|{}", node.to_source()).as_bytes(),
+        )
+    });
+    let members = node
+        .child("members")
+        .map(|members| {
+            members
+                .iter()
+                .skip(1)
+                .filter_map(SExpr::atom)
+                .filter_map(|value| Uuid::parse_str(value).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(core::sheet::SheetGroup { id, name, members })
+}
+
+fn write_sheet_group(output: &mut String, group: &core::sheet::SheetGroup) {
+    let _ = write!(
+        output,
+        "  (group {} (uuid {}) (members",
+        quote(&group.name),
+        quote(&group.id.to_string())
+    );
+    for member in &group.members {
+        let _ = write!(output, " {}", quote(&member.to_string()));
+    }
+    output.push_str("))\n");
 }
 
 fn parse_junction(node: &SExpr) -> Result<Junction, ParseError> {
@@ -1572,6 +2010,114 @@ fn parse_label(node: &SExpr, head: &str) -> Result<Label, ParseError> {
     })
 }
 
+/// Sheet-path nodes of an `(instances ...)` list, paired with their project.
+///
+/// Accepts the KiCad `(project "name" (path "..." ...))` shape and a bare
+/// `(path "..." ...)` shape with an empty project name.
+fn instance_path_nodes(instances: &[SExpr]) -> Vec<(String, &SExpr)> {
+    let mut nodes = Vec::new();
+    for child in instances.iter().skip(1) {
+        match child.head() {
+            Some("project") => {
+                let project = child
+                    .items()
+                    .and_then(|items| items.get(1))
+                    .and_then(SExpr::atom)
+                    .unwrap_or_default()
+                    .to_string();
+                for path in child.items().unwrap_or_default().iter().skip(1) {
+                    if path.head() == Some("path") {
+                        nodes.push((project.clone(), path));
+                    }
+                }
+            }
+            Some("path") => nodes.push((String::new(), child)),
+            _ => {}
+        }
+    }
+    nodes
+}
+
+fn instance_path_text(path_node: &SExpr) -> Option<&str> {
+    path_node
+        .items()
+        .and_then(|items| items.get(1))
+        .and_then(SExpr::atom)
+        .filter(|path| !path.is_empty())
+}
+
+fn instance_preserved_children(path_node: &SExpr, typed: &[&str]) -> Vec<PreservedNode> {
+    path_node
+        .items()
+        .unwrap_or_default()
+        .iter()
+        .skip(1)
+        .filter(|child| !child.head().is_some_and(|head| typed.contains(&head)))
+        .filter_map(preserved_node)
+        .collect()
+}
+
+fn parse_component_instance_references(node: &SExpr) -> Vec<SymbolInstanceReference> {
+    let Some(instances) = node.child("instances") else {
+        return Vec::new();
+    };
+    let mut references = Vec::new();
+    for (project, path_node) in instance_path_nodes(instances) {
+        let Some(path) = instance_path_text(path_node) else {
+            continue;
+        };
+        let Some(reference) = path_node
+            .child("reference")
+            .and_then(|items| items.get(1))
+            .and_then(SExpr::atom)
+            .filter(|reference| !reference.is_empty())
+        else {
+            continue;
+        };
+        let unit = path_node
+            .child("unit")
+            .and_then(|items| items.get(1))
+            .and_then(SExpr::atom)
+            .and_then(|value| value.parse::<u32>().ok());
+        references.push(SymbolInstanceReference {
+            project,
+            path: path.to_string(),
+            reference: reference.to_string(),
+            unit,
+            preserved: instance_preserved_children(path_node, &["reference", "unit"]),
+        });
+    }
+    references
+}
+
+fn parse_sheet_instance_pages(node: &SExpr) -> Vec<SheetInstancePage> {
+    let Some(instances) = node.child("instances") else {
+        return Vec::new();
+    };
+    let mut pages = Vec::new();
+    for (project, path_node) in instance_path_nodes(instances) {
+        let Some(path) = instance_path_text(path_node) else {
+            continue;
+        };
+        let Some(page) = path_node
+            .child("page")
+            .and_then(|items| items.get(1))
+            .and_then(SExpr::atom)
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|page| *page > 0)
+        else {
+            continue;
+        };
+        pages.push(SheetInstancePage {
+            project,
+            path: path.to_string(),
+            page,
+            preserved: instance_preserved_children(path_node, &["page"]),
+        });
+    }
+    pages
+}
+
 fn parse_sheet(node: &SExpr, parent: Uuid) -> Result<Sheet, ParseError> {
     let (position, _) = parse_at(node)?;
     let size = node
@@ -1606,6 +2152,8 @@ fn parse_sheet(node: &SExpr, parent: Uuid) -> Result<Sheet, ParseError> {
             format!("kicad-schematic-sheet|{}|{}|{}", position.x, position.y, file_name).as_bytes(),
         )
     });
+    let instance_pages = parse_sheet_instance_pages(node);
+    let page_number = instance_pages.first().map(|entry| entry.page);
     let mut pins = Vec::new();
     for child in node.items().unwrap_or_default().iter().skip(1) {
         if child.head() != Some("pin") {
@@ -1648,7 +2196,9 @@ fn parse_sheet(node: &SExpr, parent: Uuid) -> Result<Sheet, ParseError> {
         position,
         size,
         pins,
-        preserved: preserved_children(node, &["at", "size", "uuid"]),
+        page_number,
+        instance_pages,
+        preserved: preserved_children(node, &["at", "size", "uuid", "instances"]),
         ..Sheet::default()
     })
 }
@@ -1698,12 +2248,18 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
                     &mut property_occurrences,
                 )?;
             }
-            "instances" => write_rewritten_reference_node(
-                output,
-                &node.source,
-                &component.reference_designator,
-                4,
-            )?,
+            "instances" => {
+                if component.instance_references.is_empty() {
+                    write_rewritten_reference_node(
+                        output,
+                        &node.source,
+                        &component.reference_designator,
+                        4,
+                    )?;
+                } else {
+                    write_rewritten_instance_node(output, &node.source, component, 4)?;
+                }
+            }
             _ => write_node(output, &node.source, 4),
         }
     }
@@ -1720,6 +2276,14 @@ fn write_component(output: &mut String, component: &Component) -> Result<(), Par
             output,
             "    (property \"Reference\" {} (at 0 0 0) (effects (font (size 1.27 1.27))))",
             quote(&component.reference_designator)
+        );
+    }
+    if !has_head(&component.preserved, "instances") && !component.instance_references.is_empty() {
+        write_instances_block(
+            output,
+            &component.instance_references,
+            component.placement.unit.max(1),
+            4,
         );
     }
     let _ = writeln!(output, "    (uuid {})", quote(&component.id.to_string()));
@@ -1932,6 +2496,81 @@ fn write_rewritten_reference_node(
     rewrite_reference_lists(&mut expression, reference);
     write_node(output, &expression.to_source(), indent);
     Ok(())
+}
+
+/// Rewrite every `(path ... (reference ...))` record from the instance table.
+///
+/// Paths without a table entry keep the component reference. This keeps the
+/// preserved `(instances ...)` formatting and unknown children intact.
+fn rewrite_instance_references(expression: &mut SExpr, component: &Component) {
+    if let SExpr::List(items) = expression {
+        if items.first().and_then(SExpr::atom) == Some("path") {
+            let path = items.get(1).and_then(SExpr::atom).unwrap_or_default().to_string();
+            // A single-path table mirrors the symbol Reference. Only a shared
+            // file with several instances keeps per-path references.
+            let reference = if component.instance_references.len() <= 1 {
+                component.reference_designator.clone()
+            } else {
+                component
+                    .instance_reference(&path)
+                    .unwrap_or(component.reference_designator.as_str())
+                    .to_string()
+            };
+            rewrite_reference_lists(expression, &reference);
+            return;
+        }
+        for item in items {
+            rewrite_instance_references(item, component);
+        }
+    }
+}
+
+fn write_rewritten_instance_node(
+    output: &mut String,
+    source: &str,
+    component: &Component,
+    indent: usize,
+) -> Result<(), ParseError> {
+    let mut expression = parse_document(source)?;
+    rewrite_instance_references(&mut expression, component);
+    write_node(output, &expression.to_source(), indent);
+    Ok(())
+}
+
+fn write_instances_block(
+    output: &mut String,
+    entries: &[SymbolInstanceReference],
+    fallback_unit: u32,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let mut projects: Vec<(&str, Vec<&SymbolInstanceReference>)> = Vec::new();
+    for entry in entries {
+        match projects.iter_mut().find(|(project, _)| *project == entry.project) {
+            Some((_, list)) => list.push(entry),
+            None => projects.push((entry.project.as_str(), vec![entry])),
+        }
+    }
+    let _ = writeln!(output, "{pad}(instances");
+    for (project, list) in projects {
+        let _ = writeln!(output, "{pad}  (project {}", quote(project));
+        for entry in list {
+            let unit = entry.unit.unwrap_or(fallback_unit);
+            let mut line = format!(
+                "{pad}    (path {} (reference {}) (unit {}",
+                quote(&entry.path),
+                quote(&entry.reference),
+                unit
+            );
+            for node in &entry.preserved {
+                let _ = write!(line, " {}", node.source);
+            }
+            line.push_str("))");
+            let _ = writeln!(output, "{line}");
+        }
+        let _ = writeln!(output, "{pad}  )");
+    }
+    let _ = writeln!(output, "{pad})");
 }
 
 fn write_symbol_instances_node(
@@ -2293,6 +2932,105 @@ fn write_sheet_graphic(output: &mut String, graphic: &SheetGraphic) {
             let _ = write!(output, " (uuid {})", quote(&id.to_string()));
             output.push_str(")\n");
         }
+        SheetGraphic::Table {
+            position,
+            column_widths,
+            row_heights,
+            cells,
+            border_external,
+            border_header,
+            separator_rows,
+            separator_cols,
+            border_width,
+            separator_width,
+            preserved,
+            ..
+        } => {
+            let _ = writeln!(output, "  (table");
+            let _ = writeln!(output, "    (column_count {})", column_widths.len());
+            let yes_no = |value: bool| if value { "yes" } else { "no" };
+            let _ = writeln!(output, "    (border");
+            let _ = writeln!(output, "      (external {})", yes_no(*border_external));
+            let _ = writeln!(output, "      (header {})", yes_no(*border_header));
+            let _ =
+                writeln!(output, "      (stroke (width {}) (type default))", number(*border_width));
+            output.push_str("    )\n");
+            let _ = writeln!(output, "    (separators");
+            let _ = writeln!(output, "      (rows {})", yes_no(*separator_rows));
+            let _ = writeln!(output, "      (cols {})", yes_no(*separator_cols));
+            let _ = writeln!(
+                output,
+                "      (stroke (width {}) (type default))",
+                number(*separator_width)
+            );
+            output.push_str("    )\n");
+            let _ = write!(output, "    (column_widths");
+            for width in column_widths {
+                let _ = write!(output, " {}", number(*width));
+            }
+            output.push_str(")\n");
+            let _ = write!(output, "    (row_heights");
+            for height in row_heights {
+                let _ = write!(output, " {}", number(*height));
+            }
+            output.push_str(")\n");
+            let id = graphic.id();
+            let _ = writeln!(output, "    (uuid {})", quote(&id.to_string()));
+            for node in preserved {
+                if !matches!(
+                    node.head.as_str(),
+                    "column_count"
+                        | "border"
+                        | "separators"
+                        | "column_widths"
+                        | "row_heights"
+                        | "uuid"
+                        | "cells"
+                ) {
+                    output.push_str("    ");
+                    output.push_str(&node.source);
+                    output.push('\n');
+                }
+            }
+            output.push_str("    (cells\n");
+            let columns = column_widths.len().max(1);
+            for row in 0..row_heights.len() {
+                let top: f64 = row_heights.iter().take(row).sum();
+                for column in 0..columns {
+                    let index = row * columns + column;
+                    let Some(cell) = cells.get(index) else { continue };
+                    let left: f64 = column_widths.iter().take(column).sum();
+                    let span_cols = cell.col_span.max(1) as usize;
+                    let span_rows = cell.row_span.max(1) as usize;
+                    let width: f64 = column_widths.iter().skip(column).take(span_cols).sum();
+                    let height: f64 = row_heights.iter().skip(row).take(span_rows).sum();
+                    let cell_id =
+                        Uuid::new_v5(&id, format!("kaicad-table-cell|{row}|{column}").as_bytes());
+                    let _ = writeln!(output, "      (table_cell {}", quote(&cell.text));
+                    let _ = writeln!(output, "        (exclude_from_sim no)");
+                    let _ = writeln!(
+                        output,
+                        "        (at {} {} {})",
+                        number(position.x + left),
+                        number(position.y + top),
+                        number(cell.rotation)
+                    );
+                    let _ = writeln!(output, "        (size {} {})", number(width), number(height));
+                    output.push_str("        (margins 0.9525 0.9525 0.9525 0.9525)\n");
+                    let _ = writeln!(output, "        (span {} {})", cell.col_span, cell.row_span);
+                    output.push_str("        (fill (type none))\n");
+                    let _ = writeln!(
+                        output,
+                        "        (effects (font (size {0} {0})) (justify left top))",
+                        number(cell.font_size)
+                    );
+                    let _ = writeln!(output, "        (uuid {})", quote(&cell_id.to_string()));
+                    output.push_str("      )\n");
+                }
+            }
+            output.push_str("    )\n");
+            output.push_str("  )\n");
+        }
         SheetGraphic::Image { position, scale, rotation, data, preserved, .. } => {
             let _ = write!(output, "  (image (at {} {}", number(position.x), number(position.y));
             if *rotation != 0.0 {
@@ -2385,7 +3123,71 @@ fn pin_type_keyword(pin_type: core::PinType) -> &'static str {
     }
 }
 
-fn write_sheet(output: &mut String, sheet: &Sheet) {
+/// Write the `(instances ...)` block of one sheet symbol.
+///
+/// The page table from the source wins. A sheet with only `page_number` keeps
+/// the single-parent KiCad shape with its computed parent path.
+fn write_sheet_instance_pages(
+    output: &mut String,
+    sheet: &Sheet,
+    data: &core::project::SchematicData,
+) {
+    let entries: Vec<SheetInstancePage> = if !sheet.instance_pages.is_empty() {
+        sheet.instance_pages.clone()
+    } else if let Some(page) = sheet.page_number {
+        let path = data.sheet_parent_instance_path(sheet.id).unwrap_or_else(|| "/".to_string());
+        vec![SheetInstancePage { project: String::new(), path, page, preserved: Vec::new() }]
+    } else {
+        Vec::new()
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let mut projects: Vec<(&str, Vec<&SheetInstancePage>)> = Vec::new();
+    for entry in &entries {
+        match projects.iter_mut().find(|(project, _)| *project == entry.project) {
+            Some((_, list)) => list.push(entry),
+            None => projects.push((entry.project.as_str(), vec![entry])),
+        }
+    }
+    if projects.len() == 1 && projects[0].1.len() == 1 {
+        let (project, list) = &projects[0];
+        let entry = list[0];
+        let mut line = format!(
+            "    (instances (project {} (path {} (page {})",
+            quote(project),
+            quote(&entry.path),
+            quote(&entry.page.to_string())
+        );
+        for node in &entry.preserved {
+            let _ = write!(line, " {}", node.source);
+        }
+        line.push_str("))) ");
+        line.pop();
+        let _ = writeln!(output, "{line}");
+        return;
+    }
+    let _ = writeln!(output, "    (instances");
+    for (project, list) in projects {
+        let _ = writeln!(output, "      (project {}", quote(project));
+        for entry in list {
+            let mut line = format!(
+                "        (path {} (page {})",
+                quote(&entry.path),
+                quote(&entry.page.to_string())
+            );
+            for node in &entry.preserved {
+                let _ = write!(line, " {}", node.source);
+            }
+            line.push(')');
+            let _ = writeln!(output, "{line}");
+        }
+        let _ = writeln!(output, "      )");
+    }
+    let _ = writeln!(output, "    )");
+}
+
+fn write_sheet(output: &mut String, sheet: &Sheet, data: &core::project::SchematicData) {
     let _ = writeln!(
         output,
         "  (sheet (at {} {}) (size {} {})",
@@ -2504,6 +3306,7 @@ fn write_sheet(output: &mut String, sheet: &Sheet) {
             quote(&pin.id.to_string())
         );
     }
+    write_sheet_instance_pages(output, sheet, data);
     let _ = writeln!(output, "    (uuid {})", quote(&sheet.id.to_string()));
     output.push_str("  )\n");
 }
@@ -2572,8 +3375,19 @@ fn merge_sheet_pin_source(expression: &mut SExpr, pin: &SheetPin) {
 }
 
 fn write_sheet_instances(output: &mut String, data: &core::project::SchematicData) {
-    output.push_str("  (sheet_instances\n    (path \"/\" (page \"1\"))\n");
+    let root_page = data
+        .sheets
+        .iter()
+        .find(|sheet| sheet.parent.is_none())
+        .and_then(|sheet| sheet.page_number)
+        .unwrap_or(1);
+    let _ = writeln!(
+        output,
+        "  (sheet_instances\n    (path \"/\" (page {}))",
+        quote(&root_page.to_string())
+    );
     for (page, sheet) in (2..).zip(data.sheets.iter().filter(|sheet| sheet.parent.is_some())) {
+        let page = sheet.page_number.unwrap_or(page);
         let _ = writeln!(
             output,
             "    (path {} (page {}))",
@@ -3148,6 +3962,51 @@ mod tests {
     }
 
     #[test]
+    fn project_clearance_uses_default_netclass_and_netclass_assignments() {
+        let project = ProjectFile::parse(
+            r#"{
+              "board": {"design_settings": {"rules": {"min_clearance": 0.0, "min_copper_edge_clearance": 0.5}}},
+              "net_settings": {
+                "classes": [
+                  {"name":"Default","clearance":0.1,"track_width":0.2},
+                  {"name":"Power","clearance":0.4,"track_width":0.5}
+                ],
+                "netclass_assignments": {"VIN": ["Power"], "GND": []},
+                "netclass_patterns": [{"pattern":"+3V3*","netclass":"Power"}]
+              }
+            }"#,
+        )
+        .expect("project parses");
+        let rules = project.drc_rules();
+        assert!((rules.clearance - 0.1).abs() < 1e-12, "clearance was {}", rules.clearance);
+        assert_eq!(rules.min_copper_edge_clearance, Some(0.5));
+
+        let mut board = pcb::PcbDesign {
+            nets: vec![
+                pcb::PcbNet { id: uuid::Uuid::from_u128(1), name: "VIN".into() },
+                pcb::PcbNet { id: uuid::Uuid::from_u128(2), name: "GND".into() },
+                pcb::PcbNet { id: uuid::Uuid::from_u128(3), name: "+3V3_A".into() },
+            ],
+            ..pcb::PcbDesign::default()
+        };
+        let classes = project.net_classes_for(&board);
+        board.net_classes = classes;
+        let power =
+            board.net_classes.iter().find(|class| class.name == "Power").expect("Power class");
+        assert_eq!(power.members, vec!["+3V3_A".to_string(), "VIN".to_string()]);
+        assert_eq!(power.clearance, Some(0.4));
+        assert!(board.net_classes.iter().all(|class| class.name != "Default"));
+        assert_eq!(
+            board.effective_clearance(&rules, Some(uuid::Uuid::from_u128(1)), None, Some(0)),
+            0.4
+        );
+        assert_eq!(
+            board.effective_clearance(&rules, Some(uuid::Uuid::from_u128(2)), None, Some(0)),
+            0.1
+        );
+    }
+
+    #[test]
     fn file_helpers_create_parent_directories() {
         let imported = parse_schematic(FIXTURE).expect("fixture parses");
         let directory =
@@ -3256,5 +4115,197 @@ mod tests {
         assert_eq!(sheet.pins[0].font_size, 2.0);
         assert!(sheet.pins[0].justify_left);
         assert!(!sheet.pins[0].justify_right);
+    }
+
+    #[test]
+    fn tables_round_trip_with_cells_spans_and_borders() {
+        let fixture = r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000301")
+  (lib_symbols)
+  (table
+    (column_count 2)
+    (border (external yes) (header yes) (stroke (width 0.1) (type default)))
+    (separators (rows no) (cols yes) (stroke (width 0.1524) (type dash)))
+    (column_widths 20.32 30.48)
+    (row_heights 5.08 7.62)
+    (uuid "00000000-0000-0000-0000-000000000302")
+    (cells
+      (table_cell "Merged" (at 10 20 0) (size 50.8 5.08) (span 2 1) (effects (font (size 1.5 1.5))) (uuid "00000000-0000-0000-0000-000000000303"))
+      (table_cell "" (at 40.64 20 0) (size 20.32 5.08) (span 0 0) (uuid "00000000-0000-0000-0000-000000000304"))
+      (table_cell "R1" (at 10 25.08 0) (size 20.32 7.62) (span 1 1) (uuid "00000000-0000-0000-0000-000000000305"))
+      (table_cell "10k" (at 30.32 25.08 0) (size 30.48 7.62) (span 1 1) (uuid "00000000-0000-0000-0000-000000000306"))
+    )
+  )
+  (sheet_instances (path "/" (page "1")))
+)"#;
+        let imported = parse_schematic(fixture).expect("table fixture parses");
+        let sheet = &imported.data.sheets[0];
+        let core::sheet::SheetGraphic::Table {
+            id,
+            position,
+            column_widths,
+            row_heights,
+            cells,
+            border_external,
+            border_header,
+            separator_rows,
+            separator_cols,
+            border_width,
+            separator_width,
+            ..
+        } = &sheet.graphics[0]
+        else {
+            panic!("expected a table");
+        };
+        assert_eq!(id.to_string(), "00000000-0000-0000-0000-000000000302");
+        assert_eq!(*position, core::Point::new(10.0, 20.0));
+        assert_eq!(*column_widths, vec![20.32, 30.48]);
+        assert_eq!(*row_heights, vec![5.08, 7.62]);
+        assert_eq!(cells.len(), 4);
+        assert_eq!(cells[0].text, "Merged");
+        assert_eq!(cells[0].col_span, 2);
+        assert_eq!(cells[1].row_span, 0);
+        assert_eq!(cells[0].font_size, 1.5);
+        assert!(*border_external && *border_header);
+        assert!(!*separator_rows && *separator_cols);
+        assert_eq!(*border_width, 0.1);
+        assert_eq!(*separator_width, 0.1524);
+
+        let exported = write_schematic(&imported.data).expect("table writes");
+        assert!(exported.contains("(table\n    (column_count 2)"));
+        assert!(exported.contains("(separators\n      (rows no)\n      (cols yes)"));
+        assert!(exported.contains("(column_widths 20.32 30.48)"));
+        assert!(exported.contains("(table_cell \"Merged\""));
+        assert!(exported.contains("(span 2 1)"));
+        let reopened = parse_schematic(&exported).expect("exported table parses");
+        let core::sheet::SheetGraphic::Table { cells: reopened_cells, .. } =
+            &reopened.data.sheets[0].graphics[0]
+        else {
+            panic!("expected a table after reopen");
+        };
+        assert_eq!(reopened_cells[0].text, "Merged");
+        assert_eq!(reopened_cells[3].text, "10k");
+        assert_eq!(reopened_cells[0].font_size, 1.5);
+    }
+
+    #[test]
+    fn symbol_instance_reference_table_round_trips() {
+        let fixture = r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000301")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (symbol (lib_id "Device:R") (at 5 5 0) (unit 1)
+    (property "Reference" "R101" (at 5 5 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "1k" (at 5 5 0))
+    (instances (project "demo"
+      (path "/00000000-0000-0000-0000-000000000301/00000000-0000-0000-0000-000000000302" (reference "R101") (unit 1))
+      (path "/00000000-0000-0000-0000-000000000301/00000000-0000-0000-0000-000000000303" (reference "R201") (unit 1) (variant "alt"))))
+    (uuid "00000000-0000-0000-0000-000000000304"))
+)"#;
+        let imported = parse_schematic(fixture).expect("instance fixture parses");
+        let component = &imported.data.components[0];
+        assert_eq!(component.reference_designator, "R101");
+        assert_eq!(component.instance_references.len(), 2);
+        assert_eq!(
+            component.instance_references[0].path,
+            "/00000000-0000-0000-0000-000000000301/00000000-0000-0000-0000-000000000302"
+        );
+        assert_eq!(component.instance_references[0].reference, "R101");
+        assert_eq!(component.instance_references[0].project, "demo");
+        assert_eq!(component.instance_references[0].unit, Some(1));
+        assert_eq!(component.instance_references[1].reference, "R201");
+        assert_eq!(component.instance_references[1].preserved.len(), 1);
+        let exported = write_schematic(&imported.data).expect("instance fixture writes");
+        assert!(exported.contains("(reference \"R201\")"), "{exported}");
+        assert!(exported.contains("(variant \"alt\")"), "{exported}");
+        let reopened = parse_schematic(&exported).expect("instance export parses");
+        assert_eq!(reopened.data.components[0].instance_references, component.instance_references);
+    }
+
+    #[test]
+    fn sheet_instance_page_table_round_trips() {
+        let fixture = r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000601")
+  (lib_symbols)
+  (sheet (at 100 100) (size 20 10)
+    (property "Sheetname" "Sub" (at 100 99 0))
+    (property "Sheetfile" "sub.kicad_sch" (at 100 110 0))
+    (instances (project "demo" (path "/00000000-0000-0000-0000-000000000601" (page "2"))))
+    (uuid "00000000-0000-0000-0000-000000000602"))
+  (sheet (at 140 100) (size 20 10)
+    (property "Sheetname" "Sub2" (at 140 99 0))
+    (property "Sheetfile" "sub.kicad_sch" (at 140 110 0))
+    (instances (project "demo"
+      (path "/00000000-0000-0000-0000-000000000601/00000000-0000-0000-0000-000000000603" (page "4"))
+      (path "/00000000-0000-0000-0000-000000000601/00000000-0000-0000-0000-000000000604" (page "5"))))
+    (uuid "00000000-0000-0000-0000-000000000605"))
+)"#;
+        let imported = parse_schematic(fixture).expect("page table parses");
+        let sheet = &imported.data.sheets[2];
+        assert_eq!(sheet.page_number, Some(4));
+        assert_eq!(sheet.instance_pages.len(), 2);
+        assert_eq!(sheet.instance_pages[1].page, 5);
+        let exported = write_schematic(&imported.data).expect("page table writes");
+        assert!(
+            exported.contains(
+                "(path \"/00000000-0000-0000-0000-000000000601/00000000-0000-0000-0000-000000000603\" (page \"4\"))"
+            ),
+            "{exported}"
+        );
+        assert!(
+            exported.contains(
+                "(path \"/00000000-0000-0000-0000-000000000601/00000000-0000-0000-0000-000000000604\" (page \"5\"))"
+            ),
+            "{exported}"
+        );
+        assert!(
+            exported.contains(
+                "(instances (project \"demo\" (path \"/00000000-0000-0000-0000-000000000601\" (page \"2\"))))"
+            ),
+            "{exported}"
+        );
+        let reopened = parse_schematic(&exported).expect("page table export parses");
+        assert_eq!(reopened.data.sheets[2].instance_pages, sheet.instance_pages);
+    }
+
+    #[test]
+    fn child_sheet_page_number_round_trips() {
+        let fixture = r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000401")
+  (lib_symbols)
+  (sheet (at 100 100) (size 20 10)
+    (property "Sheetname" "Sub" (at 100 99 0))
+    (property "Sheetfile" "sub.kicad_sch" (at 100 110 0))
+    (instances (project "" (path "/00000000-0000-0000-0000-000000000401" (page "5"))))
+    (uuid "00000000-0000-0000-0000-000000000402"))
+)"#;
+        let imported = parse_schematic(fixture).expect("page fixture parses");
+        assert_eq!(imported.data.sheets[0].page_number, None);
+        assert_eq!(imported.data.sheets[1].page_number, Some(5));
+        let exported = write_schematic(&imported.data).expect("page fixture writes");
+        assert!(exported.contains("(instances (project \"\" (path \"/00000000-0000-0000-0000-000000000401\" (page \"5\"))))"), "{exported}");
+        let reopened = parse_schematic(&exported).expect("page export parses");
+        assert_eq!(reopened.data.sheets[1].page_number, Some(5));
+    }
+
+    #[test]
+    fn sheet_groups_round_trip() {
+        let fixture = r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "00000000-0000-0000-0000-000000000501")
+  (lib_symbols)
+  (group "Power" (uuid "00000000-0000-0000-0000-000000000502") (members "00000000-0000-0000-0000-000000000503" "00000000-0000-0000-0000-000000000504"))
+)"#;
+        let imported = parse_schematic(fixture).expect("group fixture parses");
+        let groups = &imported.data.sheets[0].groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Power");
+        assert_eq!(groups[0].id.to_string(), "00000000-0000-0000-0000-000000000502");
+        assert_eq!(groups[0].members.len(), 2);
+        assert_eq!(groups[0].members[1].to_string(), "00000000-0000-0000-0000-000000000504");
+        let exported = write_schematic(&imported.data).expect("group writes");
+        assert!(exported.contains(
+            "(group \"Power\" (uuid \"00000000-0000-0000-0000-000000000502\") (members \"00000000-0000-0000-0000-000000000503\" \"00000000-0000-0000-0000-000000000504\"))"
+        ), "{exported}");
+        let reopened = parse_schematic(&exported).expect("group export parses");
+        assert_eq!(reopened.data.sheets[0].groups, imported.data.sheets[0].groups);
     }
 }

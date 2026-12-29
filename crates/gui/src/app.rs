@@ -780,6 +780,42 @@ impl StudioState {
         }
     }
 
+    /// Update the board from schematic data as one undoable edit.
+    ///
+    /// `resolve_footprint` loads a library footprint from a `Library:Name`
+    /// cache key. The DRC report and revision update when the board changes.
+    pub fn update_from_schematic(
+        &mut self,
+        data: &core::project::SchematicData,
+        mut resolve_footprint: impl FnMut(&str) -> Option<pcb::footprint::Footprint>,
+    ) -> crate::forward_annotation::ForwardAnnotationReport {
+        let mut candidate = self.design.clone();
+        let report = crate::forward_annotation::update_pcb_from_schematic(
+            data,
+            &mut candidate,
+            &mut resolve_footprint,
+        );
+        if candidate == self.design {
+            self.notice = Notice::info(report.summary());
+            return report;
+        }
+        self.editor.record_edit(self.design.clone());
+        self.design = candidate;
+        self.revision = self.revision.wrapping_add(1);
+        self.report = run_drc(&self.design, &self.design.rules);
+        self.selected_drc = None;
+        self.dirty = true;
+        let errors = self.report.count(DrcSeverity::Error);
+        self.notice = Notice {
+            text: format!(
+                "{}. Save the board to keep the changes. {errors} DRC error(s).",
+                report.summary()
+            ),
+            kind: if errors == 0 { NoticeKind::Info } else { NoticeKind::Error },
+        };
+        report
+    }
+
     /// Handle a 2D viewport click at `point` in board millimetres.
     ///
     /// The first click starts a live route session, pointer movement previews
@@ -2658,6 +2694,24 @@ struct SchematicHierarchyRow {
     highlighted: bool,
 }
 
+/// Modal state for creating an object array.
+#[derive(Debug, Clone)]
+struct SchematicArrayDialog {
+    rows: String,
+    columns: String,
+    spacing_x: String,
+    spacing_y: String,
+    error: Option<String>,
+}
+
+/// Modal state for editing a sheet page number.
+#[derive(Debug, Clone)]
+struct SheetPageNumberDialog {
+    target: Uuid,
+    value: String,
+    error: Option<String>,
+}
+
 /// Modal state for editing a child sheet symbol.
 #[derive(Debug, Clone)]
 struct SheetPropertiesDialog {
@@ -3004,8 +3058,11 @@ pub struct StudioApp {
     local_history_notice: String,
     layer_visibility: LayerVisibility,
     show_drc_markers: bool,
+    show_ratsnest: bool,
+    ratsnest_cache: Option<RatsnestCache>,
     grid: GridSetting,
     schematic_grid: SchematicGridSetting,
+    schematic_grid_visible: bool,
     schematic_dock_width: f32,
     units: Units,
     #[allow(dead_code)]
@@ -3037,6 +3094,10 @@ pub struct StudioApp {
     sheet_rename_input: String,
     sheet_delete_target: Option<Uuid>,
     sheet_properties_dialog: Option<SheetPropertiesDialog>,
+    sheet_page_number_dialog: Option<SheetPageNumberDialog>,
+    schematic_array_dialog: Option<SchematicArrayDialog>,
+    schematic_hierarchy_drag: Option<Uuid>,
+    schematic_hierarchy_row_rects: Vec<(Uuid, egui::Rect)>,
     symbol_properties_dialog: Option<SymbolPropertiesDialog>,
     schematic_colors: theme::SchematicColors,
     schematic_themes: Vec<theme::SchematicTheme>,
@@ -3123,6 +3184,7 @@ pub struct StudioApp {
     annotation_scope: AnnotationScope,
     annotation_sort_order: AnnotationSortOrder,
     annotation_mode: AnnotationMode,
+    annotation_regroup_units: bool,
     annotation_numbering: AnnotationNumbering,
     annotation_start_number: u32,
     annotation_messages: Vec<String>,
@@ -3131,6 +3193,7 @@ pub struct StudioApp {
     rule_clearance: String,
     rule_min_via_drill: String,
     rule_min_annular_ring: String,
+    rule_min_copper_edge_clearance: String,
     rule_class_rows: Vec<NetClassRow>,
     rule_custom_rows: Vec<CustomRuleRow>,
     rule_pair_rows: Vec<DiffPairRow>,
@@ -3221,8 +3284,11 @@ impl StudioApp {
             local_history_notice: String::new(),
             layer_visibility: LayerVisibility::default(),
             show_drc_markers: false,
+            show_ratsnest: true,
+            ratsnest_cache: None,
             grid: GridSetting::default(),
             schematic_grid: SchematicGridSetting::default(),
+            schematic_grid_visible: true,
             schematic_dock_width: SCHEMATIC_DOCK_DEFAULT_WIDTH,
             units: Units::Millimetres,
             new_net_input: String::new(),
@@ -3253,6 +3319,10 @@ impl StudioApp {
             sheet_rename_input: String::new(),
             sheet_delete_target: None,
             sheet_properties_dialog: None,
+            sheet_page_number_dialog: None,
+            schematic_array_dialog: None,
+            schematic_hierarchy_drag: None,
+            schematic_hierarchy_row_rects: Vec::new(),
             symbol_properties_dialog: None,
             schematic_colors: theme::SchematicColors::default_theme(),
             schematic_themes: Vec::new(),
@@ -3339,6 +3409,7 @@ impl StudioApp {
             annotation_scope: AnnotationScope::EntireSchematic,
             annotation_sort_order: AnnotationSortOrder::XPosition,
             annotation_mode: AnnotationMode::KeepExisting,
+            annotation_regroup_units: false,
             annotation_numbering: AnnotationNumbering::FirstFreeAfterStart,
             annotation_start_number: 0,
             annotation_messages: Vec::new(),
@@ -3347,6 +3418,7 @@ impl StudioApp {
             rule_clearance: String::new(),
             rule_min_via_drill: String::new(),
             rule_min_annular_ring: String::new(),
+            rule_min_copper_edge_clearance: String::new(),
             rule_class_rows: Vec::new(),
             rule_custom_rows: Vec::new(),
             rule_pair_rows: Vec::new(),
@@ -3529,6 +3601,14 @@ impl StudioApp {
         if let Some(visible) = settings.get("show_grid").and_then(serde_json::Value::as_bool) {
             self.grid.visible = visible;
         }
+        if let Some(visible) =
+            settings.get("show_schematic_grid").and_then(serde_json::Value::as_bool)
+        {
+            self.schematic_grid_visible = visible;
+        }
+        if let Some(show) = settings.get("show_ratsnest").and_then(serde_json::Value::as_bool) {
+            self.show_ratsnest = show;
+        }
         if let Some(units) = settings.get("units").and_then(serde_json::Value::as_str) {
             self.units = if units == "mil" { Units::Mils } else { Units::Millimetres };
         }
@@ -3627,6 +3707,11 @@ impl StudioApp {
                 AnnotationMode::KeepExisting
             };
         }
+        if let Some(regroup) =
+            settings.get("annotation_regroup_units").and_then(serde_json::Value::as_bool)
+        {
+            self.annotation_regroup_units = regroup;
+        }
         if let Some(numbering) =
             settings.get("annotation_numbering").and_then(serde_json::Value::as_str)
         {
@@ -3674,6 +3759,8 @@ impl StudioApp {
             .collect();
         let settings = serde_json::json!({
             "show_grid": self.grid.visible,
+            "show_schematic_grid": self.schematic_grid_visible,
+            "show_ratsnest": self.show_ratsnest,
             "schematic_theme": self.schematic_theme_id,
             "units": match self.units {
                 Units::Millimetres => "mm",
@@ -3712,6 +3799,7 @@ impl StudioApp {
                 AnnotationNumbering::FirstFreeAfterSheet1000 => "sheet1000",
             },
             "annotation_start_number": self.annotation_start_number,
+            "annotation_regroup_units": self.annotation_regroup_units,
         });
         if let Some(object) = project.value.as_object_mut() {
             object.insert("kaicad".to_string(), settings.clone());
@@ -4841,6 +4929,73 @@ impl StudioApp {
         }
     }
 
+    /// Apply Tools > Update PCB from Schematic to the board file of this project.
+    ///
+    /// The board is loaded into the editor state first when it is not already
+    /// open. Changes stay unsaved until the user saves the board.
+    fn update_pcb_from_schematic(&mut self) {
+        let Some(document) = self.schematic.as_ref() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let data = document.data().clone();
+        let schematic_path = document.path().map(Path::to_path_buf);
+        let sibling_board = schematic_path
+            .as_ref()
+            .map(|path| path.with_extension("kicad_pcb"))
+            .filter(|path| path.is_file());
+        let project_board = self.project_tree.as_ref().and_then(|tree| {
+            tree.entries
+                .iter()
+                .find(|entry| entry.kind == ProjectTreeEntryKind::Board && entry.path.is_file())
+                .map(|entry| entry.path.clone())
+        });
+        let target = sibling_board
+            .or(project_board)
+            .or_else(|| self.state.path().filter(|path| path.is_file()).map(Path::to_path_buf));
+        let Some(target) = target else {
+            self.schematic_notice = Notice::error(
+                "No board file is associated with this schematic. Create or open a board first.",
+            );
+            return;
+        };
+        if self.state.dirty() && self.state.path() != Some(target.as_path()) {
+            self.schematic_notice = Notice::error(
+                "The open board has unsaved changes. Save it before updating from the schematic.",
+            );
+            return;
+        }
+        if self.state.path() != Some(target.as_path())
+            && let Err(error) = self.state.open_path(&target)
+        {
+            self.schematic_notice = Notice::error(error.to_string());
+            return;
+        }
+        let base = self.project_base_dir();
+        if !self.footprint_catalog_ready(&base) {
+            self.refresh_footprint_catalog();
+        }
+        let catalog = &self.footprint_catalog;
+        let mut resolved: HashMap<String, Option<pcb::footprint::Footprint>> = HashMap::new();
+        let report = self.state.update_from_schematic(&data, |library_id| {
+            resolved
+                .entry(library_id.to_string())
+                .or_insert_with(|| {
+                    catalog.find(library_id).and_then(|choice| {
+                        kicad_parser::load_footprint(&choice.source_path)
+                            .ok()
+                            .map(|import| import.footprint)
+                    })
+                })
+                .clone()
+        });
+        let _ = report;
+        self.schematic_notice = self.state.notice().clone();
+        if self.launcher_visible {
+            self.launcher_notice = self.schematic_notice.clone();
+        }
+    }
+
     fn export_schematic_bom(&mut self, path: &Path) {
         let Some(document) = self.schematic.as_ref() else {
             self.schematic_notice = Notice::error("No schematic is open.");
@@ -5329,6 +5484,7 @@ impl StudioApp {
                 toggle_units,
                 grid_overrides,
                 zoom_all,
+                update_pcb_from_schematic,
             ) = ctx.input_mut(|input| {
                 (
                     input.consume_key(command_alt, egui::Key::F),
@@ -5350,6 +5506,7 @@ impl StudioApp {
                     input.consume_key(command, egui::Key::U),
                     input.consume_key(command_shift, egui::Key::G),
                     input.consume_key(command, egui::Key::Home),
+                    input.consume_key(none, egui::Key::F8),
                 )
             });
             if find_replace_shortcut {
@@ -5415,6 +5572,9 @@ impl StudioApp {
             }
             if zoom_all {
                 self.fit_active();
+            }
+            if update_pcb_from_schematic {
+                self.run_schematic_menu_command(SchematicMenuCommand::UpdatePcbFromSchematic, ctx);
             }
 
             let (
@@ -5819,6 +5979,7 @@ impl StudioApp {
                             | SchematicTool::Circle
                             | SchematicTool::Bezier
                             | SchematicTool::Arc
+                            | SchematicTool::Table
                             | SchematicTool::BusEntry
                     )
                 })
@@ -7513,6 +7674,26 @@ impl StudioApp {
             document.selected_sheet_graphic().and_then(|graphic| match graphic {
                 core::sheet::SheetGraphic::Text { id, text, .. }
                 | core::sheet::SheetGraphic::TextBox { id, text, .. } => Some((*id, text.clone())),
+                core::sheet::SheetGraphic::Table {
+                    id, column_widths, row_heights, cells, ..
+                } => {
+                    let columns = column_widths.len();
+                    let text = (0..row_heights.len())
+                        .map(|row| {
+                            (0..columns)
+                                .map(|column| {
+                                    cells
+                                        .get(row * columns + column)
+                                        .map(|cell| cell.text.as_str())
+                                        .unwrap_or("")
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\t")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some((*id, text))
+                }
                 _ => None,
             })
         });
@@ -7628,6 +7809,7 @@ impl StudioApp {
             mode: self.annotation_mode,
             numbering: self.annotation_numbering,
             start_number: self.annotation_start_number,
+            regroup_units: self.annotation_regroup_units,
         }
     }
 
@@ -7726,6 +7908,9 @@ impl StudioApp {
             }
             SchematicTool::TextBox => Notice::info(
                 "Text box tool: edit the text in Properties, then click two opposite corners.",
+            ),
+            SchematicTool::Table => Notice::info(
+                "Table tool: click to place a 2 by 2 table, then edit cells in Properties.",
             ),
             SchematicTool::DirectiveLabel => Notice::info(
                 "Directive label tool: click a wire, rule-area border or pin; edit classes in Properties.",
@@ -7835,6 +8020,13 @@ impl StudioApp {
                 Err(error) => Notice::error(error.to_string()),
             },
             SchematicTool::TextBox => return,
+            SchematicTool::Table => match document.place_sheet_table(point) {
+                Ok(id) => {
+                    document.select_sheet_graphic(id);
+                    Notice::info("Table placed. Edit its cells in Properties.")
+                }
+                Err(error) => Notice::error(error.to_string()),
+            },
             SchematicTool::DirectiveLabel => match document.place_directive_label(point) {
                 Ok(_) => Notice::info("Directive label placed. Edit its classes in Properties."),
                 Err(error) => Notice::error(error.to_string()),
@@ -8878,7 +9070,8 @@ impl StudioApp {
                 self.schematic.as_ref().and_then(SchematicDocument::path).is_some()
             }
             SchematicMenuCommand::ExportNetlist
-            | SchematicMenuCommand::IncrementAnnotationsFrom => self.schematic.is_some(),
+            | SchematicMenuCommand::IncrementAnnotationsFrom
+            | SchematicMenuCommand::UpdatePcbFromSchematic => self.schematic.is_some(),
             SchematicMenuCommand::PreviousSheet => {
                 self.schematic.as_ref().is_some_and(|document| {
                     let active = document.active_sheet_id();
@@ -9094,6 +9287,18 @@ impl StudioApp {
                                             format_property_number(*scale)
                                         )
                                     }
+                                    core::sheet::SheetGraphic::Table {
+                                        position,
+                                        column_widths,
+                                        row_heights,
+                                        ..
+                                    } => format!(
+                                        "Table {} x {} at {}, {}",
+                                        column_widths.len(),
+                                        row_heights.len(),
+                                        format_property_number(position.x),
+                                        format_property_number(position.y)
+                                    ),
                                 }),
                             SchematicSelection::DirectiveLabel(id) => document
                                 .active_sheet()?
@@ -9247,6 +9452,7 @@ impl StudioApp {
                 self.show_increment_annotations = true;
             }
             SchematicMenuCommand::CompareSymbolWithLibrary => self.open_symbol_compare(),
+            SchematicMenuCommand::UpdatePcbFromSchematic => self.update_pcb_from_schematic(),
             SchematicMenuCommand::UpdateSymbolsFromLibrary => self.open_update_symbols_dialog(),
             SchematicMenuCommand::BulkEditSymbolLibraryLinks => self.open_bulk_edit_links(),
             SchematicMenuCommand::ManageSymbolLibraries => self.open_symbol_library_manager(),
@@ -9284,6 +9490,28 @@ impl StudioApp {
             }
             SchematicMenuCommand::DistributeVertically => {
                 self.distribute_schematic_selection(SchematicDistribute::Vertical)
+            }
+            SchematicMenuCommand::EditSheetPageNumber => {
+                let active =
+                    self.schematic.as_ref().and_then(|document| document.active_sheet_id());
+                if let Some(sheet_id) = active {
+                    self.open_sheet_page_number_dialog(sheet_id);
+                } else {
+                    self.schematic_notice = Notice::error("No schematic sheet is open.");
+                }
+            }
+            SchematicMenuCommand::CreateArray => {
+                if self.schematic.as_ref().is_some_and(|document| document.selection_count() > 0) {
+                    self.schematic_array_dialog = Some(SchematicArrayDialog {
+                        rows: "2".to_string(),
+                        columns: "2".to_string(),
+                        spacing_x: "2.54".to_string(),
+                        spacing_y: "2.54".to_string(),
+                        error: None,
+                    });
+                } else {
+                    self.schematic_notice = Notice::error("Select one or more objects to array.");
+                }
             }
             other => {
                 self.schematic_notice =
@@ -9691,6 +9919,7 @@ impl StudioApp {
             | SchematicAction::PlaceWireToBusEntries
             | SchematicAction::DrawText
             | SchematicAction::DrawTextBoxes
+            | SchematicAction::DrawTables
             | SchematicAction::PlaceJunctions
             | SchematicAction::PlaceNoConnectFlags
             | SchematicAction::PlaceNetLabels
@@ -9746,7 +9975,7 @@ impl StudioApp {
             .map(SchematicDocument::selection_mode)
             .unwrap_or(SchematicSelectionMode::Cursor);
         match action {
-            SchematicAction::ShowGrid => self.grid.visible,
+            SchematicAction::ShowGrid => self.schematic_grid_visible,
             SchematicAction::Properties => self.show_properties,
             SchematicAction::HierarchyNavigator => self.show_hierarchy,
             SchematicAction::RectangleSelection => {
@@ -9765,6 +9994,7 @@ impl StudioApp {
             SchematicAction::PlaceWireToBusEntries => tool == SchematicTool::BusEntry,
             SchematicAction::DrawText => tool == SchematicTool::Text,
             SchematicAction::DrawTextBoxes => tool == SchematicTool::TextBox,
+            SchematicAction::DrawTables => tool == SchematicTool::Table,
             SchematicAction::PlaceImages => false,
             SchematicAction::PlaceJunctions => tool == SchematicTool::Junction,
             SchematicAction::PlaceNoConnectFlags => tool == SchematicTool::NoConnect,
@@ -9916,7 +10146,7 @@ impl StudioApp {
             SchematicAction::LineMode45 => self.set_schematic_line_mode(WireLineMode::Diagonal45),
             SchematicAction::AnnotateSchematic => self.open_annotate_dialog(),
             SchematicAction::ShowGrid => {
-                self.grid.visible = !self.grid.visible;
+                self.schematic_grid_visible = !self.schematic_grid_visible;
                 self.persist_project_display_settings();
             }
             SchematicAction::Millimeters => {
@@ -9980,6 +10210,7 @@ impl StudioApp {
             }
             SchematicAction::DrawText => self.set_schematic_tool(SchematicTool::Text),
             SchematicAction::DrawTextBoxes => self.set_schematic_tool(SchematicTool::TextBox),
+            SchematicAction::DrawTables => self.set_schematic_tool(SchematicTool::Table),
             SchematicAction::PlaceImages => self.import_schematic_image(),
             SchematicAction::PlaceDirectiveLabels => {
                 self.set_schematic_tool(SchematicTool::DirectiveLabel)
@@ -10067,6 +10298,29 @@ impl StudioApp {
             }
             SchematicAction::MirrorHorizontally => {
                 self.mirror_schematic_selection(ComponentMirror::Y)
+            }
+            SchematicAction::GroupItems => {
+                let result = self.schematic.as_mut().map(SchematicDocument::group_selected);
+                self.schematic_notice = match result {
+                    Some(Ok(_)) => {
+                        self.clear_schematic_property_editor();
+                        Notice::info("Grouped selected items.")
+                    }
+                    Some(Err(error)) => Notice::error(error.to_string()),
+                    None => Notice::error("No schematic is open."),
+                };
+            }
+            SchematicAction::UngroupItems => {
+                let result = self.schematic.as_mut().map(SchematicDocument::ungroup_selected);
+                self.schematic_notice = match result {
+                    Some(Ok(0)) => Notice::info("No group contains the selected items."),
+                    Some(Ok(count)) => {
+                        self.clear_schematic_property_editor();
+                        Notice::info(format!("Removed {count} group(s)."))
+                    }
+                    Some(Err(error)) => Notice::error(error.to_string()),
+                    None => Notice::error("No schematic is open."),
+                };
             }
             SchematicAction::Finish => {
                 if self.schematic.as_ref().is_some_and(|d| {
@@ -11679,6 +11933,7 @@ impl StudioApp {
                 Some(SheetGraphic::Circle { .. }) => "Circle",
                 Some(SheetGraphic::Arc { .. }) => "Arc",
                 Some(SheetGraphic::Image { .. }) => "Image",
+                Some(SheetGraphic::Table { .. }) => "Table",
                 None => "Graphic",
             },
         );
@@ -12098,6 +12353,29 @@ impl StudioApp {
                             fill_change = Some(filled);
                         }
                     }
+                    SheetGraphic::Table { position, column_widths, row_heights, .. } => {
+                        property_static_row(
+                            ui,
+                            "Position X",
+                            &format_property_length(self.units, position.x),
+                        );
+                        property_static_row(
+                            ui,
+                            "Position Y",
+                            &format_property_length(self.units, position.y),
+                        );
+                        property_static_row(ui, "Rows", &row_heights.len().to_string());
+                        property_static_row(ui, "Columns", &column_widths.len().to_string());
+                        ui.label("Cells (tab between cells, newline between rows):");
+                        let response = ui.add(
+                            egui::TextEdit::multiline(&mut self.schematic_graphic_text_input)
+                                .desired_rows(row_heights.len().clamp(2, 8))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if response.lost_focus() {
+                            commit_text = true;
+                        }
+                    }
                 }
             }
         }
@@ -12108,26 +12386,41 @@ impl StudioApp {
             None,
         );
         if commit_text {
-            let current = graphic.as_ref().and_then(|graphic| match graphic {
-                SheetGraphic::Text { text: stored, .. }
-                | SheetGraphic::TextBox { text: stored, .. } => Some(stored.as_str()),
-                _ => None,
-            });
-            if current.is_some_and(|stored| stored != self.schematic_graphic_text_input.trim()) {
+            if let Some(SheetGraphic::Table { .. }) = graphic.as_ref() {
                 let text = self.schematic_graphic_text_input.clone();
-                let result = self
-                    .schematic
-                    .as_mut()
-                    .map(|document| document.set_selected_sheet_graphic_text(&text));
+                let result =
+                    self.schematic.as_mut().map(|document| document.set_selected_table_text(&text));
                 self.schematic_notice = match result {
-                    Some(Ok(true)) => {
-                        self.schematic_graphic_text_input = text.trim().to_string();
-                        Notice::info("Renamed text note.")
+                    Some(Ok(true)) => Notice::info("Updated table cells."),
+                    Some(Ok(false)) => Notice::info("Table cells unchanged."),
+                    Some(Err(_)) => {
+                        Notice::error("Table rows and columns must match the table shape.")
                     }
-                    Some(Ok(false)) => Notice::info("Text unchanged."),
-                    Some(Err(error)) => Notice::error(error.to_string()),
                     None => Notice::error("No schematic is open."),
                 };
+            } else {
+                let current = graphic.as_ref().and_then(|graphic| match graphic {
+                    SheetGraphic::Text { text: stored, .. }
+                    | SheetGraphic::TextBox { text: stored, .. } => Some(stored.as_str()),
+                    _ => None,
+                });
+                if current.is_some_and(|stored| stored != self.schematic_graphic_text_input.trim())
+                {
+                    let text = self.schematic_graphic_text_input.clone();
+                    let result = self
+                        .schematic
+                        .as_mut()
+                        .map(|document| document.set_selected_sheet_graphic_text(&text));
+                    self.schematic_notice = match result {
+                        Some(Ok(true)) => {
+                            self.schematic_graphic_text_input = text.trim().to_string();
+                            Notice::info("Renamed text note.")
+                        }
+                        Some(Ok(false)) => Notice::info("Text unchanged."),
+                        Some(Err(error)) => Notice::error(error.to_string()),
+                        None => Notice::error("No schematic is open."),
+                    };
+                }
             }
         }
         if width_change.is_some()
@@ -12405,6 +12698,7 @@ impl StudioApp {
             SchematicTool::HierarchicalLabel => "Hierarchical Label",
             SchematicTool::Text => "Text",
             SchematicTool::TextBox => "Text Box",
+            SchematicTool::Table => "Table",
             _ => "Label",
         };
         property_caption(ui, caption);
@@ -13719,7 +14013,23 @@ impl StudioApp {
     }
 
     #[allow(dead_code)]
-    fn board_summary(&self, ui: &mut egui::Ui) {
+    /// Return the cached ratsnest, recomputing it after a board edit.
+    fn ratsnest(&mut self) -> &pcb::Ratsnest {
+        let design_id = self.state.design().id;
+        let revision = self.state.revision();
+        let stale = self
+            .ratsnest_cache
+            .as_ref()
+            .is_none_or(|cache| cache.design_id != design_id || cache.revision != revision);
+        if stale {
+            let ratsnest = pcb::build_ratsnest(self.state.design());
+            self.ratsnest_cache = Some(RatsnestCache { design_id, revision, ratsnest });
+        }
+        &self.ratsnest_cache.as_ref().expect("ratsnest cache is filled above").ratsnest
+    }
+
+    fn board_summary(&mut self, ui: &mut egui::Ui) {
+        let unconnected = self.ratsnest().unconnected();
         let design = self.state.design();
         let bounds = design.outline.bounding_box();
         let size = bounds
@@ -13759,6 +14069,10 @@ impl StudioApp {
                 ui.label("Vias");
                 ui.label(design.vias.len().to_string());
                 ui.end_row();
+
+                ui.label("Unconnected");
+                ui.label(unconnected.to_string());
+                ui.end_row();
             },
         );
     }
@@ -13781,6 +14095,15 @@ impl StudioApp {
 
             ui.label("Annular ring");
             ui.label(format!("{:.2} mm", rules.min_annular_ring));
+            ui.end_row();
+
+            ui.label("Copper to edge");
+            ui.label(
+                rules
+                    .min_copper_edge_clearance
+                    .map(|value| format!("{value:.2} mm"))
+                    .unwrap_or_else(|| "Off".to_string()),
+            );
             ui.end_row();
         });
         let design = self.state.design();
@@ -13811,6 +14134,8 @@ impl StudioApp {
         self.rule_clearance = format_mm(rules.clearance);
         self.rule_min_via_drill = format_mm(rules.min_via_drill);
         self.rule_min_annular_ring = format_mm(rules.min_annular_ring);
+        self.rule_min_copper_edge_clearance =
+            rules.min_copper_edge_clearance.map(format_mm).unwrap_or_default();
         self.rule_class_rows = design
             .net_classes
             .iter()
@@ -13869,6 +14194,10 @@ impl StudioApp {
             min_annular_ring: parse_required_length(
                 &self.rule_min_annular_ring,
                 "Min annular ring",
+            )?,
+            min_copper_edge_clearance: parse_optional_length(
+                &self.rule_min_copper_edge_clearance,
+                "Copper to edge clearance",
             )?,
         };
         let design = self.state.design();
@@ -14045,6 +14374,13 @@ impl StudioApp {
                             ui.end_row();
                             ui.label("Min annular ring");
                             ui.add(egui::TextEdit::singleline(&mut self.rule_min_annular_ring).desired_width(120.0));
+                            ui.end_row();
+                            ui.label("Copper to edge");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.rule_min_copper_edge_clearance)
+                                    .hint_text("optional")
+                                    .desired_width(120.0),
+                            );
                             ui.end_row();
                         });
                     ui.label(
@@ -14667,6 +15003,7 @@ impl StudioApp {
                 return;
             };
             let sheets = &document.data().sheets;
+            let pages = document.sheet_pages();
             let Some(root) = document.root_sheet().or_else(|| sheets.first()) else {
                 ui.label(RichText::new("No sheets in this schematic.").weak().small());
                 return;
@@ -14677,7 +15014,7 @@ impl StudioApp {
                 id: Uuid,
                 depth: usize,
                 visible: bool,
-                next_page: &mut usize,
+                pages: &std::collections::BTreeMap<Uuid, u32>,
                 collapsed: &BTreeSet<Uuid>,
                 highlighted: &BTreeSet<Uuid>,
                 active: Option<Uuid>,
@@ -14690,8 +15027,7 @@ impl StudioApp {
                 if !seen.insert(id) {
                     return;
                 }
-                let page = *next_page;
-                *next_page += 1;
+                let page = pages.get(&id).copied().unwrap_or(1);
                 let name = if sheet.name.trim().is_empty() {
                     let stem = Path::new(&sheet.file_name)
                         .file_stem()
@@ -14722,7 +15058,7 @@ impl StudioApp {
                         *child,
                         depth + 1,
                         children_visible,
-                        next_page,
+                        pages,
                         collapsed,
                         highlighted,
                         active,
@@ -14733,13 +15069,12 @@ impl StudioApp {
             }
             let mut rows = Vec::new();
             let mut seen = BTreeSet::new();
-            let mut next_page = 1usize;
             visit(
                 sheets,
                 root.id,
                 0,
                 true,
-                &mut next_page,
+                &pages,
                 &self.schematic_hierarchy_collapsed,
                 &highlighted_sheets,
                 active_id,
@@ -14758,11 +15093,30 @@ impl StudioApp {
         let mut delete_sheet = None;
         let mut move_sheet = None;
         let mut sheet_properties = None;
+        let mut edit_page_number = None;
+        let mut add_top_level = false;
+        let mut drop_sheet = None;
+        let mut row_rects = Vec::new();
         for row in &rows {
             let full_width = ui.available_width().max(60.0);
             let row_height = 22.0;
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(full_width, row_height), egui::Sense::click());
+            row_rects.push((row.id, rect));
+            if response.drag_started() {
+                self.schematic_hierarchy_drag = Some(row.id);
+            }
+            if response.drag_stopped()
+                && let Some(source) = self.schematic_hierarchy_drag.take()
+                && let Some(pointer) = ui.ctx().pointer_latest_pos()
+                && let Some((target, _)) = self
+                    .schematic_hierarchy_row_rects
+                    .iter()
+                    .find(|(_, rect)| pointer.y >= rect.top() && pointer.y <= rect.bottom())
+                && *target != source
+            {
+                drop_sheet = Some((source, *target));
+            }
             if row.is_active || response.hovered() {
                 let fill = if row.is_active { theme::SELECTION } else { theme::WIDGET_HOVER };
                 ui.painter().rect_filled(rect, 0.0, fill);
@@ -14833,8 +15187,16 @@ impl StudioApp {
                     add_child = Some(row.id);
                     ui.close();
                 }
+                if row.depth == 0 && ui.button("Add Top-Level Sheet").clicked() {
+                    add_top_level = true;
+                    ui.close();
+                }
                 if ui.button("Sync Sheet Pins").clicked() {
                     sync_pins = true;
+                    ui.close();
+                }
+                if ui.button("Edit Sheet Page Number...").clicked() {
+                    edit_page_number = Some(row.id);
                     ui.close();
                 }
                 if row.depth > 0 {
@@ -14901,8 +15263,17 @@ impl StudioApp {
         if let Some(id) = add_child {
             self.add_child_sheet_under(id);
         }
+        if add_top_level {
+            let root = self.schematic.as_ref().and_then(|document| document.root_sheet_id());
+            if let Some(root_id) = root {
+                self.add_child_sheet_under(root_id);
+            }
+        }
         if sync_pins {
             self.run_schematic_action(SchematicAction::SyncAllSheetPins);
+        }
+        if let Some(id) = edit_page_number {
+            self.open_sheet_page_number_dialog(id);
         }
         if let Some(id) = sheet_properties {
             if let Some(sheet) = self
@@ -14939,6 +15310,71 @@ impl StudioApp {
         }
         if let Some((id, offset)) = move_sheet {
             self.move_hierarchy_sheet(id, offset);
+        }
+        if let Some((source, target)) = drop_sheet {
+            self.move_hierarchy_sheet_to(source, target);
+        }
+        self.schematic_hierarchy_row_rects = row_rects;
+    }
+
+    fn move_hierarchy_sheet_to(&mut self, sheet_id: Uuid, target_id: Uuid) {
+        let Some(document) = self.schematic.as_ref() else {
+            return;
+        };
+        let Some(source) = document.data().sheets.iter().find(|sheet| sheet.id == sheet_id) else {
+            return;
+        };
+        let Some(target) = document.data().sheets.iter().find(|sheet| sheet.id == target_id) else {
+            return;
+        };
+        if source.parent.is_none() || source.parent != target.parent {
+            return;
+        }
+        let Some(parent) = source.parent else {
+            return;
+        };
+        let mut order: Vec<Uuid> = document
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == parent)
+            .map(|sheet| {
+                sheet
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        document
+                            .data()
+                            .sheets
+                            .iter()
+                            .any(|sheet| sheet.id == *id && sheet.parent == source.parent)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for sheet in &document.data().sheets {
+            if sheet.parent == source.parent && !order.contains(&sheet.id) {
+                order.push(sheet.id);
+            }
+        }
+        let Some(target_position) = order.iter().position(|id| *id == target_id) else {
+            return;
+        };
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.move_sheet_to(sheet_id, target_position));
+        let changed = matches!(&result, Some(Ok(true)));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info("Reordered sheet by drag."),
+            Some(Ok(false)) => Notice::info("Sheet is already at that position."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+        if changed {
+            self.schematic_erc = None;
+            self.clear_schematic_property_editor();
         }
     }
 
@@ -15029,6 +15465,163 @@ impl StudioApp {
                 self.schematic_notice = Notice::error(error.to_string());
             }
             None => self.schematic_notice = Notice::error("No schematic is open."),
+        }
+    }
+
+    fn open_sheet_page_number_dialog(&mut self, sheet_id: Uuid) {
+        let Some(document) = self.schematic.as_ref() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let page = document.sheet_pages().get(&sheet_id).copied().unwrap_or(1);
+        self.sheet_page_number_dialog =
+            Some(SheetPageNumberDialog { target: sheet_id, value: page.to_string(), error: None });
+    }
+
+    fn sheet_page_number_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.sheet_page_number_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Edit Sheet Page Number")
+            .id(egui::Id::new("kaicad-sheet-page-number-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(300.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Page number (empty restores automatic numbering):");
+                let response =
+                    ui.add(egui::TextEdit::singleline(&mut dialog.value).desired_width(120.0));
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    apply = true;
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            let trimmed = dialog.value.trim();
+            let parsed = if trimmed.is_empty() {
+                Some(None)
+            } else {
+                trimmed.parse::<u32>().ok().filter(|page| *page > 0).map(Some)
+            };
+            let Some(page) = parsed else {
+                dialog.error =
+                    Some("Enter a page number greater than zero, or leave it empty.".into());
+                self.sheet_page_number_dialog = Some(dialog);
+                return;
+            };
+            let result = self
+                .schematic
+                .as_mut()
+                .map(|document| document.set_sheet_page_number(dialog.target, page));
+            match result {
+                Some(Ok(changed)) => {
+                    self.sheet_page_number_dialog = None;
+                    self.schematic_notice = Notice::info(if changed {
+                        "Updated sheet page number."
+                    } else {
+                        "Sheet page number unchanged."
+                    });
+                }
+                Some(Err(error)) => {
+                    dialog.error = Some(error.to_string());
+                    self.sheet_page_number_dialog = Some(dialog);
+                }
+                None => self.schematic_notice = Notice::error("No schematic is open."),
+            }
+        } else if !open || cancel {
+            self.sheet_page_number_dialog = None;
+        } else {
+            self.sheet_page_number_dialog = Some(dialog);
+        }
+    }
+
+    fn schematic_array_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.schematic_array_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Create Array")
+            .id(egui::Id::new("kaicad-schematic-array-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("The selected objects stay at row 1, column 1.");
+                ui.horizontal(|ui| {
+                    ui.label("Rows");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.rows).desired_width(50.0));
+                    ui.label("Columns");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.columns).desired_width(50.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Spacing X");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.spacing_x).desired_width(70.0));
+                    ui.label("Y");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.spacing_y).desired_width(70.0));
+                });
+                ui.label(RichText::new("Spacing is in millimetres.").weak().small());
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            let rows = dialog.rows.trim().parse::<usize>().ok();
+            let columns = dialog.columns.trim().parse::<usize>().ok();
+            let spacing_x = dialog.spacing_x.trim().parse::<f64>().ok();
+            let spacing_y = dialog.spacing_y.trim().parse::<f64>().ok();
+            let (Some(rows), Some(columns), Some(spacing_x), Some(spacing_y)) =
+                (rows, columns, spacing_x, spacing_y)
+            else {
+                dialog.error = Some("Enter whole rows and columns, and numeric spacing.".into());
+                self.schematic_array_dialog = Some(dialog);
+                return;
+            };
+            let result = self
+                .schematic
+                .as_mut()
+                .map(|document| document.create_array(rows, columns, spacing_x, spacing_y));
+            match result {
+                Some(Ok(count)) => {
+                    self.schematic_array_dialog = None;
+                    self.clear_schematic_property_editor();
+                    self.schematic_notice =
+                        Notice::info(format!("Created an array with {count} selected object(s)."));
+                }
+                Some(Err(error)) => {
+                    dialog.error = Some(error.to_string());
+                    self.schematic_array_dialog = Some(dialog);
+                }
+                None => self.schematic_notice = Notice::error("No schematic is open."),
+            }
+        } else if !open || cancel {
+            self.schematic_array_dialog = None;
+        } else {
+            self.schematic_array_dialog = Some(dialog);
         }
     }
 
@@ -15990,6 +16583,8 @@ impl StudioApp {
         ui.checkbox(&mut self.grid.visible, "Show grid");
         ui.checkbox(&mut self.show_drc_markers, "Show DRC markers")
             .on_hover_text("Show violation markers on the board after a DRC run");
+        ui.checkbox(&mut self.show_ratsnest, "Show ratsnest")
+            .on_hover_text("Show unconnected connections as thin lines");
         let previous_pitch = self.grid.pitch_mm;
         let mut pitch = previous_pitch;
         egui::ComboBox::from_id_salt("board-grid-pitch")
@@ -16436,6 +17031,12 @@ impl StudioApp {
                         ("Scale", format_property_number(*scale)),
                         ("Orientation", format!("{}°", format_property_number(*rotation))),
                     ],
+                    SheetGraphic::Table { position, column_widths, row_heights, .. } => vec![
+                        ("Item", "Table".to_string()),
+                        ("Position", format!("{:.2}, {:.2} mm", position.x, position.y)),
+                        ("Rows", row_heights.len().to_string()),
+                        ("Columns", column_widths.len().to_string()),
+                    ],
                 })
                 .unwrap_or_default(),
         }
@@ -16647,6 +17248,10 @@ impl StudioApp {
             }
             if self.grid.visible && self.state.view() == ViewMode::TwoD {
                 draw_board_grid(ui, rect, transform, image_size, self.grid.pitch_mm);
+            }
+            if self.show_ratsnest && self.state.view() == ViewMode::TwoD {
+                let ratsnest = self.ratsnest();
+                draw_ratsnest(ui, rect, transform, image_size, ratsnest);
             }
             let to_board = |pos: egui::Pos2| -> Option<Point> {
                 let local_x = (pos.x - rect.min.x) as f64 / rect.width().max(1.0) as f64
@@ -17366,7 +17971,7 @@ impl StudioApp {
                         rect,
                         transform,
                         document,
-                        self.grid.visible,
+                        self.schematic_grid_visible,
                         drag_preview,
                         self.show_hidden_fields,
                         self.show_hidden_pins,
@@ -17999,7 +18604,7 @@ impl StudioApp {
                                     Err(error) => Notice::error(error.to_string()),
                                 };
                             }
-                            SchematicTool::Text => {
+                            SchematicTool::Text | SchematicTool::Table => {
                                 placement = Some(Point::new(x, y));
                             }
                             SchematicTool::RuleArea => {
@@ -18861,6 +19466,7 @@ impl StudioApp {
             self.annotation_mode,
             self.annotation_numbering,
             self.annotation_start_number,
+            self.annotation_regroup_units,
         );
         let mut open = true;
         let mut annotate = false;
@@ -18913,8 +19519,7 @@ impl StudioApp {
                     AnnotationMode::ResetExisting,
                     "Reset existing annotations",
                 );
-                let mut regroup = false;
-                ui.add_enabled(false, egui::Checkbox::new(&mut regroup, "Regroup symbol units"));
+                ui.checkbox(&mut self.annotation_regroup_units, "Regroup symbol units");
                 ui.add_space(6.0);
                 ui.label(RichText::new("Numbering").strong());
                 ui.horizontal(|ui| {
@@ -18937,11 +19542,9 @@ impl StudioApp {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
-                        "Reused sheet instances and unit regrouping are not modeled in KaiCad.",
-                    )
-                    .weak()
-                    .small(),
+                    RichText::new("Reused sheet annotation instances are not modeled in KaiCad.")
+                        .weak()
+                        .small(),
                 );
                 ui.separator();
                 ui.label(RichText::new("Annotation Messages:").strong());
@@ -18971,6 +19574,7 @@ impl StudioApp {
             self.annotation_mode,
             self.annotation_numbering,
             self.annotation_start_number,
+            self.annotation_regroup_units,
         );
         if after != before {
             self.persist_project_display_settings();
@@ -19300,6 +19904,7 @@ impl StudioApp {
                         ui.selectable_value(&mut next_grid, grid, grid.label(units));
                     }
                 });
+            changed |= ui.checkbox(&mut self.schematic_grid_visible, "Show grid").changed();
         });
         if next_grid != self.schematic_grid {
             self.schematic_grid = next_grid;
@@ -19622,6 +20227,8 @@ impl eframe::App for StudioApp {
         self.bulk_edit_links_window(ctx);
         self.annotate_window(ctx);
         self.sheet_properties_window(ctx);
+        self.sheet_page_number_window(ctx);
+        self.schematic_array_window(ctx);
         self.symbol_properties_window(ctx);
         self.footprint_chooser_window(ctx);
         self.sheet_rename_window(ctx);
@@ -19900,6 +20507,38 @@ fn draw_board_grid(
 }
 
 #[allow(dead_code)]
+/// Cached ratsnest for the board revision it was computed from.
+struct RatsnestCache {
+    design_id: uuid::Uuid,
+    revision: u64,
+    ratsnest: pcb::Ratsnest,
+}
+
+fn draw_ratsnest(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    transform: BoardTransform,
+    image: [u32; 2],
+    ratsnest: &pcb::Ratsnest,
+) {
+    if ratsnest.lines.is_empty() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let to_screen = |point: Point| {
+        let [pixel_x, pixel_y] = transform.board_to_pixel(point.x, point.y);
+        rect.min
+            + egui::vec2(
+                pixel_x as f32 / image[0].max(1) as f32 * rect.width(),
+                pixel_y as f32 / image[1].max(1) as f32 * rect.height(),
+            )
+    };
+    let stroke = egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(232, 232, 232, 210));
+    for line in &ratsnest.lines {
+        painter.line_segment([to_screen(line.from), to_screen(line.to)], stroke);
+    }
+}
+
 fn draw_drc_markers(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -20190,6 +20829,108 @@ fn draw_sheet_graphic(
                 font,
                 color,
             );
+        }
+        SheetGraphic::Table {
+            position,
+            column_widths,
+            row_heights,
+            cells,
+            border_external,
+            border_header,
+            separator_rows,
+            separator_cols,
+            border_width,
+            separator_width,
+            ..
+        } => {
+            let total_width: f64 = column_widths.iter().sum();
+            let total_height: f64 = row_heights.iter().sum();
+            let border_stroke = egui::Stroke::new(
+                if *border_width > 0.0 { width(*border_width) } else { 1.5 },
+                color,
+            );
+            let separator_stroke = egui::Stroke::new(
+                if *separator_width > 0.0 { width(*separator_width) } else { 1.0 },
+                color,
+            );
+            let top_left = map(*position);
+            let bottom_right = map(Point::new(position.x + total_width, position.y + total_height));
+            if *border_external {
+                painter.rect_stroke(
+                    egui::Rect::from_two_pos(top_left, bottom_right),
+                    0.0,
+                    border_stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if *separator_rows {
+                let mut y = position.y;
+                for (row, height) in row_heights.iter().enumerate() {
+                    y += height;
+                    if row + 1 == row_heights.len() {
+                        break;
+                    }
+                    painter.line_segment(
+                        [
+                            map(Point::new(position.x, y)),
+                            map(Point::new(position.x + total_width, y)),
+                        ],
+                        separator_stroke,
+                    );
+                }
+            } else if *border_header && row_heights.len() > 1 {
+                let y = position.y + row_heights[0];
+                painter.line_segment(
+                    [map(Point::new(position.x, y)), map(Point::new(position.x + total_width, y))],
+                    border_stroke,
+                );
+            }
+            if *separator_cols {
+                let mut x = position.x;
+                for (column, column_width) in column_widths.iter().enumerate() {
+                    x += column_width;
+                    if column + 1 == column_widths.len() {
+                        break;
+                    }
+                    painter.line_segment(
+                        [
+                            map(Point::new(x, position.y)),
+                            map(Point::new(x, position.y + total_height)),
+                        ],
+                        separator_stroke,
+                    );
+                }
+            }
+            let columns = column_widths.len();
+            if columns == 0 {
+                return;
+            }
+            for row in 0..row_heights.len() {
+                let top: f64 = row_heights.iter().take(row).sum();
+                for column in 0..columns {
+                    let Some(cell) = cells.get(row * columns + column) else {
+                        continue;
+                    };
+                    if cell.col_span == 0 || cell.row_span == 0 {
+                        continue;
+                    }
+                    let left: f64 = column_widths.iter().take(column).sum();
+                    let cell_top = position.y + top;
+                    let font = crate::schematic_canvas::text_size(transform, cell.font_size);
+                    if cell.text.is_empty() {
+                        continue;
+                    }
+                    draw_anchored_text(
+                        painter,
+                        map(Point::new(position.x + left + 0.5, cell_top + 0.5)),
+                        egui::Align2::LEFT_TOP,
+                        -(cell.rotation).to_radians() as f32,
+                        &cell.text,
+                        font,
+                        color,
+                    );
+                }
+            }
         }
         SheetGraphic::Image { position, scale, rotation, data, .. } => {
             let (width_mm, height_mm) =
@@ -24536,6 +25277,7 @@ mod tests {
         app.rule_clearance = "8 mil".into();
         app.rule_min_via_drill = "0.4 mm".into();
         app.rule_min_annular_ring = "0.15 mm".into();
+        app.rule_min_copper_edge_clearance = "12 mil".into();
         app.rule_class_rows.push(NetClassRow {
             name: "HighSpeed".into(),
             members: "USB_P, USB_N".into(),
@@ -24565,6 +25307,7 @@ mod tests {
         assert_eq!(app.state.design().differential_pairs.len(), 1);
         assert!((app.state.design().rules.min_track_width - 0.30).abs() < 1e-9);
         assert!((app.state.design().rules.clearance - 0.2032).abs() < 1e-9);
+        assert_eq!(app.state.design().rules.min_copper_edge_clearance, Some(12.0 * 0.0254));
         app.rule_clearance = "bad".into();
         app.apply_board_rules_editor();
         assert!(matches!(app.state.notice().kind, NoticeKind::Error));
@@ -26984,19 +27727,23 @@ mod tests {
         app.open_schematic(root_path.clone());
         assert!(app.loaded_project.is_some());
         app.run_schematic_action(SchematicAction::ShowGrid);
-        assert!(!app.grid.visible);
+        assert!(!app.schematic_grid_visible);
+        assert!(app.grid.visible, "schematic grid toggle must not hide the board grid");
         app.run_schematic_action(SchematicAction::Mils);
         app.run_schematic_menu_command(SchematicMenuCommand::ShowHiddenFields, &context);
         app.run_schematic_action(SchematicAction::ShowHiddenPins);
         app.run_schematic_menu_command(SchematicMenuCommand::ShowErcWarnings, &context);
         app.run_schematic_action(SchematicAction::HighlightNets);
+        app.show_ratsnest = false;
         app.toggle_schematic_panel(SchematicPanel::Properties);
         app.cycle_grid(true);
         app.schematic_dock_width = 312.0;
         app.toggle_schematic_panel(SchematicPanel::Search);
         app.persist_project_display_settings();
         let saved = kicad_parser::ProjectFile::load(&project_path).expect("project reload");
-        assert_eq!(saved.value["kaicad"]["show_grid"], false);
+        assert_eq!(saved.value["kaicad"]["show_grid"], true);
+        assert_eq!(saved.value["kaicad"]["show_schematic_grid"], false);
+        assert_eq!(saved.value["kaicad"]["show_ratsnest"], false);
         assert_eq!(saved.value["kaicad"]["units"], "mil");
         assert_eq!(saved.value["kaicad"]["show_hidden_fields"], true);
         assert_eq!(saved.value["kaicad"]["show_hidden_pins"], true);
@@ -27011,7 +27758,9 @@ mod tests {
 
         let mut second = StudioApp::from_context(&context, None);
         second.open_project(project_path.clone());
-        assert!(!second.grid.visible);
+        assert!(second.grid.visible);
+        assert!(!second.schematic_grid_visible);
+        assert!(!second.show_ratsnest);
         assert_eq!(second.units, Units::Mils);
         assert!(second.show_hidden_fields);
         assert!(second.show_hidden_pins);
@@ -27167,6 +27916,7 @@ mod tests {
             lib_name: String::new(),
             pins: Vec::new(),
             preserved: Vec::new(),
+            instance_references: Vec::new(),
         };
         data.symbols.push(symbol);
         data.components.push(extra.clone());
@@ -28767,6 +29517,7 @@ mod tests {
                 lib_name: String::new(),
                 pins: Vec::new(),
                 preserved: Vec::new(),
+                instance_references: Vec::new(),
             };
             data.components.push(component.clone());
             data.sheets[0].components.push(id);
@@ -28991,6 +29742,7 @@ mod tests {
             lib_name: String::new(),
             pins: Vec::new(),
             preserved: Vec::new(),
+            instance_references: Vec::new(),
         };
         data.components.push(component);
         data.sheets[0].components.push(component_id);

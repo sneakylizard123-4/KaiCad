@@ -2189,7 +2189,7 @@ impl TrackEditor {
         self.commit_placement(design)
     }
 
-    fn record_edit(&mut self, before: PcbDesign) {
+    pub(crate) fn record_edit(&mut self, before: PcbDesign) {
         push_bounded(&mut self.undo_stack, before);
         self.redo_stack.clear();
         self.pending_start = None;

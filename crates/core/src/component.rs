@@ -9,6 +9,27 @@ const fn default_body_style() -> u32 {
     1
 }
 
+/// One reference record from a symbol's `(instances ...)` node.
+///
+/// KiCad stores one reference for every hierarchical instance path. A child
+/// sheet file used more than once has one record per use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolInstanceReference {
+    /// Project name stored in the source node; may be empty.
+    #[serde(default)]
+    pub project: String,
+    /// Hierarchical sheet path such as `/root-uuid/sheet-uuid`.
+    pub path: String,
+    /// Reference designator used for this instance path.
+    pub reference: String,
+    /// Unit stored for this instance path, when present.
+    #[serde(default)]
+    pub unit: Option<u32>,
+    /// Unmodelled children such as variants, retained for export.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Component {
     pub id: Uuid,
@@ -38,9 +59,44 @@ pub struct Component {
     /// Source constructs with no KaiCad model field, retained for export.
     #[serde(default)]
     pub preserved: Vec<crate::PreservedNode>,
+    /// Per-instance reference table from the `(instances ...)` node.
+    #[serde(default)]
+    pub instance_references: Vec<SymbolInstanceReference>,
 }
 
 impl Component {
+    /// Reference recorded for one sheet instance path.
+    pub fn instance_reference(&self, path: &str) -> Option<&str> {
+        self.instance_references
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.reference.as_str())
+    }
+
+    /// Set the reference recorded for one sheet instance path.
+    ///
+    /// Adds an entry when the table exists but has no record for `path`.
+    /// Returns `true` when the entry changed.
+    pub fn set_instance_reference(&mut self, path: &str, reference: &str) -> bool {
+        if let Some(entry) = self.instance_references.iter_mut().find(|entry| entry.path == path) {
+            if entry.reference == reference {
+                return false;
+            }
+            entry.reference = reference.to_string();
+            return true;
+        }
+        let project =
+            self.instance_references.first().map(|entry| entry.project.clone()).unwrap_or_default();
+        self.instance_references.push(SymbolInstanceReference {
+            project,
+            path: path.to_string(),
+            reference: reference.to_string(),
+            unit: Some(self.placement.unit.max(1)),
+            preserved: Vec::new(),
+        });
+        true
+    }
+
     /// Name used to resolve this component in the schematic's embedded cache.
     pub fn cache_lib_id(&self) -> &str {
         if self.lib_name.is_empty() { &self.library_id } else { &self.lib_name }

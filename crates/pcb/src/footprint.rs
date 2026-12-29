@@ -341,6 +341,16 @@ pub struct PadPosition {
     /// Corner delta for `trapezoid` pads, as stored by KiCad.
     #[serde(default)]
     pub trapezoid_delta: Option<core::Point>,
+    /// KiCad `remove_unused_layers`: remove copper on unconnected inner layers.
+    #[serde(default)]
+    pub remove_unused_layers: bool,
+    /// KiCad `keep_end_layers`: keep the first and last copper layers when
+    /// unused-layer removal is active.
+    #[serde(default)]
+    pub keep_end_layers: bool,
+    /// Copper layers explicitly listed by KiCad `zone_layer_connections`.
+    #[serde(default)]
+    pub zone_layer_connections: Vec<u16>,
     /// Source constructs with no KaiCad model field, retained for export.
     #[serde(default)]
     pub preserved: Vec<core::PreservedNode>,
@@ -365,6 +375,9 @@ impl Default for PadPosition {
             kind: String::new(),
             roundrect_ratio: None,
             trapezoid_delta: None,
+            remove_unused_layers: false,
+            keep_end_layers: false,
+            zone_layer_connections: Vec::new(),
             preserved: Vec::new(),
         }
     }

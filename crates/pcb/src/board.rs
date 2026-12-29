@@ -5,6 +5,8 @@
 //! KaiCad's engines while keeping unmodelled children on
 //! [`core::PreservedNode`] so a round trip still preserves them.
 
+use std::collections::HashMap;
+
 use core::{Point, PreservedNode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -286,6 +288,156 @@ pub(crate) fn polygon_contains(polygon: &[Point], point: &Point) -> bool {
         }
     }
     inside
+}
+
+/// Spatial grid of polygon boundary edges, used as a DRC and pour broad phase.
+///
+/// Edges are bucketed into 1 mm cells. Queries only inspect edges near the
+/// query shape, like KiCad's edge R-tree, so high-resolution outline arcs do
+/// not slow down every clearance check.
+pub(crate) struct EdgeGrid {
+    edges: Vec<(Point, Point)>,
+    cell: f64,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl EdgeGrid {
+    pub(crate) fn new(polygon: &[Point]) -> Option<Self> {
+        if polygon.len() < 3
+            || polygon.iter().any(|point| !point.x.is_finite() || !point.y.is_finite())
+        {
+            return None;
+        }
+        let cell = 1.0;
+        let edges: Vec<(Point, Point)> = polygon
+            .iter()
+            .enumerate()
+            .map(|(index, start)| (*start, polygon[(index + 1) % polygon.len()]))
+            .collect();
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (index, (start, end)) in edges.iter().enumerate() {
+            let min_x = (start.x.min(end.x) / cell).floor() as i32;
+            let max_x = (start.x.max(end.x) / cell).floor() as i32;
+            let min_y = (start.y.min(end.y) / cell).floor() as i32;
+            let max_y = (start.y.max(end.y) / cell).floor() as i32;
+            for x in min_x..=max_x {
+                for y in min_y..=max_y {
+                    cells.entry((x, y)).or_default().push(index);
+                }
+            }
+        }
+        Some(Self { edges, cell, cells })
+    }
+
+    pub(crate) fn edges(&self) -> &[(Point, Point)] {
+        &self.edges
+    }
+
+    fn for_edges_in(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        mut visit: impl FnMut((Point, Point)),
+    ) {
+        if [min_x, min_y, max_x, max_y].iter().any(|value| !value.is_finite()) {
+            return;
+        }
+        let min_x = (min_x / self.cell).floor() as i32;
+        let max_x = (max_x / self.cell).floor() as i32;
+        let min_y = (min_y / self.cell).floor() as i32;
+        let max_y = (max_y / self.cell).floor() as i32;
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                if let Some(indices) = self.cells.get(&(x, y)) {
+                    for &index in indices {
+                        visit(self.edges[index]);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn min_distance_to_point(&self, point: &Point, reach: f64) -> f64 {
+        if !point.x.is_finite() || !point.y.is_finite() || !reach.is_finite() || reach < 0.0 {
+            return f64::INFINITY;
+        }
+        let reach = reach + 1e-9;
+        let mut distance = f64::INFINITY;
+        self.for_edges_in(
+            point.x - reach,
+            point.y - reach,
+            point.x + reach,
+            point.y + reach,
+            |(start, end)| {
+                distance = distance.min(point.distance_to_segment(&start, &end));
+            },
+        );
+        distance
+    }
+
+    pub(crate) fn min_distance_to_segment(&self, start: &Point, end: &Point, reach: f64) -> f64 {
+        if !start.x.is_finite()
+            || !start.y.is_finite()
+            || !end.x.is_finite()
+            || !end.y.is_finite()
+            || !reach.is_finite()
+            || reach < 0.0
+        {
+            return f64::INFINITY;
+        }
+        let reach = reach + 1e-9;
+        let mut distance = f64::INFINITY;
+        self.for_edges_in(
+            start.x.min(end.x) - reach,
+            start.y.min(end.y) - reach,
+            start.x.max(end.x) + reach,
+            start.y.max(end.y) + reach,
+            |(edge_start, edge_end)| {
+                distance = distance.min(core::geometry::segment_distance(
+                    start,
+                    end,
+                    &edge_start,
+                    &edge_end,
+                ));
+            },
+        );
+        distance
+    }
+
+    pub(crate) fn min_distance_to_rect(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        reach: f64,
+    ) -> f64 {
+        if [min_x, min_y, max_x, max_y, reach].iter().any(|value| !value.is_finite()) || reach < 0.0
+        {
+            return f64::INFINITY;
+        }
+        let reach = reach + 1e-9;
+        let corners = [
+            Point::new(min_x, min_y),
+            Point::new(max_x, min_y),
+            Point::new(max_x, max_y),
+            Point::new(min_x, max_y),
+        ];
+        let mut distance = f64::INFINITY;
+        self.for_edges_in(min_x - reach, min_y - reach, max_x + reach, max_y + reach, |edge| {
+            for index in 0..4 {
+                distance = distance.min(core::geometry::segment_distance(
+                    &corners[index],
+                    &corners[(index + 1) % 4],
+                    &edge.0,
+                    &edge.1,
+                ));
+            }
+        });
+        distance
+    }
 }
 
 /// Distance from a point to a polygon boundary, or zero when inside.

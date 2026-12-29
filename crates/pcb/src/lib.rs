@@ -8,6 +8,7 @@ pub mod footprint;
 pub mod geometry;
 pub mod layer;
 pub mod pour;
+pub mod ratsnest;
 pub mod routing;
 
 pub use board::{
@@ -32,6 +33,7 @@ pub use geometry::{
 };
 pub use layer::{LayerIssue, LayerIssueKind, LayerStack};
 pub use pour::{PourConfig, PourError, fill_zones};
+pub use ratsnest::{Ratsnest, RatsnestLine, build_ratsnest};
 
 /// A complete PCB design.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -259,6 +261,7 @@ pub(crate) struct PadCopper {
     pub outline: Vec<core::Point>,
     pub layers: Vec<u16>,
     pub net_id: Option<uuid::Uuid>,
+    pub kind: String,
 }
 
 impl PadCopper {
@@ -538,13 +541,76 @@ impl PcbDesign {
                 .find(|layer| layer.name == footprint.layer)
                 .map(|layer| layer.id);
             for placed in footprint.placed_pads() {
-                let layers = match placed.pad_type {
+                let mut layers = match placed.pad_type {
                     footprint::PadType::ThroughHole => copper.clone(),
                     footprint::PadType::SurfaceMount | footprint::PadType::Tented => side_layer
                         .or_else(|| if footprint.is_bottom() { bottom } else { top })
                         .into_iter()
                         .collect(),
                 };
+                let pad = &footprint.pad_positions[placed.pad_index];
+                // Non-plated through holes have no copper in KiCad.
+                if pad.kind == "np_thru_hole" {
+                    continue;
+                }
+                // KiCad removes copper from unconnected inner layers when a
+                // pad has remove_unused_layers. End layers stay when
+                // keep_end_layers is set; explicit zone_layer_connections and
+                // same-net copper keep a layer flashed.
+                if placed.pad_type == footprint::PadType::ThroughHole && pad.remove_unused_layers {
+                    let first_layer = copper.first().copied();
+                    let last_layer = copper.last().copied();
+                    let net = placed.net_id;
+                    layers.retain(|layer| {
+                        if pad.keep_end_layers
+                            && (Some(*layer) == first_layer || Some(*layer) == last_layer)
+                        {
+                            return true;
+                        }
+                        if pad.zone_layer_connections.contains(layer) {
+                            return true;
+                        }
+                        let Some(net) = net else {
+                            return false;
+                        };
+                        let track = self.tracks.iter().any(|track| {
+                            track.layer == *layer
+                                && track.net_id == net
+                                && board::polygon_distance_to_path(&placed.outline, &track.path)
+                                    <= 1e-6
+                        });
+                        if track {
+                            return true;
+                        }
+                        let arc = self.arcs.iter().any(|arc| {
+                            if arc.layer != *layer || arc.net_id != net {
+                                return false;
+                            }
+                            let path = sample_arc(arc.start, arc.mid, arc.end, 32);
+                            board::polygon_distance_to_path(&placed.outline, &path) <= 1e-6
+                        });
+                        if arc {
+                            return true;
+                        }
+                        let via = self.vias.iter().any(|via| {
+                            via.net_id == Some(net)
+                                && self.via_covers_layer(via, *layer)
+                                && board::polygon_contains(&placed.outline, &via.position)
+                        });
+                        if via {
+                            return true;
+                        }
+                        self.zones.iter().any(|zone| {
+                            zone.keepout.is_none()
+                                && zone.layers.contains(layer)
+                                && zone.net_id == Some(net)
+                                && zone
+                                    .polygons
+                                    .iter()
+                                    .any(|polygon| board::polygon_contains(polygon, &placed.center))
+                        })
+                    });
+                }
                 let label = if placed.number.is_empty() {
                     (placed.pad_index + 1).to_string()
                 } else {
@@ -567,6 +633,7 @@ impl PcbDesign {
                     outline: placed.outline,
                     layers,
                     net_id: placed.net_id,
+                    kind: pad.kind.clone(),
                 });
             }
         }
@@ -803,6 +870,48 @@ mod tests {
         value.as_object_mut().expect("design is an object").remove("rules");
         let old: PcbDesign = serde_json::from_value(value).expect("old design should parse");
         assert_eq!(old.rules, DrcRules::default());
+    }
+
+    #[test]
+    fn through_hole_pad_unused_inner_layers_follow_kicad_rules() {
+        let net = uuid::Uuid::from_u128(7);
+        let mut design = PcbDesign {
+            layers: vec![
+                PcbLayer::new(0, "F.Cu", LayerKind::Copper),
+                PcbLayer::new(1, "In1.Cu", LayerKind::Copper),
+                PcbLayer::new(2, "In2.Cu", LayerKind::Copper),
+                PcbLayer::new(31, "B.Cu", LayerKind::Copper),
+            ],
+            stackup: core::Stackup { layers: vec![0, 1, 2, 31] },
+            footprints: vec![crate::Footprint {
+                id: uuid::Uuid::from_u128(1),
+                reference_designator: "J1".into(),
+                pad_positions: vec![crate::PadPosition {
+                    number: "1".into(),
+                    pad_type: crate::PadType::ThroughHole,
+                    width: 2.0,
+                    height: 2.0,
+                    net_id: Some(net),
+                    remove_unused_layers: true,
+                    keep_end_layers: true,
+                    zone_layer_connections: vec![2],
+                    ..crate::PadPosition::default()
+                }],
+                ..crate::Footprint::default()
+            }],
+            ..PcbDesign::default()
+        };
+        let layers = |design: &PcbDesign| design.pad_copper()[0].layers.clone();
+        assert_eq!(layers(&design), vec![0, 2, 31]);
+
+        design.tracks.push(Track {
+            id: uuid::Uuid::from_u128(2),
+            net_id: net,
+            layer: 1,
+            width: 0.2,
+            path: vec![core::Point::new(0.0, 0.0), core::Point::new(2.0, 0.0)],
+        });
+        assert_eq!(layers(&design), vec![0, 1, 2, 31]);
     }
 
     #[test]

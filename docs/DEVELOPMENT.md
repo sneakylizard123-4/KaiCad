@@ -151,18 +151,18 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **702 tests**, all passing:
+`cargo test --workspace` currently runs **778 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 245 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 70 |
-| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs` and modules) | 120 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 295 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 80 |
+| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs`, `ratsnest.rs` and modules) | 131 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
-| `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 25 |
+| `renderer` (`src/lib.rs`, `framebuffer.rs` and modules) | 30 |
 | `schematic` (`src/lib.rs` and modules) | 54 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
@@ -347,8 +347,10 @@ preview, split and 45° dogleg context actions edit wire geometry, and automatic
 junctions normalize after edits, and whole wire segments drag with live preview and junction maintenance. Lasso selection selects fully enclosed objects with a freehand polygon; the Net Navigator lists derived class assignments. Pin selection
 and T-interior connection handling, explicit class precedence/override editing and schematic-to-PCB rule
 transfer, complete rule-area semantics, remaining graphic tool dialogs and
-text boxes/tables/images, a full symbol library manager/editor, reused-sheet
-annotation/instance tables and cross-probing are not implemented.
+text boxes/tables/images, a full symbol library manager/editor, back annotation
+and cross-probing are not implemented. Forward annotation (Tools → Update PCB
+from Schematic... or `F8`) updates footprints, values, nets and pad nets in the
+project board by reference designator.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -413,9 +415,8 @@ view auto-fits the board while the 2D views support zoom and pan; schematic
 T-interior connection handling, remaining graphic
 tool dialogs and text boxes/tables/images, explicit class precedence/override
 editing and schematic-to-PCB rule transfer, complete
-rule-area semantics, pin selection, a full symbol library manager/editor,
-reused-sheet annotation/instance tables and full import/export workflows are
-not implemented; cross-probing is not implemented;
+rule-area semantics, pin selection, a full symbol library manager/editor and
+full import/export workflows are not implemented; back annotation and cross-probing are not implemented (forward annotation of footprints, values, nets and pad nets from the schematic is implemented, but it matches by reference designator and has no options dialog);
 native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and
@@ -592,14 +593,29 @@ Import warnings on stderr are part of the result, not noise. Known limits:
 
 - Zones, fills, keepouts, copper arcs, top-level line/rectangle/circle/arc/
   polygon/text graphics, standard pad shapes and project DRC rules are modeled
-  semantically. DRC checks copper arcs, zone fills and keepouts and applies
-  project `min_clearance`, `min_track_width` and `min_via_annular_width`.
+  semantically. DRC checks copper arcs, zone fills and keepouts. It applies
+  project `min_clearance`, `min_track_width` and `min_via_annular_width`, the
+  `.kicad_pro` Default and named netclass clearances (including explicit
+  assignments and wildcard patterns), `min_copper_edge_clearance` against the
+  board outline for tracks, arcs, vias, pads and zone fills, and KiCad's 0.5 µm
+  clearance tolerance. Copper-to-edge checks and zone pouring use a 1 mm edge
+  grid broad phase. Board outlines include footprint Edge.Cuts shapes and
+  sample arcs finely enough to keep chord error below 0.25 µm; board export
+  writes those footprint edges once. Through-hole pads with
+  `remove_unused_layers` drop copper on unconnected inner layers, matching
+  KiCad pad flashing. Non-plated through-hole pads have no copper in DRC,
+  pouring, ratsnest or routing. The board ratsnest (`pcb::build_ratsnest`) uses
+  the same copper layer and pad model to cluster same-net items and reports one
+  line per missing connection; Studio caches it per board revision and draws it
+  on the 2D canvas when Show ratsnest is on.
 - Custom pad primitives, dimensions, groups, images, targets, some setup fields,
-  footprint properties and 3D models are retained in the source document and
-  re-emitted. Footprint line/rect/circle/arc/polygon graphics and Reference/Value
-  field placements are modeled and round-trip; the 2D view draws them with a
-  simplified 3×5 stroke font and without field justification. DRC uses a custom
-  pad's bounding rectangle, and routing still uses each pad's rectangle.
+  unknown footprint metadata and 3D models are retained in the source document
+  and re-emitted. Standard footprint fields and metadata are retained without
+  conversion warnings. Footprint line/rect/circle/arc/polygon graphics and
+  Reference/Value field placements are modeled and round-trip; the 2D view
+  draws them with a simplified 3×5 stroke font and without field justification.
+  DRC uses a custom pad's bounding rectangle, and routing still uses each pad's
+  rectangle.
 - Pad numbers, net names, layer tables and track/via UUIDs are preserved where
   KiCad supplies them. Net UUIDs are derived from net names because KiCad's net
   table has no UUID. KiCad 9 integer net codes and KiCad 10 name-only net

@@ -243,6 +243,7 @@ pub(crate) fn import_eagle_schematic(
             lib_name: String::new(),
             pins: Vec::new(),
             preserved: Vec::new(),
+            instance_references: Vec::new(),
         });
         root.components.push(component_id);
     }

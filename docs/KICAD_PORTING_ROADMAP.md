@@ -182,6 +182,7 @@ Scope:
 
 - Link components, symbols, footprints and pads with stable identities.
 - Add forward annotation ("Update PCB from Schematic") and back annotation.
+  (Forward annotation now exists through the schematic editor with reference matching; back annotation is still open.)
 - Add the standalone/batch Assign Footprints workflow and auto-association
   rules, equivalent to CvPcb where required.
 - Add ratsnest generation and display, net and pin cross-probing, and

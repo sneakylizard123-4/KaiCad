@@ -15,7 +15,9 @@ use pcb::PcbDesign;
 use uuid::Uuid;
 
 use super::library_table::{LibraryTable, LibraryTableKind};
-use super::schematic::{SchematicImport, load_schematic, write_schematic};
+use super::schematic::{
+    SchematicImport, load_schematic, merge_shared_instance_tables, write_schematic,
+};
 use super::{ParseError, ProjectFile, load_pcb, write_pcb};
 
 /// A loaded KiCad project hierarchy.
@@ -78,7 +80,7 @@ impl ProjectBundle {
             _ => (None, None),
         };
         if let (Some(project), Some(board)) = (&project, &mut board) {
-            board.rules = project.drc_rules();
+            project.apply_to_board(board);
         }
 
         Ok(Self {
@@ -123,25 +125,25 @@ impl ProjectBundle {
             .unwrap_or_else(|| PathBuf::from("project.kicad_sch"));
         write_document(&root_document, output_dir.join(root_name))?;
 
-        let mut written_files = BTreeSet::new();
+        let mut groups: Vec<(String, Vec<&Sheet>)> = Vec::new();
         for sheet in self.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()) {
-            let Some(source) = &sheet.source else {
-                continue;
-            };
-            if sheet.file_name.is_empty() {
+            if sheet.source.is_none() || sheet.file_name.is_empty() {
                 continue;
             }
-            let path = output_dir.join(&sheet.file_name);
-            if !written_files.insert(path.clone()) {
-                continue;
+            match groups.iter_mut().find(|(file_name, _)| *file_name == sheet.file_name) {
+                Some((_, sheets)) => sheets.push(sheet),
+                None => groups.push((sheet.file_name.clone(), vec![sheet])),
             }
-            let document = self.document_for(sheet, false);
+        }
+        for (file_name, instances) in groups {
+            let path = output_dir.join(&file_name);
+            let mut document = self.document_for(instances[0], false);
+            merge_shared_instance_tables(&self.schematic, &mut document, &instances);
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            let _ = source;
             write_document(&document, path)?;
         }
 
@@ -379,6 +381,22 @@ fn has_ancestor_file(
     false
 }
 
+/// Use the reference recorded for one instance path, when the file has one.
+fn apply_instance_references(components: &mut [core::component::Component], instance_path: &str) {
+    for component in components {
+        let Some(reference) = component.instance_reference(instance_path).map(str::to_string)
+        else {
+            continue;
+        };
+        component.reference_designator = reference.clone();
+        for property in &mut component.properties {
+            if property.name == "Reference" {
+                property.value = reference.clone();
+            }
+        }
+    }
+}
+
 fn instance_uuid(instance_id: Uuid, kind: &str, original: Uuid) -> Uuid {
     Uuid::new_v5(&instance_id, format!("kaicad-reused-sheet|{kind}|{original}").as_bytes())
 }
@@ -419,7 +437,8 @@ fn remap_reused_instance(
             | core::sheet::SheetGraphic::Arc { id, .. }
             | core::sheet::SheetGraphic::Text { id, .. }
             | core::sheet::SheetGraphic::TextBox { id, .. }
-            | core::sheet::SheetGraphic::Image { id, .. } => {
+            | core::sheet::SheetGraphic::Image { id, .. }
+            | core::sheet::SheetGraphic::Table { id, .. } => {
                 *id = instance_uuid(instance_id, "graphic", *id);
             }
         }
@@ -480,8 +499,19 @@ fn merge_children(
             index += 1;
             continue;
         }
-        let sheet_base =
-            sheet_bases.get(&data.sheets[index].id).cloned().unwrap_or_else(|| base.to_path_buf());
+        let sheet_id = data.sheets[index].id;
+        if !data.sheets[index].instance_pages.is_empty()
+            && let Some(parent_path) =
+                data.sheets[index].parent.and_then(|id| data.sheet_instance_path(id))
+            && let Some(page) = data.sheets[index]
+                .instance_pages
+                .iter()
+                .find(|entry| entry.path == parent_path)
+                .map(|entry| entry.page)
+        {
+            data.sheets[index].page_number = Some(page);
+        }
+        let sheet_base = sheet_bases.get(&sheet_id).cloned().unwrap_or_else(|| base.to_path_buf());
         let path = if Path::new(&file_name).is_absolute() {
             PathBuf::from(&file_name)
         } else {
@@ -511,7 +541,10 @@ fn merge_children(
         }
         let mut child_root = child_data.sheets.remove(0);
         if reused_instance {
-            remap_reused_instance(&mut child_data, &mut child_root, data.sheets[index].id);
+            remap_reused_instance(&mut child_data, &mut child_root, sheet_id);
+        }
+        if let Some(instance_path) = data.sheet_instance_path(sheet_id) {
+            apply_instance_references(&mut child_data.components, &instance_path);
         }
 
         let components = child_root.components.clone();
@@ -724,5 +757,121 @@ mod tests {
             .expect("root sheet");
         assert_eq!(reopened_root.bus_aliases.len(), 1);
         assert_eq!(reopened_root.bus_aliases[0].name, "ROOTBUS");
+    }
+
+    #[test]
+    fn reused_sheet_instance_references_load_and_save_per_path() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("root.kicad_sch");
+        std::fs::write(
+            &root,
+            r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "10000000-0000-0000-0000-000000000020")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (sheet (at 50 50) (size 25 25)
+    (property "Sheetname" "First" (at 50 50 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 50 75 0))
+    (instances (project "demo" (path "/10000000-0000-0000-0000-000000000020" (page "2"))))
+    (uuid "20000000-0000-0000-0000-000000000021"))
+  (sheet (at 100 50) (size 25 25)
+    (property "Sheetname" "Second" (at 100 50 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 100 75 0))
+    (instances (project "demo" (path "/10000000-0000-0000-0000-000000000020" (page "3"))))
+    (uuid "20000000-0000-0000-0000-000000000022"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write root");
+        std::fs::write(
+            directory.path().join("channel.kicad_sch"),
+            r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "30000000-0000-0000-0000-000000000023")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (symbol (lib_id "Device:R") (at 5 5 0) (unit 1)
+    (property "Reference" "R101" (at 5 5 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "1k" (at 5 5 0))
+    (instances (project "demo"
+      (path "/10000000-0000-0000-0000-000000000020/20000000-0000-0000-0000-000000000021" (reference "R101") (unit 1))
+      (path "/10000000-0000-0000-0000-000000000020/20000000-0000-0000-0000-000000000022" (reference "R201") (unit 1))))
+    (uuid "30000000-0000-0000-0000-000000000024"))
+)"#,
+        )
+        .expect("write channel");
+
+        let mut bundle = ProjectBundle::load(&root).expect("load project");
+        let root_id = bundle
+            .schematic
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_none())
+            .expect("root sheet")
+            .id;
+        let instances: Vec<&Sheet> =
+            bundle.schematic.sheets.iter().filter(|sheet| sheet.parent.is_some()).collect();
+        assert_eq!(instances.len(), 2);
+        let first_path = format!("/{root_id}/20000000-0000-0000-0000-000000000021");
+        let second_path = format!("/{root_id}/20000000-0000-0000-0000-000000000022");
+        assert_eq!(
+            bundle.schematic.sheet_instance_path(instances[0].id).as_deref(),
+            Some(first_path.as_str())
+        );
+        assert_eq!(
+            bundle.schematic.sheet_instance_path(instances[1].id).as_deref(),
+            Some(second_path.as_str())
+        );
+        let first_id = bundle.schematic.sheets[1].components[0];
+        let second_id = bundle.schematic.sheets[2].components[0];
+        let reference_of = |bundle: &ProjectBundle, id| {
+            bundle
+                .schematic
+                .components
+                .iter()
+                .find(|component| component.id == id)
+                .expect("component")
+                .reference_designator
+                .clone()
+        };
+        assert_eq!(reference_of(&bundle, first_id), "R101");
+        assert_eq!(reference_of(&bundle, second_id), "R201");
+
+        let second_index = bundle
+            .schematic
+            .components
+            .iter()
+            .position(|component| component.id == second_id)
+            .expect("second component");
+        bundle.schematic.components[second_index].reference_designator = "R301".to_string();
+
+        let output = tempfile::tempdir().expect("output dir");
+        bundle.save(output.path()).expect("save bundle");
+        let child = std::fs::read_to_string(output.path().join("channel.kicad_sch"))
+            .expect("saved child file");
+        assert!(child.contains(&format!("(path \"{first_path}\" (reference \"R101\")")), "{child}");
+        assert!(
+            child.contains(&format!("(path \"{second_path}\" (reference \"R301\")")),
+            "{child}"
+        );
+        let reopened = ProjectBundle::load(output.path().join("root.kicad_sch")).expect("reopen");
+        let reopened_first = reopened.schematic.sheets[1].components[0];
+        let reopened_second = reopened.schematic.sheets[2].components[0];
+        assert_eq!(reference_of(&reopened, reopened_first), "R101");
+        assert_eq!(reference_of(&reopened, reopened_second), "R301");
+
+        let hierarchy_dir = tempfile::tempdir().expect("hierarchy dir");
+        let hierarchy_root = hierarchy_dir.path().join("root.kicad_sch");
+        crate::save_schematic_hierarchy(&bundle.schematic, &hierarchy_root)
+            .expect("save hierarchy");
+        let hierarchy_child =
+            std::fs::read_to_string(hierarchy_dir.path().join("channel.kicad_sch"))
+                .expect("saved hierarchy child");
+        assert!(
+            hierarchy_child.contains(&format!("(path \"{second_path}\" (reference \"R301\")")),
+            "{hierarchy_child}"
+        );
+        let hierarchy_reopened = ProjectBundle::load(&hierarchy_root).expect("reopen hierarchy");
+        let reopened_first = hierarchy_reopened.schematic.sheets[1].components[0];
+        let reopened_second = hierarchy_reopened.schematic.sheets[2].components[0];
+        assert_eq!(reference_of(&hierarchy_reopened, reopened_first), "R101");
+        assert_eq!(reference_of(&hierarchy_reopened, reopened_second), "R301");
     }
 }

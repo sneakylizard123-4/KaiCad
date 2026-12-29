@@ -76,20 +76,32 @@ pub(crate) fn text_size(transform: &SchematicTransform, height_mm: f64) -> FontI
     FontId::proportional(mm(transform, height_mm * EM_PER_TEXT_HEIGHT).max(1.0))
 }
 
-pub(crate) fn draw_grid(
-    painter: &egui::Painter,
-    viewport: Rect,
-    transform: &SchematicTransform,
-    visible: bool,
-    pitch_mm: f64,
-    grid_color: Color32,
-) {
-    if !visible || !pitch_mm.is_finite() || pitch_mm <= 0.0 {
-        return;
+/// Screen gap under which grid dots merge into a solid tint and are hidden.
+///
+/// KiCad keeps the dot grid visible at the default fit view. At the 1.27 mm
+/// schematic grid that gap is about 4 px for a typical window, so hiding only
+/// below 3 px keeps the grid on screen at fit and when zoomed out a little.
+const MIN_GRID_PITCH_PX: f32 = 3.0;
+/// Upper bound on dots per frame. Above it the grid is hidden as a whole; it
+/// is never drawn for just part of the viewport.
+const MAX_GRID_DOTS: usize = 150_000;
+
+/// First visible grid dot and its repetition across the viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GridDots {
+    first: Pos2,
+    step: f32,
+    columns: usize,
+    rows: usize,
+}
+
+fn grid_dots(transform: &SchematicTransform, viewport: Rect, pitch_mm: f64) -> Option<GridDots> {
+    if !pitch_mm.is_finite() || pitch_mm <= 0.0 {
+        return None;
     }
-    let pitch_px = mm(transform, pitch_mm);
-    if pitch_px < 10.0 {
-        return;
+    let step = mm(transform, pitch_mm);
+    if !step.is_finite() || step < MIN_GRID_PITCH_PX {
+        return None;
     }
     let origin = viewport.min;
     let left = transform.screen_to_schematic(0.0, 0.0);
@@ -98,17 +110,46 @@ pub(crate) fn draw_grid(
     let (min_y, max_y) = (left[1].min(right[1]), left[1].max(right[1]));
     let start_x = (min_x / pitch_mm).floor() * pitch_mm;
     let start_y = (min_y / pitch_mm).floor() * pitch_mm;
-    let mut painted = 0_usize;
-    let mut x = start_x;
-    while x <= max_x && painted < 4_000 {
-        let mut y = start_y;
-        while y <= max_y && painted < 4_000 {
-            painter.circle_filled(point(transform, origin, x, y), 0.7, grid_color);
-            painted += 1;
-            y += pitch_mm;
-        }
-        x += pitch_mm;
+    let columns = (((max_x - start_x) / pitch_mm).floor() + 1.0).max(0.0) as usize;
+    let rows = (((max_y - start_y) / pitch_mm).floor() + 1.0).max(0.0) as usize;
+    if columns == 0 || rows == 0 || columns.saturating_mul(rows) > MAX_GRID_DOTS {
+        return None;
     }
+    Some(GridDots { first: point(transform, origin, start_x, start_y), step, columns, rows })
+}
+
+pub(crate) fn draw_grid(
+    painter: &egui::Painter,
+    viewport: Rect,
+    transform: &SchematicTransform,
+    visible: bool,
+    pitch_mm: f64,
+    grid_color: Color32,
+) {
+    if !visible {
+        return;
+    }
+    let Some(dots) = grid_dots(transform, viewport, pitch_mm) else {
+        return;
+    };
+    // One mesh keeps a dense grid cheap: thousands of separate circle shapes
+    // would cost more than the rest of the schematic on every pan frame.
+    let mut mesh = egui::epaint::Mesh::default();
+    let radius = 0.7_f32;
+    for column in 0..dots.columns {
+        let x = dots.first.x + column as f32 * dots.step;
+        for row in 0..dots.rows {
+            let center = Pos2::new(x, dots.first.y + row as f32 * dots.step);
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(center - egui::vec2(radius, radius), grid_color);
+            mesh.colored_vertex(center + egui::vec2(radius, -radius), grid_color);
+            mesh.colored_vertex(center + egui::vec2(radius, radius), grid_color);
+            mesh.colored_vertex(center + egui::vec2(-radius, radius), grid_color);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Paint KiCad 10.99's built-in default A4 drawing sheet in page coordinates.
@@ -295,5 +336,89 @@ mod tests {
             });
         });
         assert_eq!(Point::new(0.0, 0.0).x, 0.0);
+    }
+
+    fn fit_transform(data: &SchematicData, size: [f64; 2]) -> SchematicTransform {
+        SchematicTransform::for_view(data, size[0], size[1], renderer::BoardView::default())
+            .expect("transform")
+    }
+
+    #[test]
+    fn grid_shows_at_fit_zoom_and_covers_the_whole_viewport() {
+        let data = SchematicData::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 650.0));
+        let transform = fit_transform(&data, [900.0, 650.0]);
+        let dots = grid_dots(&transform, viewport, 1.27).expect("grid must show at fit zoom");
+        assert!(dots.step >= MIN_GRID_PITCH_PX);
+        assert!(dots.first.x <= viewport.left());
+        assert!(dots.first.y <= viewport.top());
+        let right = dots.first.x + (dots.columns - 1) as f32 * dots.step;
+        let bottom = dots.first.y + (dots.rows - 1) as f32 * dots.step;
+        assert!(right >= viewport.right() - dots.step, "grid stops before the right edge");
+        assert!(bottom >= viewport.bottom() - dots.step, "grid stops before the bottom edge");
+    }
+
+    #[test]
+    fn grid_hides_only_when_dots_would_overlap() {
+        let data = SchematicData::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 650.0));
+        let fit = fit_transform(&data, [900.0, 650.0]);
+        assert!(grid_dots(&fit, viewport, 1.27).is_some());
+        assert!(grid_dots(&fit, viewport, 2.54).is_some());
+        let out = SchematicTransform::for_view(
+            &data,
+            900.0,
+            650.0,
+            renderer::BoardView { zoom: 0.5, ..Default::default() },
+        )
+        .expect("transform");
+        assert!(grid_dots(&out, viewport, 1.27).is_none());
+        assert!(grid_dots(&fit, viewport, 0.254).is_none());
+        assert!(grid_dots(&fit, viewport, f64::NAN).is_none());
+        assert!(grid_dots(&fit, viewport, 0.0).is_none());
+    }
+
+    #[test]
+    fn grid_paints_one_complete_mesh_at_fit_zoom() {
+        fn meshes(shape: &egui::Shape, found: &mut Vec<(usize, Rect)>) {
+            match shape {
+                egui::Shape::Mesh(mesh) => {
+                    let mut bounds = Rect::NOTHING;
+                    for vertex in &mesh.vertices {
+                        bounds.extend_with(vertex.pos);
+                    }
+                    found.push((mesh.vertices.len(), bounds));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        meshes(shape, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let data = SchematicData::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 650.0));
+        let transform = fit_transform(&data, [900.0, 650.0]);
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput { screen_rect: Some(viewport), ..egui::RawInput::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_grid(ui.painter(), viewport, &transform, true, 1.27, Color32::WHITE);
+                });
+            },
+        );
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            meshes(&clipped.shape, &mut found);
+        }
+        let (vertices, bounds) =
+            found.into_iter().next().expect("grid mesh must be painted at fit zoom");
+        let dots = grid_dots(&transform, viewport, 1.27).expect("dots");
+        assert_eq!(vertices, dots.columns * dots.rows * 4);
+        assert!(bounds.right() >= viewport.right() - dots.step);
+        assert!(bounds.bottom() >= viewport.bottom() - dots.step);
     }
 }

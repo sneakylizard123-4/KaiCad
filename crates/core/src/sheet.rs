@@ -8,6 +8,12 @@ use uuid::Uuid;
 pub struct Sheet {
     pub id: Uuid,
     pub name: String,
+    /// Explicit page number saved in the sheet instance, when set.
+    #[serde(default)]
+    pub page_number: Option<u32>,
+    /// Per-parent-instance page table from the `(instances ...)` node.
+    #[serde(default)]
+    pub instance_pages: Vec<SheetInstancePage>,
     pub parent: Option<Uuid>,
     pub children: Vec<Uuid>,
     pub components: Vec<Uuid>,
@@ -52,13 +58,92 @@ pub struct Sheet {
     /// Source constructs with no KaiCad model field, retained for export.
     #[serde(default)]
     pub preserved: Vec<crate::PreservedNode>,
+    /// Persistent groups of objects drawn on this sheet.
+    #[serde(default)]
+    pub groups: Vec<SheetGroup>,
     /// Source document for a child sheet file, retained for bundle export.
     #[serde(default)]
     pub source: Option<crate::SourceDocument>,
 }
 
+/// One page-number record from a sheet symbol's `(instances ...)` node.
+///
+/// KiCad keys page numbers by the instance path of the parent sheet, so a
+/// sheet symbol inside a reused sheet has one record per parent instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetInstancePage {
+    /// Project name stored in the source node; may be empty.
+    #[serde(default)]
+    pub project: String,
+    /// Parent sheet instance path, for example `/root-uuid`.
+    pub path: String,
+    /// Explicit page number for this parent instance.
+    pub page: u32,
+    /// Unmodelled children such as variants, retained for export.
+    #[serde(default)]
+    pub preserved: Vec<crate::PreservedNode>,
+}
+
+impl Sheet {
+    /// Explicit page number for one parent instance path.
+    pub fn page_for_path(&self, path: &str) -> Option<u32> {
+        self.instance_pages
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.page)
+            .or(self.page_number)
+    }
+
+    /// Set or clear the page number for one parent instance path.
+    ///
+    /// Adds a table entry when the sheet already has a page table, or when
+    /// `page` is set and the table is empty. Returns `true` when anything
+    /// changed.
+    pub fn set_page_for_path(&mut self, path: &str, page: Option<u32>) -> bool {
+        let before = (self.page_number, self.instance_pages.clone());
+        match page {
+            Some(page) => {
+                self.page_number = Some(page);
+                if let Some(entry) = self.instance_pages.iter_mut().find(|entry| entry.path == path)
+                {
+                    entry.page = page;
+                } else if !self.instance_pages.is_empty() {
+                    let project = self
+                        .instance_pages
+                        .first()
+                        .map(|entry| entry.project.clone())
+                        .unwrap_or_default();
+                    self.instance_pages.push(SheetInstancePage {
+                        project,
+                        path: path.to_string(),
+                        page,
+                        preserved: Vec::new(),
+                    });
+                }
+            }
+            None => {
+                self.instance_pages.retain(|entry| entry.path != path);
+                self.page_number = None;
+            }
+        }
+        before != (self.page_number, self.instance_pages.clone())
+    }
+}
+
 fn default_sheet_pin_font_size() -> f64 {
     1.27
+}
+
+/// A named persistent group of schematic objects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetGroup {
+    /// Stable group UUID.
+    pub id: Uuid,
+    /// Display name saved in the `(group ...)` record.
+    pub name: String,
+    /// UUIDs of the member objects on the sheet.
+    #[serde(default)]
+    pub members: Vec<Uuid>,
 }
 
 /// A hierarchical sheet pin drawn on a child-sheet symbol border.
@@ -568,6 +653,67 @@ pub enum SheetGraphic {
         #[serde(default)]
         preserved: Vec<crate::PreservedNode>,
     },
+    /// A table of text cells with borders and optional grid lines.
+    Table {
+        /// Stable object UUID.
+        id: Uuid,
+        /// Top-left table corner in schematic millimetres.
+        position: crate::geometry::Point,
+        /// Width of each column in millimetres, left to right.
+        column_widths: Vec<f64>,
+        /// Height of each row in millimetres, top to bottom.
+        row_heights: Vec<f64>,
+        /// Cells in row-major order. The count is rows times columns.
+        cells: Vec<SheetTableCell>,
+        /// Whether the outer table border is drawn.
+        #[serde(default = "default_bool_true")]
+        border_external: bool,
+        /// Whether the line below the first row is drawn.
+        #[serde(default = "default_bool_true")]
+        border_header: bool,
+        /// Whether row separator lines are drawn.
+        #[serde(default = "default_bool_true")]
+        separator_rows: bool,
+        /// Whether column separator lines are drawn.
+        #[serde(default = "default_bool_true")]
+        separator_cols: bool,
+        /// Outer border stroke width in millimetres; zero means default.
+        #[serde(default)]
+        border_width: f64,
+        /// Grid separator stroke width in millimetres; zero means default.
+        #[serde(default)]
+        separator_width: f64,
+        /// Source unmodelled fields.
+        #[serde(default)]
+        preserved: Vec<crate::PreservedNode>,
+    },
+}
+
+fn default_bool_true() -> bool {
+    true
+}
+
+/// One cell of a schematic text table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SheetTableCell {
+    /// Cell text.
+    pub text: String,
+    /// Number of columns this cell spans; zero marks a covered cell.
+    #[serde(default = "default_table_span")]
+    pub col_span: u32,
+    /// Number of rows this cell spans; zero marks a covered cell.
+    #[serde(default = "default_table_span")]
+    pub row_span: u32,
+    /// Cell text rotation in degrees.
+    #[serde(default)]
+    pub rotation: f64,
+    /// Text height in millimetres.
+    #[serde(default = "default_sheet_text_size")]
+    pub font_size: f64,
+}
+
+fn default_table_span() -> u32 {
+    1
 }
 
 fn default_sheet_image_scale() -> f64 {
@@ -589,7 +735,8 @@ impl SheetGraphic {
             | Self::Arc { id, .. }
             | Self::Text { id, .. }
             | Self::TextBox { id, .. }
-            | Self::Image { id, .. } => *id,
+            | Self::Image { id, .. }
+            | Self::Table { id, .. } => *id,
         }
     }
 
@@ -602,8 +749,74 @@ impl SheetGraphic {
             | Self::Circle { width, .. }
             | Self::Arc { width, .. }
             | Self::TextBox { width, .. } => *width,
+            Self::Table { border_width, .. } => *border_width,
             Self::Text { .. } | Self::Image { .. } => 0.0,
         }
+    }
+}
+
+impl SheetGraphic {
+    /// Build a simple empty table with equal column and row sizes.
+    pub fn new_table(
+        id: Uuid,
+        position: crate::geometry::Point,
+        columns: usize,
+        rows: usize,
+    ) -> Self {
+        let columns = columns.max(1);
+        let rows = rows.max(1);
+        Self::Table {
+            id,
+            position,
+            column_widths: vec![20.32; columns],
+            row_heights: vec![5.08; rows],
+            cells: vec![SheetTableCell::default(); columns * rows],
+            border_external: true,
+            border_header: true,
+            separator_rows: true,
+            separator_cols: true,
+            border_width: 0.0,
+            separator_width: 0.0,
+            preserved: Vec::new(),
+        }
+    }
+
+    /// Total table size in millimetres.
+    pub fn table_size(&self) -> Option<crate::geometry::Point> {
+        let Self::Table { column_widths, row_heights, .. } = self else {
+            return None;
+        };
+        Some(crate::geometry::Point::new(
+            column_widths.iter().copied().sum(),
+            row_heights.iter().copied().sum(),
+        ))
+    }
+
+    /// Text of one table cell, addressed by row and column.
+    pub fn table_cell(&self, row: usize, column: usize) -> Option<&SheetTableCell> {
+        let Self::Table { column_widths, cells, .. } = self else {
+            return None;
+        };
+        let columns = column_widths.len();
+        if columns == 0 {
+            return None;
+        }
+        cells.get(row.checked_mul(columns)?.checked_add(column)?)
+    }
+
+    /// Change the text of one table cell by row and column.
+    pub fn set_table_cell_text(&mut self, row: usize, column: usize, text: &str) -> Option<bool> {
+        let Self::Table { column_widths, cells, .. } = self else {
+            return None;
+        };
+        let columns = column_widths.len();
+        let index = row.checked_mul(columns)?.checked_add(column)?;
+        let cell = cells.get_mut(index)?;
+        if cell.text == text {
+            return Some(false);
+        }
+        cell.text = text.to_string();
+        Some(true)
     }
 }
 

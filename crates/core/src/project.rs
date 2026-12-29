@@ -66,6 +66,39 @@ pub struct SchematicData {
     pub source: Option<crate::source::SourceDocument>,
 }
 
+impl SchematicData {
+    /// Hierarchical instance path of one sheet, for example
+    /// `/root-uuid/sheet-uuid`. The root sheet path is `/<root-uuid>`.
+    ///
+    /// Returns `None` when the sheet is missing or its parent chain loops.
+    pub fn sheet_instance_path(&self, sheet_id: Uuid) -> Option<String> {
+        let mut chain = Vec::new();
+        let mut visited = Vec::new();
+        let mut cursor = Some(sheet_id);
+        while let Some(id) = cursor {
+            if visited.contains(&id) || visited.len() > self.sheets.len() {
+                return None;
+            }
+            let sheet = self.sheets.iter().find(|sheet| sheet.id == id)?;
+            visited.push(id);
+            chain.push(id.to_string());
+            cursor = sheet.parent;
+        }
+        chain.reverse();
+        Some(format!("/{}", chain.join("/")))
+    }
+
+    /// Instance path of the parent sheet of a sheet symbol.
+    ///
+    /// KiCad stores a sheet symbol's page numbers under the instance path of
+    /// its parent sheet. The root sheet has no parent, so this returns `None`
+    /// for it.
+    pub fn sheet_parent_instance_path(&self, sheet_id: Uuid) -> Option<String> {
+        let sheet = self.sheets.iter().find(|sheet| sheet.id == sheet_id)?;
+        sheet.parent.and_then(|parent| self.sheet_instance_path(parent))
+    }
+}
+
 /// High-level PCB design data.
 ///
 /// Footprints themselves are owned by the `pcb` crate; the project only stores

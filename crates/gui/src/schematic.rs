@@ -269,6 +269,8 @@ pub enum SchematicTool {
     Text,
     /// Draw a bordered text box with two clicks.
     TextBox,
+    /// Place a text table with rows and columns.
+    Table,
     /// Place a directive label that assigns design classes.
     DirectiveLabel,
     /// Draw a closed rule area polygon.
@@ -836,6 +838,8 @@ pub struct AnnotationOptions {
     pub numbering: AnnotationNumbering,
     /// Number to start after for [`AnnotationNumbering::FirstFreeAfterStart`].
     pub start_number: u32,
+    /// Keep the units of one multi-unit symbol under one shared reference.
+    pub regroup_units: bool,
 }
 
 impl Default for AnnotationOptions {
@@ -846,6 +850,7 @@ impl Default for AnnotationOptions {
             mode: AnnotationMode::KeepExisting,
             numbering: AnnotationNumbering::FirstFreeAfterStart,
             start_number: 0,
+            regroup_units: false,
         }
     }
 }
@@ -1054,6 +1059,7 @@ impl SchematicDocument {
             lib_name: String::new(),
             pins: Vec::new(),
             preserved: Vec::new(),
+            instance_references: Vec::new(),
         };
         let child = Sheet {
             id: child_id,
@@ -2328,8 +2334,52 @@ impl SchematicDocument {
         }
         let selection = self.hit_test(point, tolerance);
         self.pending_points.clear();
-        self.selections = selection.into_iter().collect();
+        self.selections =
+            selection.map(|hit| self.expanded_group_selection(hit)).unwrap_or_default();
         selection
+    }
+
+    /// Expand one selected object to include every member of its group.
+    fn expanded_group_selection(&self, hit: SchematicSelection) -> Vec<SchematicSelection> {
+        let Some(root) = self.active_sheet() else {
+            return vec![hit];
+        };
+        let member = selection_member_id(hit);
+        let Some(group) = root.groups.iter().find(|group| group.members.contains(&member)) else {
+            return vec![hit];
+        };
+        let mut selections = Vec::new();
+        for id in &group.members {
+            let selection = if self.data.components.iter().any(|component| component.id == *id) {
+                Some(SchematicSelection::Component(*id))
+            } else if root.wires.iter().any(|wire| wire.id == *id) {
+                Some(SchematicSelection::Wire(*id))
+            } else if root.buses.iter().any(|bus| bus.id == *id) {
+                Some(SchematicSelection::Bus(*id))
+            } else if root.bus_entries.iter().any(|entry| entry.id == *id) {
+                Some(SchematicSelection::BusEntry(*id))
+            } else if root.graphics.iter().any(|graphic| graphic.id() == *id) {
+                Some(SchematicSelection::SheetGraphic(*id))
+            } else if root.junctions.iter().any(|junction| junction.id == *id) {
+                Some(SchematicSelection::Junction(*id))
+            } else if root.no_connects.iter().any(|no_connect| no_connect.id == *id) {
+                Some(SchematicSelection::NoConnect(*id))
+            } else if root.labels.iter().any(|label| label.id == *id) {
+                Some(SchematicSelection::Label(*id))
+            } else if root.directive_labels.iter().any(|label| label.id == *id) {
+                Some(SchematicSelection::DirectiveLabel(*id))
+            } else if root.rule_areas.iter().any(|area| area.id == *id) {
+                Some(SchematicSelection::RuleArea(*id))
+            } else {
+                None
+            };
+            if let Some(selection) = selection
+                && !selections.contains(&selection)
+            {
+                selections.push(selection);
+            }
+        }
+        if selections.is_empty() { vec![hit] } else { selections }
     }
 
     /// Add or remove the object under `point` from the current selection.
@@ -2350,10 +2400,15 @@ impl SchematicDocument {
         self.pending_points.clear();
         if let Some(selection) = hit {
             self.tool = SchematicTool::Select;
-            if let Some(index) = self.selections.iter().position(|item| *item == selection) {
-                self.selections.remove(index);
+            let members = self.expanded_group_selection(selection);
+            if members.iter().any(|member| self.selections.contains(member)) {
+                self.selections.retain(|item| !members.contains(item));
             } else {
-                self.selections.push(selection);
+                for member in members {
+                    if !self.selections.contains(&member) {
+                        self.selections.push(member);
+                    }
+                }
             }
         }
         hit
@@ -2860,6 +2915,14 @@ impl SchematicDocument {
                 SchematicSelection::Pin(_, _) => continue,
             }
             removed.push(selection);
+        }
+        let removed_ids: BTreeSet<Uuid> =
+            removed.iter().map(|selection| selection_member_id(*selection)).collect();
+        for sheet in &mut candidate.sheets {
+            for group in &mut sheet.groups {
+                group.members.retain(|member| !removed_ids.contains(member));
+            }
+            sheet.groups.retain(|group| !group.members.is_empty());
         }
         if removed.iter().any(|selection| {
             matches!(selection, SchematicSelection::Wire(_) | SchematicSelection::NoConnect(_))
@@ -3703,15 +3766,11 @@ impl SchematicDocument {
         }
 
         let mut candidate = self.data.clone();
+        let component_id = candidate.components[index].id;
+        let path = self.component_instance_path(component_id);
         let component = &mut candidate.components[index];
         if let Some(reference) = reference {
-            component.reference_designator = reference.to_string();
-            component
-                .properties
-                .iter_mut()
-                .find(|property| property.name == "Reference")
-                .expect("validated Reference field")
-                .value = reference.to_string();
+            set_component_reference(component, path.as_deref(), reference);
         }
         if let Some(value) = value {
             component
@@ -3765,6 +3824,7 @@ impl SchematicDocument {
             .position(|component| component.id == id)
             .ok_or(SchematicEditError::MissingComponent)?;
         let mut candidate = self.data.clone();
+        let path = self.component_instance_path(id);
         let mut changed = false;
         for (raw_name, value) in edits {
             let name = validate_field_name(raw_name)?;
@@ -3824,7 +3884,7 @@ impl SchematicDocument {
                 }
             }
             if name == "Reference" && component.reference_designator != stored_value {
-                component.reference_designator = stored_value.to_string();
+                set_component_reference(component, path.as_deref(), stored_value);
                 changed = true;
             }
         }
@@ -3914,12 +3974,8 @@ impl SchematicDocument {
                 }
                 number += 1;
             };
-            component.reference_designator = reference.clone();
-            for property in &mut component.properties {
-                if property.name == "Reference" {
-                    property.value = reference.clone();
-                }
-            }
+            let path = self.component_instance_path(component.id);
+            set_component_reference(component, path.as_deref(), &reference);
             changed += 1;
         }
         if changed > 0 {
@@ -3954,6 +4010,40 @@ impl SchematicDocument {
             let reference = component.reference_designator.trim();
             if annotated_reference_prefix(reference).is_some() {
                 used.insert(reference.to_string());
+            }
+        }
+        let mut regroup_leader: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+        if options.regroup_units {
+            let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+            for (index, component) in candidate.components.iter().enumerate() {
+                if !scope_set.contains(&component.id) {
+                    continue;
+                }
+                let reference = component.reference_designator.trim();
+                if annotated_reference_prefix(reference).is_none() {
+                    continue;
+                }
+                groups
+                    .entry((component_library_key(component), reference.to_string()))
+                    .or_default()
+                    .push(index);
+            }
+            for indices in groups.values() {
+                if indices.len() < 2 {
+                    continue;
+                }
+                let mut units = BTreeSet::new();
+                let distinct_units = indices.iter().all(|&index| {
+                    let unit = candidate.components[index].placement.unit;
+                    unit > 0 && units.insert(unit)
+                });
+                if !distinct_units {
+                    continue;
+                }
+                let leader = candidate.components[indices[0]].id;
+                for &index in indices {
+                    regroup_leader.insert(candidate.components[index].id, leader);
+                }
             }
         }
         let mut order: Vec<usize> = candidate
@@ -3996,10 +4086,34 @@ impl SchematicDocument {
                 })
                 .then_with(|| a.id.cmp(&b.id))
         });
+        if !regroup_leader.is_empty() {
+            let rank: BTreeMap<Uuid, usize> = order
+                .iter()
+                .enumerate()
+                .map(|(position, &index)| (candidate.components[index].id, position))
+                .collect();
+            let mut groups: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+            for (&member, &leader) in &regroup_leader {
+                groups.entry(leader).or_default().push(member);
+            }
+            regroup_leader.clear();
+            for members in groups.values() {
+                let leader = *members
+                    .iter()
+                    .min_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX))
+                    .expect("non-empty regroup group");
+                for member in members {
+                    regroup_leader.insert(*member, leader);
+                }
+            }
+        }
         let mut kept: BTreeSet<Uuid> = BTreeSet::new();
         if options.mode == AnnotationMode::KeepExisting {
             for &index in &order {
                 let component = &candidate.components[index];
+                if regroup_leader.get(&component.id).is_some_and(|leader| *leader != component.id) {
+                    continue;
+                }
                 let current = component.reference_designator.trim();
                 if annotated_reference_prefix(current).is_some() && used.insert(current.to_string())
                 {
@@ -4008,8 +4122,23 @@ impl SchematicDocument {
             }
         }
         let mut next_number: BTreeMap<String, u32> = BTreeMap::new();
+        let mut group_references: BTreeMap<Uuid, String> = BTreeMap::new();
         let mut changed = 0usize;
         for index in order {
+            let component_id = candidate.components[index].id;
+            let leader = regroup_leader.get(&component_id).copied();
+            if let Some(leader) = leader
+                && leader != component_id
+                && let Some(reference) = group_references.get(&leader).cloned()
+            {
+                let path = self.component_instance_path(component_id);
+                let component = &mut candidate.components[index];
+                if component.reference_designator != reference {
+                    set_component_reference(component, path.as_deref(), &reference);
+                    changed += 1;
+                }
+                continue;
+            }
             let (current, page, kept_existing) = {
                 let component = &candidate.components[index];
                 let page = self
@@ -4023,6 +4152,12 @@ impl SchematicDocument {
                 )
             };
             if kept_existing {
+                if let Some(leader) = leader {
+                    group_references.insert(
+                        leader,
+                        candidate.components[index].reference_designator.trim().to_string(),
+                    );
+                }
                 continue;
             }
             let prefix = annotation_prefix(&current);
@@ -4048,16 +4183,15 @@ impl SchematicDocument {
                 };
                 number = next;
             };
+            if let Some(leader) = leader {
+                group_references.insert(leader, reference.clone());
+            }
+            let path = self.component_instance_path(component_id);
             let component = &mut candidate.components[index];
             if component.reference_designator == reference {
                 continue;
             }
-            component.reference_designator = reference.clone();
-            for property in &mut component.properties {
-                if property.name == "Reference" {
-                    property.value = reference.clone();
-                }
-            }
+            set_component_reference(component, path.as_deref(), &reference);
             changed += 1;
         }
         if changed > 0 {
@@ -4085,12 +4219,8 @@ impl SchematicDocument {
             if component.reference_designator == reference {
                 continue;
             }
-            component.reference_designator = reference.clone();
-            for property in &mut component.properties {
-                if property.name == "Reference" {
-                    property.value = reference.clone();
-                }
-            }
+            let path = self.component_instance_path(component.id);
+            set_component_reference(component, path.as_deref(), &reference);
             changed += 1;
         }
         if changed > 0 {
@@ -4175,12 +4305,8 @@ impl SchematicDocument {
             {
                 continue;
             }
-            component.reference_designator = reference.clone();
-            for property in &mut component.properties {
-                if property.name == "Reference" {
-                    property.value = reference.clone();
-                }
-            }
+            let path = self.component_instance_path(component.id);
+            set_component_reference(component, path.as_deref(), &reference);
             changed += 1;
         }
         if changed > 0 {
@@ -4702,6 +4828,124 @@ impl SchematicDocument {
         }
         self.copy_selection()?;
         self.paste_clipboard(offset)
+    }
+
+    /// Group the selected objects as one persistent, named group.
+    ///
+    /// After a click on any member, every member becomes selected. Members
+    /// leave any older group. At least two different objects are required.
+    pub fn group_selected(&mut self) -> Result<Uuid, SchematicEditError> {
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut members = Vec::new();
+        for selection in &self.selections {
+            let id = selection_member_id(*selection);
+            if !members.contains(&id) {
+                members.push(id);
+            }
+        }
+        if members.len() < 2 {
+            return Err(SchematicEditError::TooFewSelected { required: 2 });
+        }
+        let mut candidate = self.data.clone();
+        let sheet = &mut candidate.sheets[index];
+        for group in &mut sheet.groups {
+            group.members.retain(|member| !members.contains(member));
+        }
+        sheet.groups.retain(|group| !group.members.is_empty());
+        let mut ordinal = sheet.groups.len() + 1;
+        let name = loop {
+            let candidate_name = format!("Group {ordinal}");
+            if !sheet.groups.iter().any(|group| group.name == candidate_name) {
+                break candidate_name;
+            }
+            ordinal += 1;
+        };
+        let id = Uuid::new_v5(
+            &sheet.id,
+            format!("kaicad-sheet-group|{name}|{}|{}", members.len(), sheet.groups.len())
+                .as_bytes(),
+        );
+        sheet.groups.push(core::sheet::SheetGroup { id, name, members });
+        self.commit_candidate(candidate);
+        Ok(id)
+    }
+
+    /// Remove every group that contains a selected object as one undoable edit.
+    ///
+    /// Returns the number of removed groups. A no-op adds no history.
+    pub fn ungroup_selected(&mut self) -> Result<usize, SchematicEditError> {
+        if self.selections.is_empty() {
+            return Err(SchematicEditError::NoSelection);
+        }
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let selected: BTreeSet<Uuid> =
+            self.selections.iter().map(|selection| selection_member_id(*selection)).collect();
+        let mut candidate = self.data.clone();
+        let before = candidate.sheets[index].groups.len();
+        candidate.sheets[index]
+            .groups
+            .retain(|group| !group.members.iter().any(|member| selected.contains(member)));
+        let removed = before - candidate.sheets[index].groups.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.commit_candidate(candidate);
+        Ok(removed)
+    }
+
+    /// Duplicate the selected objects in a rows by columns array.
+    ///
+    /// The original objects stay at the top-left cell. Each new copy has fresh
+    /// deterministic UUIDs and the whole array is one undoable edit. All copies
+    /// stay selected.
+    pub fn create_array(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        spacing_x: f64,
+        spacing_y: f64,
+    ) -> Result<usize, SchematicEditError> {
+        if rows == 0 || columns == 0 || rows > 50 || columns > 50 || rows * columns <= 1 {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if !spacing_x.is_finite() || !spacing_y.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if rows > 1 && spacing_y == 0.0 {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if columns > 1 && spacing_x == 0.0 {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if self.selections.is_empty() {
+            return Err(SchematicEditError::NoSelection);
+        }
+        self.copy_selection()?;
+        let before = self.data.clone();
+        let history_len = self.undo_stack.len();
+        let mut all_selected = self.selections.clone();
+        for row in 0..rows {
+            for column in 0..columns {
+                if row == 0 && column == 0 {
+                    continue;
+                }
+                let offset = Point::new(column as f64 * spacing_x, row as f64 * spacing_y);
+                self.paste_clipboard(offset)?;
+                for selection in &self.selections {
+                    if !all_selected.contains(selection) {
+                        all_selected.push(*selection);
+                    }
+                }
+            }
+        }
+        let final_data = self.data.clone();
+        self.undo_stack.truncate(history_len);
+        self.redo_stack.clear();
+        self.data = before;
+        self.commit_candidate(final_data);
+        self.selections = all_selected;
+        self.tool = SchematicTool::Select;
+        Ok(self.selections.len())
     }
 
     /// Resolve a wire point, optionally bypassing snapping for this event.
@@ -5367,6 +5611,138 @@ impl SchematicDocument {
         Ok(id)
     }
 
+    /// Place a 2 by 2 text table with an undoable edit.
+    pub fn place_sheet_table(&mut self, position: Point) -> Result<Uuid, SchematicEditError> {
+        self.place_sheet_table_with_cells(
+            position,
+            &[vec![String::new(), String::new()], vec![String::new(), String::new()]],
+        )
+    }
+
+    /// Place a text table from row data as one undoable edit.
+    ///
+    /// Rows must be non-empty and all have the same column count. Every column
+    /// is 20.32 mm wide and every row is 5.08 mm high.
+    pub fn place_sheet_table_with_cells(
+        &mut self,
+        position: Point,
+        rows: &[Vec<String>],
+    ) -> Result<Uuid, SchematicEditError> {
+        let columns = rows.first().map(Vec::len).unwrap_or(0);
+        if rows.is_empty() || columns == 0 || columns > 64 || rows.len() > 64 {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if rows.iter().any(|row| row.len() != columns) {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let position = self.snap_wire_point(position)?;
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let sheet = &self.data.sheets[index];
+        let id = sheet_graphic_uuid(sheet, "table", sheet.graphics.len());
+        let cells = rows
+            .iter()
+            .flat_map(|row| {
+                row.iter().map(|text| core::sheet::SheetTableCell {
+                    text: text.clone(),
+                    ..core::sheet::SheetTableCell::default()
+                })
+            })
+            .collect();
+        self.commit_sheet_graphic(SheetGraphic::Table {
+            id,
+            position,
+            column_widths: vec![20.32; columns],
+            row_heights: vec![5.08; rows.len()],
+            cells,
+            border_external: true,
+            border_header: true,
+            separator_rows: true,
+            separator_cols: true,
+            border_width: 0.0,
+            separator_width: 0.0,
+            preserved: Vec::new(),
+        })?;
+        Ok(id)
+    }
+
+    /// Replace the selected table's cells from tab-separated rows.
+    ///
+    /// Rows are separated by newlines and columns by tabs. The shape must match
+    /// the current table so no cells are added or removed.
+    pub fn set_selected_table_text(&mut self, text: &str) -> Result<bool, SchematicEditError> {
+        let Some(SchematicSelection::SheetGraphic(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let Some(SheetGraphic::Table { column_widths, row_heights, .. }) =
+            self.data.sheets[index].graphics.iter().find(|graphic| graphic.id() == id)
+        else {
+            return Err(SchematicEditError::InvalidPoint);
+        };
+        let columns = column_widths.len();
+        let rows = row_heights.len();
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != rows {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let mut values = Vec::with_capacity(rows * columns);
+        for line in lines {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() != columns {
+                return Err(SchematicEditError::InvalidPoint);
+            }
+            values.extend(fields.into_iter().map(str::to_string));
+        }
+        let mut candidate = self.data.clone();
+        let Some(graphic) =
+            candidate.sheets[index].graphics.iter_mut().find(|graphic| graphic.id() == id)
+        else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let SheetGraphic::Table { cells, .. } = graphic else {
+            return Err(SchematicEditError::InvalidPoint);
+        };
+        let mut changed = false;
+        for (cell, value) in cells.iter_mut().zip(values) {
+            if cell.text != value {
+                cell.text = value;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Change one cell of the selected table as one undoable edit.
+    pub fn set_selected_table_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        text: &str,
+    ) -> Result<bool, SchematicEditError> {
+        let Some(SchematicSelection::SheetGraphic(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let index = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let Some(graphic) =
+            candidate.sheets[index].graphics.iter_mut().find(|graphic| graphic.id() == id)
+        else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let Some(changed) = graphic.set_table_cell_text(row, column, text) else {
+            return Err(SchematicEditError::InvalidPoint);
+        };
+        if !changed {
+            return Ok(false);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
     /// Handle one click in the two-click text box tool.
     pub fn text_box_click(
         &mut self,
@@ -5883,6 +6259,25 @@ impl SchematicDocument {
                     }
                 }
             }
+            SheetGraphic::Table {
+                border_width: stored_width,
+                separator_width: stored_separator,
+                ..
+            } => {
+                if fill.is_some() || rotation.is_some() || font_size.is_some() {
+                    return Err(SchematicEditError::InvalidPoint);
+                }
+                if let Some(value) = width {
+                    if *stored_width != value {
+                        *stored_width = value;
+                        changed = true;
+                    }
+                    if *stored_separator != value {
+                        *stored_separator = value;
+                        changed = true;
+                    }
+                }
+            }
             SheetGraphic::TextBox {
                 width: stored_width,
                 fill: stored_fill,
@@ -6216,6 +6611,7 @@ impl SchematicDocument {
             lib_name: String::new(),
             pins: Vec::new(),
             preserved: Vec::new(),
+            instance_references: Vec::new(),
         };
         candidate.components.push(component);
         candidate.sheets[index].components.push(id);
@@ -6254,6 +6650,23 @@ impl SchematicDocument {
     ) -> Result<Uuid, SchematicEditError> {
         let parent_id = self.active_sheet_id().ok_or(SchematicEditError::NoRootSheet)?;
         self.create_sheet_under(parent_id, name, file_name, position, size)
+    }
+
+    /// Return the UUID of the root sheet.
+    pub fn root_sheet_id(&self) -> Option<Uuid> {
+        self.root_sheet_index().map(|index| self.data.sheets[index].id)
+    }
+
+    /// Create a new top-level child sheet under the root sheet as one undoable edit.
+    pub fn create_top_level_sheet(
+        &mut self,
+        name: &str,
+        file_name: Option<&str>,
+        position: Point,
+        size: Point,
+    ) -> Result<Uuid, SchematicEditError> {
+        let root_id = self.root_sheet_id().ok_or(SchematicEditError::NoRootSheet)?;
+        self.create_sheet_under(root_id, name, file_name, position, size)
     }
 
     /// Create a child sheet under an explicit parent sheet as one undoable edit.
@@ -6424,6 +6837,43 @@ impl SchematicDocument {
         Ok(true)
     }
 
+    /// Set or clear an explicit sheet page number as one undoable edit.
+    ///
+    /// `None` restores automatic numbering. Explicit pages must be greater than
+    /// zero.
+    pub fn set_sheet_page_number(
+        &mut self,
+        sheet_id: Uuid,
+        page_number: Option<u32>,
+    ) -> Result<bool, SchematicEditError> {
+        if page_number == Some(0) {
+            return Err(SchematicEditError::InvalidSheet);
+        }
+        let parent_path = self.data.sheet_parent_instance_path(sheet_id);
+        let mut candidate = self.data.clone();
+        let Some(sheet) = candidate.sheets.iter_mut().find(|sheet| sheet.id == sheet_id) else {
+            return Err(SchematicEditError::InvalidSheet);
+        };
+        let changed = match parent_path.as_deref() {
+            Some(path) => sheet.set_page_for_path(path, page_number),
+            None => {
+                let changed = sheet.page_number != page_number;
+                sheet.page_number = page_number;
+                changed
+            }
+        };
+        if !changed {
+            return Ok(false);
+        }
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Effective page number for every loaded sheet, including overrides.
+    pub fn sheet_pages(&self) -> BTreeMap<Uuid, u32> {
+        sheet_page_numbers(&self.data)
+    }
+
     /// Delete a child sheet and all of its descendants as one undoable edit.
     ///
     /// Components owned by removed sheets are removed from the schematic.
@@ -6504,6 +6954,44 @@ impl SchematicDocument {
     /// `offset` is the number of sibling positions to move. Moves past the ends
     /// clamp to the first or last sibling. Returns `true` when the order
     /// changed. The root sheet cannot be moved.
+    /// Move a child sheet to a sibling position (zero-based) as one undoable edit.
+    pub fn move_sheet_to(
+        &mut self,
+        sheet_id: Uuid,
+        target_position: usize,
+    ) -> Result<bool, SchematicEditError> {
+        let sheet = self
+            .data
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == sheet_id)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        let parent = sheet.parent.ok_or(SchematicEditError::InvalidSheet)?;
+        let parent_sheet = self
+            .data
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == parent)
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        let mut order: Vec<Uuid> = parent_sheet
+            .children
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.data.sheets.iter().any(|sheet| sheet.id == *id && sheet.parent == Some(parent))
+            })
+            .collect();
+        for sheet in &self.data.sheets {
+            if sheet.parent == Some(parent) && !order.contains(&sheet.id) {
+                order.push(sheet.id);
+            }
+        }
+        let current =
+            order.iter().position(|id| *id == sheet_id).ok_or(SchematicEditError::InvalidSheet)?;
+        let target = target_position.min(order.len().saturating_sub(1));
+        self.move_sheet(sheet_id, target as isize - current as isize)
+    }
+
     pub fn move_sheet(
         &mut self,
         sheet_id: Uuid,
@@ -6681,7 +7169,8 @@ impl SchematicDocument {
                 changed = true;
             }
             if name == "Reference" && component.reference_designator != stored_value {
-                component.reference_designator = stored_value.to_string();
+                let path = self.component_instance_path(component.id);
+                set_component_reference(component, path.as_deref(), stored_value);
                 changed = true;
             }
         }
@@ -6811,11 +7300,15 @@ impl SchematicDocument {
                 component.properties = properties;
                 changed = true;
             }
-            if let Some(reference) =
-                component.properties.iter().find(|property| property.name == "Reference")
-                && component.reference_designator != reference.value
-            {
-                component.reference_designator = reference.value.clone();
+            let reference_change = component
+                .properties
+                .iter()
+                .find(|property| property.name == "Reference")
+                .map(|property| property.value.clone())
+                .filter(|reference| component.reference_designator != *reference);
+            if let Some(reference) = reference_change {
+                let path = self.component_instance_path(component.id);
+                set_component_reference(component, path.as_deref(), &reference);
                 changed = true;
             }
             let placement_count = component.property_placements.len();
@@ -7076,7 +7569,8 @@ impl SchematicDocument {
             }
             set_or_insert_property(&mut component.properties, name, &stored);
             if name == "Reference" {
-                component.reference_designator = stored;
+                let path = self.component_instance_path(component.id);
+                set_component_reference(component, path.as_deref(), &stored);
             }
             changed += 1;
         }
@@ -7179,7 +7673,8 @@ impl SchematicDocument {
                     && next.chars().count() <= REFERENCE_MAX_LEN
                     && !next.chars().any(char::is_whitespace)
                 {
-                    component.reference_designator = next;
+                    let path = self.component_instance_path(component.id);
+                    set_component_reference(component, path.as_deref(), &next);
                     changed += 1;
                 }
             }
@@ -7508,6 +8003,12 @@ impl SchematicDocument {
             .or_else(|| self.root_sheet_index().map(|index| self.data.sheets[index].id))
     }
 
+    /// Hierarchical instance path of the sheet that owns a component.
+    pub fn component_instance_path(&self, component_id: Uuid) -> Option<String> {
+        let sheet_id = self.sheet_of_component(component_id)?;
+        self.data.sheet_instance_path(sheet_id)
+    }
+
     fn reset_state(&mut self) {
         self.view = BoardView::default();
         self.tool = SchematicTool::Select;
@@ -7524,6 +8025,22 @@ impl SchematicDocument {
             .unwrap_or_else(Uuid::nil);
         self.sheet_history = vec![self.active_sheet];
         self.sheet_history_index = 0;
+    }
+}
+
+/// Stable object UUID used for grouping a selection entry.
+fn selection_member_id(selection: SchematicSelection) -> Uuid {
+    match selection {
+        SchematicSelection::Component(id) | SchematicSelection::Pin(id, _) => id,
+        SchematicSelection::Wire(id)
+        | SchematicSelection::Bus(id)
+        | SchematicSelection::BusEntry(id)
+        | SchematicSelection::SheetGraphic(id)
+        | SchematicSelection::DirectiveLabel(id)
+        | SchematicSelection::RuleArea(id)
+        | SchematicSelection::Junction(id)
+        | SchematicSelection::NoConnect(id)
+        | SchematicSelection::Label(id) => id,
     }
 }
 
@@ -7581,11 +8098,43 @@ fn annotation_prefix(reference: &str) -> String {
     bounded
 }
 
+/// Set one component reference on the symbol, its Reference fields and its
+/// per-sheet-instance table entry.
+///
+/// Adds a table entry when the table is empty or when the reference changed.
+/// Returns `true` when any value changed.
+fn set_component_reference(component: &mut Component, path: Option<&str>, reference: &str) -> bool {
+    let reference_changed = component.reference_designator != reference
+        || component
+            .properties
+            .iter()
+            .any(|property| property.name == "Reference" && property.value != reference);
+    if reference_changed {
+        component.reference_designator = reference.to_string();
+        for property in &mut component.properties {
+            if property.name == "Reference" {
+                property.value = reference.to_string();
+            }
+        }
+    }
+    let table_changed = match path {
+        Some(path)
+            if reference_changed
+                || component.instance_references.iter().any(|entry| entry.path == path) =>
+        {
+            component.set_instance_reference(path, reference)
+        }
+        _ => false,
+    };
+    reference_changed || table_changed
+}
+
 fn sheet_page_numbers(data: &SchematicData) -> BTreeMap<Uuid, u32> {
     fn visit(
         data: &SchematicData,
         sheet_id: Uuid,
         pages: &mut BTreeMap<Uuid, u32>,
+        used: &mut BTreeSet<u32>,
         next: &mut u32,
         visited: &mut BTreeSet<Uuid>,
     ) {
@@ -7595,8 +8144,16 @@ fn sheet_page_numbers(data: &SchematicData) -> BTreeMap<Uuid, u32> {
         let Some(sheet) = data.sheets.iter().find(|sheet| sheet.id == sheet_id) else {
             return;
         };
-        pages.insert(sheet_id, *next);
-        *next = next.saturating_add(1);
+        while used.contains(next) {
+            *next = next.saturating_add(1);
+        }
+        let page = sheet.page_number.filter(|page| *page > 0).unwrap_or(*next);
+        pages.insert(sheet_id, page);
+        used.insert(page);
+        *next = (*next).max(page.saturating_add(1));
+        while used.contains(next) {
+            *next = next.saturating_add(1);
+        }
         let mut children = sheet.children.clone();
         for candidate in &data.sheets {
             if candidate.parent == Some(sheet_id) && !children.contains(&candidate.id) {
@@ -7604,17 +8161,19 @@ fn sheet_page_numbers(data: &SchematicData) -> BTreeMap<Uuid, u32> {
             }
         }
         for child in children {
-            visit(data, child, pages, next, visited);
+            visit(data, child, pages, used, next, visited);
         }
     }
     let mut pages = BTreeMap::new();
+    let mut used: BTreeSet<u32> =
+        data.sheets.iter().filter_map(|sheet| sheet.page_number).filter(|page| *page > 0).collect();
     let mut next = 1;
     let mut visited = BTreeSet::new();
     if let Some(root) = data.sheets.iter().find(|sheet| sheet.parent.is_none()) {
-        visit(data, root.id, &mut pages, &mut next, &mut visited);
+        visit(data, root.id, &mut pages, &mut used, &mut next, &mut visited);
     }
     for sheet in &data.sheets {
-        visit(data, sheet.id, &mut pages, &mut next, &mut visited);
+        visit(data, sheet.id, &mut pages, &mut used, &mut next, &mut visited);
     }
     pages
 }
@@ -8125,6 +8684,14 @@ fn sheet_graphic_bounds(graphic: &SheetGraphic) -> Option<[f64; 4]> {
                 .collect();
             points_bounds(&points)
         }
+        SheetGraphic::Table { position, column_widths, row_heights, .. } => {
+            if !position.x.is_finite() || !position.y.is_finite() {
+                return None;
+            }
+            let width = column_widths.iter().sum::<f64>();
+            let height = row_heights.iter().sum::<f64>();
+            Some([position.x, position.y, position.x + width, position.y + height])
+        }
     }
 }
 
@@ -8342,6 +8909,13 @@ fn sheet_graphic_distance(graphic: &SheetGraphic, point: Point) -> f64 {
             let nearest_y = local_y.clamp(0.0, height);
             ((local_x - nearest_x).powi(2) + (local_y - nearest_y).powi(2)).sqrt()
         }
+        SheetGraphic::Table { position, column_widths, row_heights, .. } => {
+            let width = column_widths.iter().sum::<f64>();
+            let height = row_heights.iter().sum::<f64>();
+            let nearest_x = point.x.clamp(position.x, position.x + width);
+            let nearest_y = point.y.clamp(position.y, position.y + height);
+            ((point.x - nearest_x).powi(2) + (point.y - nearest_y).powi(2)).sqrt()
+        }
     }
 }
 
@@ -8363,7 +8937,8 @@ fn translate_sheet_graphic(graphic: &mut SheetGraphic, delta: Point) -> bool {
         }
         SheetGraphic::Text { position, .. }
         | SheetGraphic::TextBox { position, .. }
-        | SheetGraphic::Image { position, .. } => translate(position),
+        | SheetGraphic::Image { position, .. }
+        | SheetGraphic::Table { position, .. } => translate(position),
     }
 }
 
@@ -8376,7 +8951,8 @@ fn sheet_graphic_preserved_mut(graphic: &mut SheetGraphic) -> &mut Vec<Preserved
         | SheetGraphic::Arc { preserved, .. }
         | SheetGraphic::Text { preserved, .. }
         | SheetGraphic::TextBox { preserved, .. }
-        | SheetGraphic::Image { preserved, .. } => preserved,
+        | SheetGraphic::Image { preserved, .. }
+        | SheetGraphic::Table { preserved, .. } => preserved,
     }
 }
 
@@ -8389,7 +8965,8 @@ fn set_sheet_graphic_id(graphic: &mut SheetGraphic, new_id: Uuid) {
         | SheetGraphic::Arc { id, .. }
         | SheetGraphic::Text { id, .. }
         | SheetGraphic::TextBox { id, .. }
-        | SheetGraphic::Image { id, .. } => *id = new_id,
+        | SheetGraphic::Image { id, .. }
+        | SheetGraphic::Table { id, .. } => *id = new_id,
     }
 }
 
@@ -11299,6 +11876,7 @@ mod tests {
                     mode: AnnotationMode::KeepExisting,
                     numbering: AnnotationNumbering::FirstFreeAfterStart,
                     start_number: 0,
+                    ..Default::default()
                 })
                 .expect("annotate"),
             4
@@ -11320,6 +11898,7 @@ mod tests {
                     mode: AnnotationMode::ResetExisting,
                     numbering: AnnotationNumbering::FirstFreeAfterStart,
                     start_number: 9,
+                    ..Default::default()
                 })
                 .expect("reset annotate"),
             4
@@ -11386,6 +11965,7 @@ mod tests {
                     mode: AnnotationMode::KeepExisting,
                     numbering: AnnotationNumbering::FirstFreeAfterSheet100,
                     start_number: 0,
+                    ..Default::default()
                 })
                 .expect("sheet annotate"),
             1
@@ -12892,6 +13472,97 @@ mod tests {
     }
 
     #[test]
+    fn table_tool_round_trips_edits_and_validates_shape() {
+        let mut document = SchematicDocument::empty();
+        let id = document.place_sheet_table(Point::new(10.16, 20.32)).expect("table");
+        assert!(document.select_sheet_graphic(id));
+        let graphic = document.selected_sheet_graphic().cloned().expect("selected table");
+        let core::sheet::SheetGraphic::Table {
+            position, column_widths, row_heights, cells, ..
+        } = &graphic
+        else {
+            panic!("expected table");
+        };
+        assert_eq!(*position, Point::new(10.16, 20.32));
+        assert_eq!(column_widths.len(), 2);
+        assert_eq!(row_heights.len(), 2);
+        assert_eq!(cells.len(), 4);
+
+        assert_eq!(document.set_selected_table_cell(0, 0, "Part"), Ok(true));
+        assert_eq!(document.set_selected_table_cell(0, 0, "Part"), Ok(false));
+        assert_eq!(
+            document.set_selected_table_cell(9, 9, "nope"),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(document.set_selected_table_text("Part\tValue\nR1\t10k"), Ok(true));
+        assert_eq!(document.set_selected_table_text("Part\tValue\nR1\t10k"), Ok(false));
+        assert_eq!(
+            document.set_selected_table_text("one row only"),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        assert_eq!(
+            document.set_selected_table_text("a\tb\nc"),
+            Err(SchematicEditError::InvalidPoint)
+        );
+        let graphic = document.selected_sheet_graphic().expect("table");
+        assert_eq!(graphic.table_cell(0, 1).map(|cell| cell.text.as_str()), Some("Value"));
+        assert_eq!(graphic.table_cell(1, 1).map(|cell| cell.text.as_str()), Some("10k"));
+        assert_eq!(graphic.table_size(), Some(Point::new(40.64, 10.16)));
+
+        assert!(document.undo());
+        let graphic = document.selected_sheet_graphic().expect("table after undo");
+        assert_eq!(graphic.table_cell(1, 1).map(|cell| cell.text.as_str()), Some(""));
+        assert!(document.redo());
+        let graphic = document.selected_sheet_graphic().expect("table after redo");
+        assert_eq!(graphic.table_cell(1, 1).map(|cell| cell.text.as_str()), Some("10k"));
+    }
+
+    #[test]
+    fn sheet_page_number_overrides_numbering_and_undoes() {
+        let mut document = SchematicDocument::empty();
+        let root = document.root_sheet().expect("root").id;
+        let first = document
+            .create_sheet("First", None, Point::new(60.0, 60.0), Point::new(30.0, 20.0))
+            .expect("first child");
+        let second = document
+            .create_sheet_under(
+                root,
+                "Second",
+                None,
+                Point::new(100.0, 60.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("second child");
+        let pages = document.sheet_pages();
+        assert_eq!(pages.get(&root), Some(&1));
+        assert_eq!(pages.get(&first), Some(&2));
+        assert_eq!(pages.get(&second), Some(&3));
+
+        assert_eq!(document.set_sheet_page_number(first, Some(7)), Ok(true));
+        assert_eq!(document.set_sheet_page_number(first, Some(7)), Ok(false));
+        assert_eq!(
+            document.set_sheet_page_number(first, Some(0)),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        let pages = document.sheet_pages();
+        assert_eq!(pages.get(&root), Some(&1));
+        assert_eq!(pages.get(&first), Some(&7));
+        assert_eq!(pages.get(&second), Some(&8));
+        assert!(document.undo());
+        assert_eq!(document.sheet_pages().get(&first), Some(&2));
+        assert!(document.redo());
+        assert_eq!(document.sheet_pages().get(&first), Some(&7));
+        assert_eq!(document.set_sheet_page_number(first, None), Ok(true));
+        let pages = document.sheet_pages();
+        assert_eq!(pages.get(&first), Some(&2));
+        assert_eq!(pages.get(&second), Some(&3));
+        assert_eq!(
+            document.set_sheet_page_number(Uuid::nil(), Some(4)),
+            Err(SchematicEditError::InvalidSheet)
+        );
+    }
+
+    #[test]
     fn sheet_navigation_steps_without_wrapping() {
         let mut document = SchematicDocument::empty();
         let child = document
@@ -12904,5 +13575,188 @@ mod tests {
         assert!(!document.navigate_next_sheet());
         assert!(document.navigate_previous_sheet());
         assert_eq!(document.active_sheet_id(), Some(root));
+    }
+
+    #[test]
+    fn groups_expand_click_selection_and_ungroup() {
+        let mut document = SchematicDocument::empty();
+        let first = document.place_sheet_table(Point::new(10.16, 20.32)).expect("first table");
+        let second = document.place_sheet_table(Point::new(60.96, 20.32)).expect("second table");
+        document.selections =
+            vec![SchematicSelection::SheetGraphic(first), SchematicSelection::SheetGraphic(second)];
+        let group = document.group_selected().expect("group");
+        assert_eq!(document.root_sheet().expect("root").groups.len(), 1);
+        assert_eq!(document.root_sheet().expect("root").groups[0].id, group);
+        assert_eq!(document.undo_len(), 3);
+        let hit = document.select_at(Point::new(12.0, 22.0), 0.5).expect("hit");
+        assert_eq!(hit, SchematicSelection::SheetGraphic(first));
+        assert_eq!(document.selections.len(), 2);
+        assert_eq!(document.ungroup_selected().expect("ungroup"), 1);
+        assert!(document.root_sheet().expect("root").groups.is_empty());
+        document.selections.clear();
+        let hit = document.select_at(Point::new(12.0, 22.0), 0.5).expect("hit");
+        assert_eq!(hit, SchematicSelection::SheetGraphic(first));
+        assert_eq!(document.selections.len(), 1);
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").groups.len(), 1);
+    }
+
+    #[test]
+    fn object_array_makes_fresh_copies_in_one_undo_step() {
+        let mut document = SchematicDocument::empty();
+        let table = document.place_sheet_table(Point::new(10.16, 20.32)).expect("table");
+        assert!(document.select_sheet_graphic(table));
+        assert_eq!(document.create_array(2, 2, 50.0, 25.0).expect("array"), 4);
+        let root = document.root_sheet().expect("root");
+        assert_eq!(root.graphics.len(), 4);
+        let ids: BTreeSet<Uuid> = root.graphics.iter().map(|graphic| graphic.id()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.contains(&table));
+        assert_eq!(document.create_array(0, 2, 10.0, 10.0), Err(SchematicEditError::InvalidPoint));
+        let undo_before = document.undo_len();
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").graphics.len(), 1);
+        assert_eq!(document.undo_len(), undo_before - 1);
+        assert!(document.redo());
+        assert_eq!(document.root_sheet().expect("root").graphics.len(), 4);
+    }
+
+    #[test]
+    fn regroup_units_keeps_shared_reference() {
+        let mut data = SchematicDocument::demo().data().clone();
+        let template = data.components[0].clone();
+        data.components = vec![
+            annotation_component(&template, 1, "U5", Point::new(20.0, 20.0), 1),
+            annotation_component(&template, 2, "U5", Point::new(40.0, 20.0), 2),
+        ];
+        data.sheets[0].components = data.components.iter().map(|component| component.id).collect();
+        let mut document = SchematicDocument::from_data(data);
+        assert_eq!(
+            document
+                .annotate_with_options(AnnotationOptions {
+                    mode: AnnotationMode::ResetExisting,
+                    regroup_units: true,
+                    ..Default::default()
+                })
+                .expect("regroup annotate"),
+            2
+        );
+        let references: Vec<&str> = document
+            .data()
+            .components
+            .iter()
+            .map(|component| component.reference_designator.as_str())
+            .collect();
+        assert_eq!(references, ["U1", "U1"]);
+    }
+
+    #[test]
+    fn top_level_sheet_is_created_under_root() {
+        let mut document = SchematicDocument::empty();
+        let child = document
+            .create_sheet("Child", None, Point::new(10.0, 10.0), Point::new(30.0, 20.0))
+            .expect("child");
+        assert!(document.set_active_sheet(child));
+        let top = document
+            .create_top_level_sheet(
+                "Power",
+                Some("power.kicad_sch"),
+                Point::new(60.0, 10.0),
+                Point::new(30.0, 20.0),
+            )
+            .expect("top-level sheet");
+        let sheet = document.root_sheet().expect("root");
+        assert!(sheet.children.contains(&child));
+        assert!(sheet.children.contains(&top));
+        let created = document.data().sheets.iter().find(|sheet| sheet.id == top).expect("sheet");
+        assert_eq!(created.parent, Some(sheet.id));
+        assert_eq!(created.file_name, "power.kicad_sch");
+    }
+
+    #[test]
+    fn reused_sheet_annotation_round_trips_per_instance_references() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-reused-annotation-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let root = directory.join("root.kicad_sch");
+        std::fs::write(
+            &root,
+            r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "10000000-0000-0000-0000-000000000020")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (sheet (at 50 50) (size 25 25)
+    (property "Sheetname" "First" (at 50 50 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 50 75 0))
+    (instances (project "demo" (path "/10000000-0000-0000-0000-000000000020" (page "2"))))
+    (uuid "20000000-0000-0000-0000-000000000021"))
+  (sheet (at 100 50) (size 25 25)
+    (property "Sheetname" "Second" (at 100 50 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 100 75 0))
+    (instances (project "demo" (path "/10000000-0000-0000-0000-000000000020" (page "3"))))
+    (uuid "20000000-0000-0000-0000-000000000022"))
+  (sheet_instances (path "/" (page "1")))
+)"#,
+        )
+        .expect("write root");
+        std::fs::write(
+            directory.join("channel.kicad_sch"),
+            r#"(kicad_sch (version 20260306) (generator eeschema)
+  (uuid "30000000-0000-0000-0000-000000000023")
+  (lib_symbols (symbol "Device:R" (property "Reference" "R")))
+  (symbol (lib_id "Device:R") (at 5 5 0) (unit 1)
+    (property "Reference" "R?" (at 5 5 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "1k" (at 5 5 0))
+    (uuid "30000000-0000-0000-0000-000000000024"))
+)"#,
+        )
+        .expect("write channel");
+        let mut document = SchematicDocument::empty();
+        document.open_path(&root).expect("open hierarchy");
+        assert_eq!(document.data().components.len(), 2);
+        let options = AnnotationOptions {
+            mode: AnnotationMode::ResetExisting,
+            numbering: AnnotationNumbering::FirstFreeAfterStart,
+            ..AnnotationOptions::default()
+        };
+        assert_eq!(document.annotate_with_options(options).expect("annotate"), 2);
+        let references: Vec<&str> = document
+            .data()
+            .components
+            .iter()
+            .map(|component| component.reference_designator.as_str())
+            .collect();
+        assert_eq!(references, ["R1", "R2"]);
+        for component in &document.data().components {
+            let path = document.component_instance_path(component.id).expect("instance path");
+            assert_eq!(
+                component.instance_reference(&path),
+                Some(component.reference_designator.as_str())
+            );
+        }
+        document.save_path(&root).expect("save hierarchy");
+        let written =
+            std::fs::read_to_string(directory.join("channel.kicad_sch")).expect("read child");
+        assert!(
+            written.contains(
+                "(path \"/10000000-0000-0000-0000-000000000020/20000000-0000-0000-0000-000000000021\" (reference \"R1\")"
+            ),
+            "{written}"
+        );
+        assert!(
+            written.contains(
+                "(path \"/10000000-0000-0000-0000-000000000020/20000000-0000-0000-0000-000000000022\" (reference \"R2\")"
+            ),
+            "{written}"
+        );
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&root).expect("reopen hierarchy");
+        let references: Vec<&str> = reopened
+            .data()
+            .components
+            .iter()
+            .map(|component| component.reference_designator.as_str())
+            .collect();
+        assert_eq!(references, ["R1", "R2"]);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

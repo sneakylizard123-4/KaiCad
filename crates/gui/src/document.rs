@@ -150,7 +150,15 @@ pub fn load_design(path: impl AsRef<Path>) -> Result<LoadedBoard, DocumentError>
     }
     match BoardFormat::for_path(path)? {
         BoardFormat::KiCadPcb => {
-            let imported = kicad_parser::load_pcb(path)?;
+            let mut imported = kicad_parser::load_pcb(path)?;
+            // A standalone board open still uses its project's board setup,
+            // like KiCad does when the sibling .kicad_pro is present.
+            let project_path = path.with_extension("kicad_pro");
+            if project_path.is_file()
+                && let Ok(project) = kicad_parser::ProjectFile::load(&project_path)
+            {
+                project.apply_to_board(&mut imported.design);
+            }
             Ok(LoadedBoard { design: imported.design, warnings: imported.warnings })
         }
         BoardFormat::KaiCadJson => {
@@ -277,6 +285,30 @@ mod tests {
             design.tracks.iter().map(|track| track.path.len().saturating_sub(1)).sum();
         assert_eq!(loaded.design.tracks.len(), expected_segments);
         let _ = std::fs::remove_dir_all(path.parent().and_then(Path::parent).expect("temp root"));
+    }
+
+    #[test]
+    fn direct_board_open_applies_sibling_project_clearance() {
+        let directory = std::env::temp_dir()
+            .join(format!("kaicad-gui-document-project-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create directory");
+        let board = directory.join("demo.kicad_pcb");
+        let project = directory.join("demo.kicad_pro");
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (44 "Edge.Cuts" user)))"#,
+        )
+        .expect("write board");
+        std::fs::write(
+            &project,
+            r#"{"board":{"design_settings":{"rules":{"min_clearance":0.0}}},"net_settings":{"classes":[{"name":"Default","clearance":0.1}]}}"#,
+        )
+        .expect("write project");
+
+        let loaded = load_design(&board).expect("board loads");
+        assert!((loaded.design.rules.clearance - 0.1).abs() < 1e-12);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

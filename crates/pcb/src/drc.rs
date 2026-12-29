@@ -8,13 +8,19 @@
 //! set is reported as a `drc-rules` error and the defaults are applied.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use uuid::Uuid;
 
 use crate::board::{
-    polygon_contains, polygon_distance, polygon_distance_to_path, polygon_distance_to_point,
+    EdgeGrid, polygon_contains, polygon_distance, polygon_distance_to_path,
+    polygon_distance_to_point,
 };
 use crate::{BoardArc, PadCopper, PcbDesign, Track, Via, sample_arc};
+
+/// KiCad's default DRC tolerance in millimetres. A gap within this distance
+/// below the rule minimum is accepted, so exactly matching copper passes.
+const DRC_EPSILON: f64 = 0.0005;
 
 /// Minimum copper dimensions enforced by the built-in rules.
 ///
@@ -36,6 +42,9 @@ pub struct DrcRules {
     /// Minimum finished via drill diameter in millimetres.
     #[serde(default = "default_min_via_drill")]
     pub min_via_drill: f64,
+    /// Minimum copper-to-board-edge clearance in millimetres, when set.
+    #[serde(default)]
+    pub min_copper_edge_clearance: Option<f64>,
 }
 
 fn default_min_track_width() -> f64 {
@@ -61,6 +70,7 @@ impl Default for DrcRules {
             clearance: default_clearance(),
             min_annular_ring: default_min_annular_ring(),
             min_via_drill: default_min_via_drill(),
+            min_copper_edge_clearance: None,
         }
     }
 }
@@ -76,6 +86,11 @@ impl DrcRules {
         ] {
             if !value.is_finite() || value <= 0.0 {
                 return Err(DrcRulesError { field });
+            }
+        }
+        if let Some(value) = self.min_copper_edge_clearance {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(DrcRulesError { field: "min_copper_edge_clearance" });
             }
         }
         Ok(())
@@ -196,6 +211,7 @@ pub fn run_drc(design: &PcbDesign, rules: &DrcRules) -> DrcReport {
     }
 
     check_clearance(design, rules, &pads, &mut violations);
+    check_edge_clearance(design, rules, &pads, &mut violations);
     check_zones(design, rules, &pads, &mut violations);
     check_differential_pairs(design, &mut violations);
 
@@ -573,12 +589,422 @@ fn check_pad_outside(design: &PcbDesign, pad: &PadCopper, violations: &mut Vec<D
     }
 }
 
+/// Axis-aligned bounding box used as a DRC broad-phase filter.
+#[derive(Clone, Copy)]
+struct Bounds {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl Bounds {
+    fn from_points(points: &[core::Point]) -> Option<Self> {
+        let mut bounds = Self {
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            max_y: f64::NEG_INFINITY,
+        };
+        if points.is_empty() {
+            return None;
+        }
+        for point in points {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return None;
+            }
+            bounds.min_x = bounds.min_x.min(point.x);
+            bounds.min_y = bounds.min_y.min(point.y);
+            bounds.max_x = bounds.max_x.max(point.x);
+            bounds.max_y = bounds.max_y.max(point.y);
+        }
+        Some(bounds)
+    }
+
+    fn expanded(self, margin: f64) -> Self {
+        Self {
+            min_x: self.min_x - margin,
+            min_y: self.min_y - margin,
+            max_x: self.max_x + margin,
+            max_y: self.max_y + margin,
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+}
+
+/// Spatial index of one filled zone polygon, like KiCad's DRC R-tree.
+///
+/// Edges are bucketed into a 1 mm grid. Clearance tests first look for
+/// nearby edges in that grid, so a small track or pad does not scan every
+/// vertex of a large zone fill unless it is actually close to the boundary.
+struct FillIndex<'a> {
+    polygon: &'a [core::Point],
+    bounds: Bounds,
+    cell: f64,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl<'a> FillIndex<'a> {
+    fn new(polygon: &'a [core::Point]) -> Option<Self> {
+        let bounds = Bounds::from_points(polygon)?;
+        let cell = 1.0;
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for index in 0..polygon.len() {
+            let start = polygon[index];
+            let end = polygon[(index + 1) % polygon.len()];
+            let min_x = (start.x.min(end.x) / cell).floor() as i32;
+            let max_x = (start.x.max(end.x) / cell).floor() as i32;
+            let min_y = (start.y.min(end.y) / cell).floor() as i32;
+            let max_y = (start.y.max(end.y) / cell).floor() as i32;
+            for x in min_x..=max_x {
+                for y in min_y..=max_y {
+                    cells.entry((x, y)).or_default().push(index);
+                }
+            }
+        }
+        Some(Self { polygon, bounds, cell, cells })
+    }
+
+    fn contains(&self, point: core::Point) -> bool {
+        if point.x < self.bounds.min_x
+            || point.x > self.bounds.max_x
+            || point.y < self.bounds.min_y
+            || point.y > self.bounds.max_y
+        {
+            return false;
+        }
+        let mut inside = false;
+        for index in 0..self.polygon.len() {
+            let start = self.polygon[index];
+            let end = self.polygon[(index + 1) % self.polygon.len()];
+            if (start.y > point.y) != (end.y > point.y) {
+                let crossing_x =
+                    start.x + (point.y - start.y) * (end.x - start.x) / (end.y - start.y);
+                if point.x < crossing_x {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    fn for_edges_in(
+        &self,
+        bounds: Bounds,
+        mut visit: impl FnMut((core::Point, core::Point)) -> bool,
+    ) -> bool {
+        if bounds.max_x < self.bounds.min_x
+            || bounds.min_x > self.bounds.max_x
+            || bounds.max_y < self.bounds.min_y
+            || bounds.min_y > self.bounds.max_y
+        {
+            return false;
+        }
+        let min_x = (bounds.min_x / self.cell).floor() as i32;
+        let max_x = (bounds.max_x / self.cell).floor() as i32;
+        let min_y = (bounds.min_y / self.cell).floor() as i32;
+        let max_y = (bounds.max_y / self.cell).floor() as i32;
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                if let Some(edges) = self.cells.get(&(x, y)) {
+                    for &index in edges {
+                        let edge =
+                            (self.polygon[index], self.polygon[(index + 1) % self.polygon.len()]);
+                        if visit(edge) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn collides_point(&self, point: core::Point, reach: f64) -> bool {
+        if self.contains(point) {
+            return true;
+        }
+        let bounds = Bounds { min_x: point.x, min_y: point.y, max_x: point.x, max_y: point.y }
+            .expanded(reach);
+        self.for_edges_in(bounds, |(start, end)| point.distance_to_segment(&start, &end) < reach)
+    }
+
+    fn collides_path(&self, path: &[core::Point], reach: f64) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if path.iter().any(|point| self.contains(*point)) {
+            return true;
+        }
+        let Some(bounds) = Bounds::from_points(path) else {
+            return false;
+        };
+        let bounded = bounds.expanded(reach);
+        self.for_edges_in(bounded, |(edge_start, edge_end)| {
+            (0..edge_count(path)).any(|index| {
+                let (start, end) = edge(path, index);
+                core::geometry::segment_distance(start, end, &edge_start, &edge_end) < reach
+            })
+        })
+    }
+
+    fn collides_polygon(&self, polygon: &[core::Point], center: core::Point, reach: f64) -> bool {
+        if polygon.is_empty() {
+            return false;
+        }
+        if self.contains(center) {
+            return true;
+        }
+        let Some(bounds) = Bounds::from_points(polygon) else {
+            return false;
+        };
+        let bounded = bounds.expanded(reach);
+        self.for_edges_in(bounded, |(edge_start, edge_end)| {
+            (0..edge_count(polygon)).any(|index| {
+                let (start, end) = edge(polygon, index);
+                core::geometry::segment_distance(start, end, &edge_start, &edge_end) < reach
+            })
+        })
+    }
+}
+
+fn track_bounds(track: &Track) -> Option<Bounds> {
+    Some(Bounds::from_points(&track.path)?.expanded(track.width / 2.0))
+}
+
+fn arc_path_bounds(path: &[core::Point], width: f64) -> Option<Bounds> {
+    Some(Bounds::from_points(path)?.expanded(width / 2.0))
+}
+
+fn via_bounds(via: &Via) -> Option<Bounds> {
+    if !via.position.x.is_finite() || !via.position.y.is_finite() {
+        return None;
+    }
+    Some(
+        Bounds {
+            min_x: via.position.x,
+            min_y: via.position.y,
+            max_x: via.position.x,
+            max_y: via.position.y,
+        }
+        .expanded(via.diameter / 2.0),
+    )
+}
+
+fn pad_bounds(pad: &PadCopper) -> Option<Bounds> {
+    Bounds::from_points(&pad.outline)
+}
+
+fn polygon_edges_distance(grid: &EdgeGrid, polygon: &[core::Point], reach: f64) -> f64 {
+    if polygon.len() < 2 {
+        return f64::INFINITY;
+    }
+    let mut distance = f64::INFINITY;
+    for index in 0..polygon.len() {
+        let start = &polygon[index];
+        let end = &polygon[(index + 1) % polygon.len()];
+        distance = distance.min(grid.min_distance_to_segment(start, end, reach));
+    }
+    distance
+}
+
+fn path_edges_distance(grid: &EdgeGrid, path: &[core::Point], reach: f64) -> f64 {
+    if path.is_empty() {
+        return f64::INFINITY;
+    }
+    if path.len() == 1 {
+        return grid.min_distance_to_point(&path[0], reach);
+    }
+    let mut distance = f64::INFINITY;
+    for window in path.windows(2) {
+        distance = distance.min(grid.min_distance_to_segment(&window[0], &window[1], reach));
+    }
+    distance
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_edge_violation(
+    violations: &mut Vec<DrcViolation>,
+    kind: &str,
+    id: Uuid,
+    gap: f64,
+    clearance: f64,
+    location: Option<core::Point>,
+) {
+    push(
+        violations,
+        "copper-edge-clearance",
+        DrcSeverity::Error,
+        format!(
+            "{kind} {id} is {:.3} mm from the board edge, below the {} mm copper-to-edge clearance",
+            gap.max(0.0),
+            clearance
+        ),
+        vec![id],
+        location,
+    );
+}
+
+/// Check copper against the board outline, matching KiCad's edge-clearance
+/// provider. Tracks, arcs, vias, pads and zone fills use the board outline as
+/// one closed boundary; rule areas and non-copper items are skipped.
+fn check_edge_clearance(
+    design: &PcbDesign,
+    rules: &DrcRules,
+    pads: &[PadCopper],
+    violations: &mut Vec<DrcViolation>,
+) {
+    let Some(clearance) = rules.min_copper_edge_clearance else {
+        return;
+    };
+    let outline = &design.outline.points;
+    let Some(grid) = EdgeGrid::new(outline) else {
+        return;
+    };
+    let too_close = |gap: f64| gap.is_finite() && gap < clearance - DRC_EPSILON;
+
+    for track in &design.tracks {
+        if !is_copper(design, track.layer) || !track.width.is_finite() || track.width <= 0.0 {
+            continue;
+        }
+        let gap = path_edges_distance(&grid, &track.path, clearance + track.width / 2.0)
+            - track.width / 2.0;
+        if too_close(gap) {
+            push_edge_violation(
+                violations,
+                "track",
+                track.id,
+                gap,
+                clearance,
+                track.path.first().and_then(finite_location),
+            );
+        }
+    }
+
+    for arc in &design.arcs {
+        if !is_copper(design, arc.layer) || !arc.width.is_finite() || arc.width <= 0.0 {
+            continue;
+        }
+        let path = arc_path(arc);
+        let gap = path_edges_distance(&grid, &path, clearance + arc.width / 2.0) - arc.width / 2.0;
+        if too_close(gap) {
+            push_edge_violation(
+                violations,
+                "arc",
+                arc.id,
+                gap,
+                clearance,
+                finite_location(&arc.start),
+            );
+        }
+    }
+
+    for via in &design.vias {
+        if !via.diameter.is_finite() || via.diameter <= 0.0 {
+            continue;
+        }
+        let gap = grid.min_distance_to_point(&via.position, clearance + via.diameter / 2.0)
+            - via.diameter / 2.0;
+        if too_close(gap) {
+            push_edge_violation(
+                violations,
+                "via",
+                via.id,
+                gap,
+                clearance,
+                finite_location(&via.position),
+            );
+        }
+    }
+
+    for pad in pads {
+        if pad.kind == "connect"
+            || !pad.has_valid_size()
+            || !pad.has_valid_rotation()
+            || pad.outline.len() < 3
+            || !pad.layers.iter().any(|layer| is_copper(design, *layer))
+        {
+            continue;
+        }
+        let gap = if polygon_contains(&pad.outline, &outline[0]) {
+            0.0
+        } else {
+            polygon_edges_distance(&grid, &pad.outline, clearance)
+        };
+        if too_close(gap) {
+            push_edge_violation(
+                violations,
+                "pad",
+                pad.id,
+                gap,
+                clearance,
+                finite_location(&pad.center),
+            );
+        }
+    }
+
+    for zone in &design.zones {
+        if zone.keepout.is_some() {
+            continue;
+        }
+        'zone: for layer in &zone.layers {
+            if !is_copper(design, *layer) {
+                continue;
+            }
+            for fill in zone.filled_polygons(*layer) {
+                if fill.len() < 3 {
+                    continue;
+                }
+                let gap = if polygon_contains(fill, &outline[0]) {
+                    0.0
+                } else {
+                    polygon_edges_distance(&grid, fill, clearance)
+                };
+                if too_close(gap) {
+                    push_edge_violation(
+                        violations,
+                        "zone fill",
+                        zone.id,
+                        gap,
+                        clearance,
+                        fill.first().and_then(finite_location),
+                    );
+                    break 'zone;
+                }
+            }
+        }
+    }
+}
+
 fn check_clearance(
     design: &PcbDesign,
     rules: &DrcRules,
     pads: &[PadCopper],
     violations: &mut Vec<DrcViolation>,
 ) {
+    let track_bounds: Vec<Option<Bounds>> = design.tracks.iter().map(track_bounds).collect();
+    let arc_paths: Vec<Vec<core::Point>> = design.arcs.iter().map(arc_path).collect();
+    let arc_bounds: Vec<Option<Bounds>> = design
+        .arcs
+        .iter()
+        .zip(&arc_paths)
+        .map(|(arc, path)| {
+            arc.width.is_finite().then(|| arc_path_bounds(path, arc.width)).flatten()
+        })
+        .collect();
+    let via_bounds: Vec<Option<Bounds>> = design
+        .vias
+        .iter()
+        .map(|via| via.diameter.is_finite().then(|| via_bounds(via)).flatten())
+        .collect();
+    let pad_bounds: Vec<Option<Bounds>> = pads.iter().map(pad_bounds).collect();
+
     for left in 0..design.tracks.len() {
         for right in left + 1..design.tracks.len() {
             let first = &design.tracks[left];
@@ -596,19 +1022,28 @@ fn check_clearance(
                 continue;
             }
 
-            let distance = path_distance(&first.path, &second.path);
-            if !distance.is_finite() {
-                continue;
-            }
-
             let clearance = design.effective_clearance(
                 rules,
                 Some(first.net_id),
                 Some(second.net_id),
                 Some(first.layer),
             );
+            let (Some(first_bounds), Some(second_bounds)) =
+                (track_bounds[left], track_bounds[right])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+
+            let distance = path_distance(&first.path, &second.path);
+            if !distance.is_finite() {
+                continue;
+            }
+
             let gap = distance - first.width / 2.0 - second.width / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
 
@@ -627,17 +1062,13 @@ fn check_clearance(
         }
     }
 
-    for arc in &design.arcs {
+    for (arc_index, arc) in design.arcs.iter().enumerate() {
         if !is_copper(design, arc.layer) || !arc.width.is_finite() {
             continue;
         }
-        let arc_path = arc_path(arc);
-        for track in &design.tracks {
+        let arc_path = &arc_paths[arc_index];
+        for (track_index, track) in design.tracks.iter().enumerate() {
             if track.layer != arc.layer || !track.width.is_finite() || track.net_id == arc.net_id {
-                continue;
-            }
-            let distance = path_distance(&arc_path, &track.path);
-            if !distance.is_finite() {
                 continue;
             }
             let clearance = design.effective_clearance(
@@ -646,8 +1077,20 @@ fn check_clearance(
                 Some(track.net_id),
                 Some(arc.layer),
             );
+            let (Some(first_bounds), Some(second_bounds)) =
+                (arc_bounds[arc_index], track_bounds[track_index])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+            let distance = path_distance(arc_path, &track.path);
+            if !distance.is_finite() {
+                continue;
+            }
             let gap = distance - arc.width / 2.0 - track.width / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
             let objects = pair_objects(arc.id, track.id);
@@ -663,21 +1106,29 @@ fn check_clearance(
                 None,
             );
         }
-        for via in &design.vias {
+        for (via_index, via) in design.vias.iter().enumerate() {
             if !design.via_covers_layer(via, arc.layer)
                 || !via.diameter.is_finite()
                 || via.net_id == Some(arc.net_id)
             {
                 continue;
             }
-            let distance = path_point_distance(&arc_path, &via.position);
+            let clearance =
+                design.effective_clearance(rules, Some(arc.net_id), via.net_id, Some(arc.layer));
+            let (Some(first_bounds), Some(second_bounds)) =
+                (arc_bounds[arc_index], via_bounds[via_index])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+            let distance = path_point_distance(arc_path, &via.position);
             if !distance.is_finite() {
                 continue;
             }
-            let clearance =
-                design.effective_clearance(rules, Some(arc.net_id), via.net_id, Some(arc.layer));
             let gap = distance - arc.width / 2.0 - via.diameter / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
             let objects = pair_objects(arc.id, via.id);
@@ -693,21 +1144,29 @@ fn check_clearance(
                 None,
             );
         }
-        for pad in pads {
+        for (pad_index, pad) in pads.iter().enumerate() {
             if !pad.layers.contains(&arc.layer)
                 || !pad.has_valid_size()
                 || pad.net_id == Some(arc.net_id)
             {
                 continue;
             }
-            let distance = polygon_distance_to_path(&pad.outline, &arc_path);
+            let clearance =
+                design.effective_clearance(rules, pad.net_id, Some(arc.net_id), Some(arc.layer));
+            let (Some(first_bounds), Some(second_bounds)) =
+                (pad_bounds[pad_index], arc_bounds[arc_index])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+            let distance = polygon_distance_to_path(&pad.outline, arc_path);
             if !distance.is_finite() {
                 continue;
             }
-            let clearance =
-                design.effective_clearance(rules, pad.net_id, Some(arc.net_id), Some(arc.layer));
             let gap = distance - arc.width / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
             let objects = pair_objects(pad.id, arc.id);
@@ -736,20 +1195,27 @@ fn check_clearance(
             {
                 continue;
             }
-            let first_path = arc_path(first);
-            let second_path = arc_path(second);
-            let distance = path_distance(&first_path, &second_path);
-            if !distance.is_finite() {
-                continue;
-            }
             let clearance = design.effective_clearance(
                 rules,
                 Some(first.net_id),
                 Some(second.net_id),
                 Some(first.layer),
             );
+            let (Some(first_bounds), Some(second_bounds)) = (arc_bounds[left], arc_bounds[right])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+            let first_path = &arc_paths[left];
+            let second_path = &arc_paths[right];
+            let distance = path_distance(first_path, second_path);
+            if !distance.is_finite() {
+                continue;
+            }
             let gap = distance - first.width / 2.0 - second.width / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
             let objects = pair_objects(first.id, second.id);
@@ -767,21 +1233,16 @@ fn check_clearance(
         }
     }
 
-    for track in &design.tracks {
+    for (track_index, track) in design.tracks.iter().enumerate() {
         if !is_copper(design, track.layer) || !track.width.is_finite() {
             continue;
         }
 
-        for via in &design.vias {
+        for (via_index, via) in design.vias.iter().enumerate() {
             if !design.via_covers_layer(via, track.layer)
                 || !via.diameter.is_finite()
                 || via.net_id == Some(track.net_id)
             {
-                continue;
-            }
-
-            let distance = path_point_distance(&track.path, &via.position);
-            if !distance.is_finite() {
                 continue;
             }
 
@@ -791,8 +1252,22 @@ fn check_clearance(
                 via.net_id,
                 Some(track.layer),
             );
+            let (Some(first_bounds), Some(second_bounds)) =
+                (track_bounds[track_index], via_bounds[via_index])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+
+            let distance = path_point_distance(&track.path, &via.position);
+            if !distance.is_finite() {
+                continue;
+            }
+
             let gap = distance - track.width / 2.0 - via.diameter / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
 
@@ -811,21 +1286,16 @@ fn check_clearance(
         }
     }
 
-    for pad in pads {
+    for (pad_index, pad) in pads.iter().enumerate() {
         if !pad.has_valid_size() || pad.layers.is_empty() {
             continue;
         }
 
-        for track in &design.tracks {
+        for (track_index, track) in design.tracks.iter().enumerate() {
             if !pad.layers.contains(&track.layer)
                 || !track.width.is_finite()
                 || pad.net_id == Some(track.net_id)
             {
-                continue;
-            }
-
-            let distance = polygon_distance_to_path(&pad.outline, &track.path);
-            if !distance.is_finite() {
                 continue;
             }
 
@@ -835,8 +1305,22 @@ fn check_clearance(
                 Some(track.net_id),
                 Some(track.layer),
             );
+            let (Some(first_bounds), Some(second_bounds)) =
+                (pad_bounds[pad_index], track_bounds[track_index])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+
+            let distance = polygon_distance_to_path(&pad.outline, &track.path);
+            if !distance.is_finite() {
+                continue;
+            }
+
             let gap = distance - track.width / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
 
@@ -854,7 +1338,7 @@ fn check_clearance(
             );
         }
 
-        for via in &design.vias {
+        for (via_index, via) in design.vias.iter().enumerate() {
             if !via.diameter.is_finite() || (pad.net_id.is_some() && pad.net_id == via.net_id) {
                 continue;
             }
@@ -865,14 +1349,23 @@ fn check_clearance(
                 continue;
             };
 
+            let clearance = design.effective_clearance(rules, pad.net_id, via.net_id, Some(layer));
+            let (Some(first_bounds), Some(second_bounds)) =
+                (pad_bounds[pad_index], via_bounds[via_index])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
+
             let distance = polygon_distance_to_point(&pad.outline, &via.position);
             if !distance.is_finite() {
                 continue;
             }
 
-            let clearance = design.effective_clearance(rules, pad.net_id, via.net_id, Some(layer));
             let gap = distance - via.diameter / 2.0;
-            if gap >= clearance {
+            if gap >= clearance - DRC_EPSILON {
                 continue;
             }
 
@@ -914,8 +1407,15 @@ fn check_clearance(
 
             let clearance =
                 design.effective_clearance(rules, first.net_id, second.net_id, Some(layer));
+            let (Some(first_bounds), Some(second_bounds)) = (pad_bounds[left], pad_bounds[right])
+            else {
+                continue;
+            };
+            if !first_bounds.expanded(clearance).overlaps(second_bounds) {
+                continue;
+            }
             let distance = polygon_distance(&first.outline, &second.outline);
-            if !distance.is_finite() || distance >= clearance {
+            if !distance.is_finite() || distance >= clearance - DRC_EPSILON {
                 continue;
             }
 
@@ -958,6 +1458,9 @@ fn check_zones(
 
         for layer in &zone.layers {
             for polygon in zone.filled_polygons(*layer) {
+                let Some(index) = FillIndex::new(polygon) else {
+                    continue;
+                };
                 for track in &design.tracks {
                     if track.layer != *layer || track.net_id == zone_net || !track.width.is_finite()
                     {
@@ -969,9 +1472,12 @@ fn check_zones(
                         Some(track.net_id),
                         Some(*layer),
                     );
+                    if !index.collides_path(&track.path, clearance + track.width / 2.0) {
+                        continue;
+                    }
                     let distance = polygon_distance_to_path(polygon, &track.path);
                     let gap = distance - track.width / 2.0;
-                    if !gap.is_finite() || gap >= clearance {
+                    if !gap.is_finite() || gap >= clearance - DRC_EPSILON {
                         continue;
                     }
                     let objects = pair_objects(zone.id, track.id);
@@ -998,9 +1504,12 @@ fn check_zones(
                         Some(*layer),
                     );
                     let path = arc_path(arc);
+                    if !index.collides_path(&path, clearance + arc.width / 2.0) {
+                        continue;
+                    }
                     let distance = polygon_distance_to_path(polygon, &path);
                     let gap = distance - arc.width / 2.0;
-                    if !gap.is_finite() || gap >= clearance {
+                    if !gap.is_finite() || gap >= clearance - DRC_EPSILON {
                         continue;
                     }
                     let objects = pair_objects(zone.id, arc.id);
@@ -1025,9 +1534,12 @@ fn check_zones(
                     }
                     let clearance =
                         design.effective_clearance(rules, Some(zone_net), via.net_id, Some(*layer));
+                    if !index.collides_point(via.position, clearance + via.diameter / 2.0) {
+                        continue;
+                    }
                     let distance = polygon_distance_to_point(polygon, &via.position);
                     let gap = distance - via.diameter / 2.0;
-                    if !gap.is_finite() || gap >= clearance {
+                    if !gap.is_finite() || gap >= clearance - DRC_EPSILON {
                         continue;
                     }
                     let objects = pair_objects(zone.id, via.id);
@@ -1052,8 +1564,11 @@ fn check_zones(
                     }
                     let clearance =
                         design.effective_clearance(rules, Some(zone_net), pad.net_id, Some(*layer));
+                    if !index.collides_polygon(&pad.outline, pad.center, clearance) {
+                        continue;
+                    }
                     let gap = polygon_distance(polygon, &pad.outline);
-                    if !gap.is_finite() || gap >= clearance {
+                    if !gap.is_finite() || gap >= clearance - DRC_EPSILON {
                         continue;
                     }
                     let objects = pair_objects(zone.id, pad.id);
@@ -1569,6 +2084,73 @@ mod tests {
 
         assert_eq!(layers.len(), 2);
         assert!(layers.iter().all(|v| v.severity == DrcSeverity::Error));
+    }
+
+    #[test]
+    fn copper_edge_clearance_checks_tracks_vias_pads_and_zones() {
+        let rules = DrcRules { min_copper_edge_clearance: Some(0.5), ..DrcRules::default() };
+        let mut design = board(
+            vec![
+                track(0, 0.3, vec![Point::new(5.0, 0.5), Point::new(10.0, 0.5)]),
+                track(0, 0.3, vec![Point::new(5.0, 1.0), Point::new(10.0, 1.0)]),
+            ],
+            vec![via(0, 1, Point::new(15.0, 0.4)), via(0, 1, Point::new(15.0, 1.0))],
+        );
+        let mut close_pad = pad(0.0, 0.6, None);
+        close_pad.width = 1.0;
+        close_pad.height = 1.0;
+        let mut far_pad = pad(0.0, 2.0, None);
+        far_pad.width = 1.0;
+        far_pad.height = 1.0;
+        let npth = PadPosition {
+            kind: "np_thru_hole".into(),
+            pad_type: PadType::ThroughHole,
+            width: 0.75,
+            height: 0.75,
+            ..PadPosition::default()
+        };
+        let edge_connector = PadPosition {
+            kind: "connect".into(),
+            pad_type: PadType::ThroughHole,
+            width: 1.0,
+            height: 1.0,
+            ..PadPosition::default()
+        };
+        design.footprints.push(footprint(Point::new(20.0, 0.0), vec![close_pad]));
+        design.footprints.push(footprint(Point::new(25.0, 0.0), vec![far_pad]));
+        design.footprints.push(footprint(Point::new(30.0, 0.375), vec![npth]));
+        design.footprints.push(footprint(Point::new(35.0, 0.6), vec![edge_connector]));
+        design.zones.push(fill_zone(
+            None,
+            vec![
+                Point::new(0.0, 30.0),
+                Point::new(1.0, 30.0),
+                Point::new(1.0, 31.0),
+                Point::new(0.0, 31.0),
+            ],
+        ));
+
+        let report = run_drc(&design, &rules);
+        let edge = with_rule(&report, "copper-edge-clearance");
+        assert_eq!(edge.len(), 4, "{:?}", report.violations);
+        assert!(edge.iter().all(|violation| violation.severity == DrcSeverity::Error));
+        assert!(edge.iter().all(|violation| violation.message.contains("0.5 mm")));
+        assert_eq!(count_rule(&run_drc(&design, &DrcRules::default()), "copper-edge-clearance"), 0);
+    }
+
+    #[test]
+    fn copper_edge_clearance_uses_kicad_tolerance() {
+        let design = board(
+            vec![track(0, 0.4, vec![Point::new(10.0, 0.5), Point::new(20.0, 0.5)])],
+            Vec::new(),
+        );
+        let gap = 0.3;
+        let pass =
+            DrcRules { min_copper_edge_clearance: Some(gap + 0.0004), ..DrcRules::default() };
+        assert_eq!(count_rule(&run_drc(&design, &pass), "copper-edge-clearance"), 0);
+        let fail =
+            DrcRules { min_copper_edge_clearance: Some(gap + 0.0006), ..DrcRules::default() };
+        assert_eq!(count_rule(&run_drc(&design, &fail), "copper-edge-clearance"), 1);
     }
 
     #[test]

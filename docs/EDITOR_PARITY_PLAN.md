@@ -30,9 +30,10 @@ library tables and user/third-party
 global libraries, full library/symbol editing, T-interior connection handling,
 explicit class precedence/override editing
 and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic
-tool dialogs and text boxes/tables/images, reused-sheet annotation tables,
+tool dialogs and text boxes/tables/images,
 pin selection, remaining ERC providers and output workflows and a bounded
-standalone PCB slice remain open.
+standalone PCB slice remain open. Reused-sheet per-path reference/page tables
+landed after UI-34.
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -741,9 +742,9 @@ placing/comparing/updating a symbol from a default library without a project
   edit is one undoable step and a no-op adds no history. Legacy `annotate()` is
   unchanged.
 - Dialog options persist under the project `kaicad` settings key alongside
-  display settings. Reused-sheet instances and unit regrouping are not modeled
-  and stay disabled/noted; front/back annotation remains out of scope.
-  Annotate Automatically remains unsupported.
+  display settings. Reused-sheet instances and unit regrouping were later
+  modeled; back annotation remains unimplemented. Annotate Automatically
+  remains unsupported.
 
 **Verified evidence:** covered in the 558-test total by a document test for
 sort order, reset, keep, sheet numbering, scope reservation, clear and undo,
@@ -851,7 +852,7 @@ Sheet Properties dialog labels, apply/error handling and targeted Add Child.
   KiCad per-instance symbol reference/page tables. UI-25 later closed the
   interactive tools, selection/editing and bus-label ERC items; UI-26 later
   closed bus aliases, unfolding and bus-net synthesis. Text-box/table/image
-  objects and per-instance tables remain open.
+  objects and per-instance reference/page tables landed later.
 
 **Verified evidence:** parser tests cover bus/entry/graphics parse-write-reopen
 and repeated-sheet load/save; GUI document and headless paint tests cover bus
@@ -1224,7 +1225,8 @@ exclusions. Remaining KiCad ERC providers, full net-name priority edge cases,
 complete rule-area semantic checks and a user-editable conflict matrix remain
 open.
 Child-sheet files and active-sheet editing landed in UI-14; reused-sheet
-instances and full sheet management remain open.
+instances landed in UI-24 and per-path reference/page tables later; full sheet
+management remains open.
 
 - Reuse the `schematic` engine for netlist, graph and rule evaluation; define a
   deliberate adapter between parsed canvas geometry and that API.
@@ -1248,7 +1250,8 @@ This gate precedes reliable schematic-to-board synchronization.
 **Status: complete on 2026-12-23 for the standalone manual-editing gates.**
 The Studio PCB workspace is active again behind `StudioMode::Board`; it opens
 blank, demo, project-tree and command-line boards. This is manual board
-editing, not schematic-derived connectivity, forward annotation or a ratsnest.
+editing without a ratsnest; forward annotation from the schematic landed later
+as a separate, reference-matched update.
 
 Landed: stable footprint UUIDs (KiCad source UUIDs preserved, deterministic
 UUIDv5 ids for old JSON), validated board-local nets and pad-net assignment,
@@ -1303,9 +1306,17 @@ does not require a schematic netlist or a native window.
   derived netlist to the board. Build on PCB-1's stable footprint identity;
   reconcile by explicit identity, not display-name array positions. Report
   unmatched or unsupported items rather than guessing.
+  (Bounded step landed: Tools → Update PCB from Schematic... (`F8`) creates,
+  updates and matches footprints by reference designator, transfers nets and
+  pad nets, and reports missing/unlinked items; stable UUID links, explicit
+  identity reconciliation and back annotation remain open.)
 - Add footprint placement from a chooser, cancellation and undo/redo; add
   pad-pin mapping, unplaced/missing-net reporting, a basic ratsnest and basic
   schematic/PCB cross-probing.
+  (Bounded step landed: `pcb::build_ratsnest` clusters same-net copper and
+  Studio draws the lines on the 2D board with an unconnected count and a
+  persisted Show ratsnest toggle; cross-probing and connection-line controls
+  remain open.)
 
 **Gate:** a small circuit can be captured, ERC-checked, transferred to a board,
 assigned footprints, partially routed and saved/reopened as a KiCad project
@@ -1314,8 +1325,9 @@ without replacing the remaining schematic or board source with an empty model.
 ### PCB-2 — Core object and route editing
 
 **Status: complete on 2026-12-24 for the standalone manual-editing gates.**
-This remains manual board editing without schematic-derived connectivity,
-forward annotation or a ratsnest.
+This remains manual board editing; schematic nets reach the board through
+forward annotation, and the ratsnest reports unconnected connections, while
+back annotation and cross-probing remain open.
 
 Landed: semantic footprint `value` parsing/rewriting and numeric inspector
 controls for footprint/pad/track/via geometry, layers, nets and reference/value;

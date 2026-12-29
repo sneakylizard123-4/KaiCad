@@ -244,8 +244,8 @@ define_schematic_actions! {
     RotateClockwise => ("Rotate Clockwise", None, Some("Shift+R"), RotateCw, true),
     MirrorVertically => ("Mirror Vertically", Some("Flips selected item(s) from top to bottom"), Some("Y"), MirrorVertical, true),
     MirrorHorizontally => ("Mirror Horizontally", Some("Flips selected item(s) from left to right"), Some("X"), MirrorHorizontal, true),
-    GroupItems => ("Group Items", Some("Group the selected items so that they are treated as a single item"), None, Group, false),
-    UngroupItems => ("Ungroup Items", Some("Ungroup any selected groups"), None, Ungroup, false),
+    GroupItems => ("Group Items", Some("Group the selected items so that they are treated as a single item"), None, Group, true),
+    UngroupItems => ("Ungroup Items", Some("Ungroup any selected groups"), None, Ungroup, true),
     SymbolEditor => ("Symbol Editor", Some("Create, delete and edit schematic symbols"), None, SymbolEditor, false),
     SymbolLibraryBrowser => ("Symbol Library Browser", None, None, LibraryBrowser, true),
     FootprintEditor => ("Footprint Editor", Some("Create, delete and edit board footprints"), None, FootprintEditor, false),
@@ -295,7 +295,7 @@ define_schematic_actions! {
     SyncAllSheetPins => ("Sync All Sheet Pins...", Some("Synchronize all sheet pins and hierarchical labels"), None, ImportHierarchicalLabel, true),
     DrawText => ("Draw Text", None, Some("T"), Text, true),
     DrawTextBoxes => ("Draw Text Boxes", None, None, AddTextBox, true),
-    DrawTables => ("Draw Tables", None, None, Table, false),
+    DrawTables => ("Draw Tables", None, None, Table, true),
     DrawRectangles => ("Draw Rectangles", None, None, AddRectangle, true),
     DrawCircles => ("Draw Circles", None, None, AddCircle, true),
     DrawEllipses => ("Draw Ellipses", None, None, AddEllipse, false),
@@ -737,7 +737,7 @@ mod tests {
                 assert!(response.enabled());
                 let response = assets.action_button(ui, A::DrawTables, true, false);
                 assert_eq!(response.rect.size(), Vec2::splat(BUTTON_SIZE));
-                assert!(!response.enabled());
+                assert!(response.enabled());
 
                 let response = bitmap_button(
                     ui,

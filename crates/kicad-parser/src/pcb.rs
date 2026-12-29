@@ -71,11 +71,10 @@ pub fn parse_pcb(input: &str) -> Result<PcbImport, ParseError> {
         layers.iter().map(|layer| (layer.name.clone(), layer.id)).collect();
     let mut nets = NetTable::parse(&root, &mut warnings)?;
     let edge_layer = layer_ids.get("Edge.Cuts").copied();
-    let outline = parse_outline(&root, edge_layer, &mut warnings)?;
 
     let mut design = PcbDesign {
         id: source.uuid.unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, input.as_bytes())),
-        outline,
+        outline: core::PcbOutline::default(),
         layers,
         stackup: core::Stackup { layers: stackup },
         nets: Vec::new(),
@@ -122,6 +121,7 @@ pub fn parse_pcb(input: &str) -> Result<PcbImport, ParseError> {
         }
     }
 
+    design.outline = parse_outline(&root, &design.footprints, edge_layer, &mut warnings)?;
     design.nets = nets.into_nets();
     design.ensure_footprint_ids();
     design.source = Some(source);
@@ -468,10 +468,11 @@ fn parse_layers(
 
 fn parse_outline(
     root: &SExpr,
+    footprints: &[Footprint],
     edge_layer: Option<u16>,
     warnings: &mut Warnings,
 ) -> Result<core::PcbOutline, ParseError> {
-    let Some(_edge_layer) = edge_layer else {
+    let Some(edge_layer) = edge_layer else {
         return Ok(core::PcbOutline::default());
     };
     let items = root.items().unwrap_or_default();
@@ -506,13 +507,19 @@ fn parse_outline(
                 let start = parse_point(item, "start")?;
                 let mid = parse_point(item, "mid")?;
                 let end = parse_point(item, "end")?;
-                let sampled = sample_arc(start, mid, end, 16);
+                let sampled = sample_outline_arc(start, mid, end);
                 for pair in sampled.windows(2) {
                     segments.push((pair[0], pair[1]));
                 }
             }
             _ => {}
         }
+    }
+    // KiCad builds one edge graph from board Edge.Cuts and the Edge.Cuts
+    // shapes inside footprints. Open footprint edges can bridge gaps in the
+    // board outline; closed loops act as cutouts.
+    for footprint in footprints {
+        segments.extend(footprint_edge_segments(footprint, edge_layer));
     }
 
     if segments.is_empty() {
@@ -590,11 +597,121 @@ fn parse_outline(
     Ok(core::PcbOutline::new(points))
 }
 
+/// Sample a board-edge arc finely enough that DRC clearance distances are
+/// accurate within KiCad's 0.5 µm tolerance. KiCad stores true arc shapes;
+/// KaiCad stores a polygon, so the chord error must stay well below 0.25 µm.
+fn sample_outline_arc(start: Point, mid: Point, end: Point) -> Vec<Point> {
+    const TOLERANCE: f64 = 0.0002;
+    const MAX_SEGMENTS: usize = 512;
+    let area =
+        ((mid.x - start.x) * (end.y - start.y) - (mid.y - start.y) * (end.x - start.x)).abs();
+    let chord_mid = start.distance_to(&mid);
+    let chord_end = mid.distance_to(&end);
+    let chord_start = start.distance_to(&end);
+    let mut segments = 16;
+    if area > 1e-12 && chord_mid.is_finite() && chord_end.is_finite() && chord_start.is_finite() {
+        let radius = chord_mid * chord_end * chord_start / (2.0 * area);
+        let denominator = 2.0
+            * (start.x * (mid.y - end.y) + mid.x * (end.y - start.y) + end.x * (start.y - mid.y));
+        if denominator.abs() > 1e-12 && radius.is_finite() && radius > 0.0 {
+            let square = |point: Point| point.x * point.x + point.y * point.y;
+            let center = Point::new(
+                (square(start) * (mid.y - end.y)
+                    + square(mid) * (end.y - start.y)
+                    + square(end) * (start.y - mid.y))
+                    / denominator,
+                (square(start) * (end.x - mid.x)
+                    + square(mid) * (start.x - end.x)
+                    + square(end) * (mid.x - start.x))
+                    / denominator,
+            );
+            let angle = |point: Point| (point.y - center.y).atan2(point.x - center.x);
+            let full = std::f64::consts::TAU;
+            let normalize = |value: f64| ((value % full) + full) % full;
+            let start_angle = angle(start);
+            let counter_clockwise = normalize(angle(end) - start_angle);
+            let sweep = if normalize(angle(mid) - start_angle) <= counter_clockwise {
+                counter_clockwise
+            } else {
+                full - counter_clockwise
+            };
+            let needed = sweep * (radius / (8.0 * TOLERANCE)).sqrt();
+            if needed.is_finite() && needed > 0.0 {
+                segments = segments.max((needed.ceil() as usize).min(MAX_SEGMENTS));
+            }
+        }
+    }
+    sample_arc(start, mid, end, segments)
+}
+
 fn is_edge_cuts(node: &SExpr) -> bool {
     node.child("layer")
         .and_then(|layer| layer.get(1))
         .and_then(SExpr::atom)
         .is_some_and(|layer| layer == "Edge.Cuts")
+}
+
+/// Edge.Cuts shapes of one footprint, transformed to board coordinates.
+///
+/// This uses the same placement transform as pads and rendering. KiCad mixes
+/// footprint edges with board edges before it chains the board outline, so
+/// callers use this for both outline import and duplicate-free export.
+fn footprint_edge_segments(footprint: &Footprint, edge_layer: u16) -> Vec<(Point, Point)> {
+    let mut segments = Vec::new();
+    let place = |point: Point| {
+        let (offset_x, offset_y) = pcb::rotate_board_xy(point.x, point.y, footprint.rotation);
+        Point::new(footprint.position.x + offset_x, footprint.position.y + offset_y)
+    };
+    for graphic in footprint.graphics.iter().filter(|graphic| graphic.layer == edge_layer) {
+        match &graphic.kind {
+            BoardGraphicKind::Line { start, end } => {
+                segments.push((place(*start), place(*end)));
+            }
+            BoardGraphicKind::Rectangle { start, end } => {
+                let corners =
+                    [*start, Point::new(end.x, start.y), *end, Point::new(start.x, end.y)];
+                for index in 0..corners.len() {
+                    segments.push((place(corners[index]), place(corners[(index + 1) % 4])));
+                }
+            }
+            BoardGraphicKind::Circle { center, end } => {
+                let radius = center.distance_to(end);
+                if radius.is_finite() && radius > 0.0 {
+                    let count = 32usize;
+                    let points: Vec<Point> = (0..count)
+                        .map(|index| {
+                            let angle = std::f64::consts::TAU * index as f64 / count as f64;
+                            place(Point::new(
+                                center.x + radius * angle.cos(),
+                                center.y + radius * angle.sin(),
+                            ))
+                        })
+                        .collect();
+                    for index in 0..count {
+                        segments.push((points[index], points[(index + 1) % count]));
+                    }
+                }
+            }
+            BoardGraphicKind::Arc { start, mid, end } => {
+                let sampled: Vec<Point> =
+                    sample_outline_arc(*start, *mid, *end).into_iter().map(place).collect();
+                for pair in sampled.windows(2) {
+                    segments.push((pair[0], pair[1]));
+                }
+            }
+            BoardGraphicKind::Polygon { points } => {
+                let placed: Vec<Point> = points.iter().copied().map(place).collect();
+                for pair in placed.windows(2) {
+                    segments.push((pair[0], pair[1]));
+                }
+                if let (Some(first), Some(last)) = (placed.first(), placed.last()) {
+                    segments.push((*last, *first));
+                }
+            }
+            BoardGraphicKind::Text { .. } => {}
+        }
+    }
+    segments
 }
 
 fn parse_polygon(node: &SExpr) -> Result<Vec<Point>, ParseError> {
@@ -1144,9 +1261,13 @@ fn parse_footprint_node(
                 }
                 if let Some(node) = preserved_node(child) {
                     preserved.push(node);
-                    warnings.note(format!(
-                        "preserved '{head}' metadata on footprint '{name}' for export"
-                    ));
+                    // KiCad footprint fields and standard metadata are kept
+                    // verbatim for export. They are not conversion warnings.
+                    if !is_standard_footprint_metadata(head) {
+                        warnings.note(format!(
+                            "preserved '{head}' metadata on footprint '{name}' for export"
+                        ));
+                    }
                 }
             }
             None => {}
@@ -1155,7 +1276,7 @@ fn parse_footprint_node(
 
     let mut pads = Vec::new();
     for pad in node.items().unwrap_or_default().iter().filter(|item| item.head() == Some("pad")) {
-        pads.push(parse_pad(pad, nets, &name, warnings)?);
+        pads.push(parse_pad(pad, layers, nets, &name, warnings)?);
     }
 
     let outline = footprint_outline(&pads);
@@ -1174,6 +1295,41 @@ fn parse_footprint_node(
         value_text,
         preserved,
     })
+}
+
+fn is_standard_footprint_metadata(head: &str) -> bool {
+    matches!(
+        head,
+        "property"
+            | "fp_text"
+            | "descr"
+            | "tags"
+            | "path"
+            | "sheetname"
+            | "sheetfile"
+            | "units"
+            | "attr"
+            | "duplicate_pad_numbers_are_jumpers"
+            | "net_tie_pad_groups"
+            | "zone_connect"
+            | "thermal_gap"
+            | "thermal_bridge_width"
+            | "solder_mask_margin"
+            | "solder_paste_margin"
+            | "solder_paste_margin_ratio"
+            | "clearance"
+            | "embedded_fonts"
+            | "private_layers"
+            | "component_classes"
+            | "model"
+            | "models"
+            | "autoplace_cost90"
+            | "autoplace_cost180"
+            | "board_only"
+            | "board_outline"
+            | "allow_missing_courtyard"
+            | "allow_soldermask_bridges"
+    )
 }
 
 fn parse_footprint_text(node: &SExpr, layers: &BTreeMap<String, u16>) -> Option<FootprintText> {
@@ -1207,6 +1363,7 @@ fn holds_hide_atom(items: &[SExpr]) -> bool {
 
 fn parse_pad(
     node: &SExpr,
+    layers: &BTreeMap<String, u16>,
     nets: &mut NetTable,
     footprint_name: &str,
     warnings: &mut Warnings,
@@ -1252,6 +1409,22 @@ fn parse_pad(
         ))
     });
     let trapezoid_delta = trapezoid_delta.transpose()?;
+    let flag = |name: &str| {
+        node.child(name).is_some_and(|child| child.get(1).and_then(SExpr::atom) != Some("no"))
+    };
+    let remove_unused_layers = flag("remove_unused_layers");
+    let keep_end_layers = flag("keep_end_layers");
+    let zone_layer_connections = node
+        .child("zone_layer_connections")
+        .map(|child| {
+            child
+                .iter()
+                .skip(1)
+                .filter_map(SExpr::atom)
+                .filter_map(|name| layers.get(name).copied().or_else(|| canonical_layer_id(name)))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut preserved = Vec::new();
     for child in node.items().unwrap_or_default() {
         if matches!(child.head(), Some("at" | "size" | "net" | "roundrect_rratio" | "rect_delta")) {
@@ -1274,6 +1447,9 @@ fn parse_pad(
         kind: kind.to_string(),
         roundrect_ratio,
         trapezoid_delta,
+        remove_unused_layers,
+        keep_end_layers,
+        zone_layer_connections,
         preserved,
     })
 }
@@ -1784,9 +1960,23 @@ impl Exporter {
         if points.len() < 3 {
             return;
         }
+        let edge_layer = 44u16;
+        let footprint_segments: Vec<(Point, Point)> = design
+            .footprints
+            .iter()
+            .flat_map(|footprint| footprint_edge_segments(footprint, edge_layer))
+            .collect();
         for (index, start) in points.iter().enumerate() {
             let end = &points[(index + 1) % points.len()];
             if start == end {
+                continue;
+            }
+            // Footprint Edge.Cuts shapes are written with the footprints. Do
+            // not write the same edge twice as a board-level gr_line.
+            if footprint_segments.iter().any(|(first, second)| {
+                (same_point(*first, *start) && same_point(*second, *end))
+                    || (same_point(*first, *end) && same_point(*second, *start))
+            }) {
                 continue;
             }
             let uuid = Uuid::new_v5(
@@ -2675,8 +2865,7 @@ mod tests {
         assert_eq!(imported.design.footprints.len(), 1);
         assert_eq!(imported.design.nets.len(), 2);
         assert_eq!(imported.design.id.to_string(), LEGACY_ROOT_UUID);
-        assert_eq!(imported.warnings.len(), 1, "unexpected warnings: {:?}", imported.warnings);
-        assert!(imported.warnings.iter().any(|warning| warning.contains("'property'")));
+        assert!(imported.warnings.is_empty(), "unexpected warnings: {:?}", imported.warnings);
         assert!(!imported.warnings.iter().any(|warning| warning.contains("bounding rectangle")));
 
         let footprint = &imported.design.footprints[0];
@@ -2890,6 +3079,48 @@ mod tests {
         let document = write_pcb(&imported.design).expect("rounded outline exports");
         let restored = parse_pcb(&document).expect("exported rounded outline reimports");
         assert_eq!(restored.design.outline.points, imported.design.outline.points);
+    }
+
+    #[test]
+    fn footprint_edge_cuts_close_the_board_outline_and_are_not_written_twice() {
+        const BRIDGED: &str = r#"(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers
+    (0 "F.Cu" signal)
+    (37 "F.SilkS" user)
+    (44 "Edge.Cuts" user)
+  )
+  (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+  (gr_line (start 20 10) (end 0 10) (layer "Edge.Cuts"))
+  (gr_line (start 0 10) (end 0 0) (layer "Edge.Cuts"))
+  (footprint "Connector:Edge" (layer "F.Cu") (at 15 0)
+    (fp_line (start -5 0) (end 5 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (pad "1" smd rect (at 0 2) (size 1 1) (layers "F.Cu")))
+)"#;
+        let imported = parse_pcb(BRIDGED).expect("bridged outline imports");
+        assert!(imported.design.outline.is_closed());
+        assert!(
+            !imported.warnings.iter().any(|warning| warning.contains("not closed")),
+            "footprint edge should close the outline: {:?}",
+            imported.warnings
+        );
+        assert!(
+            imported.design.outline.points.iter().any(|point| point.x == 10.0 && point.y == 0.0),
+            "outline did not include the footprint edge"
+        );
+
+        let document = write_pcb(&imported.design).expect("bridged outline exports");
+        // The outline has five edges. Four are board gr_lines and the top
+        // gap is the original footprint Edge.Cuts line, written once.
+        assert_eq!(document.matches("(layer \"Edge.Cuts\")").count(), 5, "{document}");
+        assert_eq!(document.matches("(fp_line").count(), 1, "{document}");
+        let restored = parse_pcb(&document).expect("exported bridged outline parses");
+        assert!(restored.design.outline.is_closed());
+        assert!(
+            !restored.warnings.iter().any(|warning| warning.contains("not closed")),
+            "exported outline is open: {:?}",
+            restored.warnings
+        );
     }
 
     #[test]

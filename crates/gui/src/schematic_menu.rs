@@ -75,6 +75,7 @@ pub(crate) enum SchematicMenuCommand {
     EditTextAndGraphicsProperties,
     ChangeSymbols,
     EditSheetPageNumber,
+    CreateArray,
     AlignLeft,
     AlignHorizontalCenter,
     AlignRight,
@@ -164,6 +165,7 @@ impl SchematicMenuCommand {
             Self::EditTextAndGraphicsProperties => "Edit Text & Graphics Properties...",
             Self::ChangeSymbols => "Change Symbols...",
             Self::EditSheetPageNumber => "Edit Sheet Page Number...",
+            Self::CreateArray => "Create Array...",
             Self::AlignLeft => "Align Left",
             Self::AlignHorizontalCenter => "Align Horizontal Center",
             Self::AlignRight => "Align Right",
@@ -289,6 +291,7 @@ impl SchematicMenuCommand {
                 | Self::NextMarker
                 | Self::ExcludeMarker
                 | Self::CompareSymbolWithLibrary
+                | Self::UpdatePcbFromSchematic
                 | Self::UpdateSymbolsFromLibrary
                 | Self::BulkEditSymbolLibraryLinks
                 | Self::ManageSymbolLibraries
@@ -433,6 +436,7 @@ const EDIT_MENU: &[MenuEntry] = &[
     Command(SchematicMenuCommand::EditTextAndGraphicsProperties),
     Command(SchematicMenuCommand::ChangeSymbols),
     Command(SchematicMenuCommand::EditSheetPageNumber),
+    Command(SchematicMenuCommand::CreateArray),
     Submenu("Align/Distribute", ALIGN_SUBMENU),
     Submenu("Attributes", ATTRIBUTES_SUBMENU),
 ];
@@ -760,6 +764,7 @@ mod tests {
         assert!(SchematicMenuCommand::About.supported());
         assert!(SchematicMenuCommand::ManageSymbolLibraries.supported());
         assert!(SchematicMenuCommand::CompareSymbolWithLibrary.supported());
+        assert!(SchematicMenuCommand::UpdatePcbFromSchematic.supported());
         assert!(SchematicMenuCommand::UpdateSymbolsFromLibrary.supported());
         assert!(SchematicMenuCommand::BulkEditSymbolLibraryLinks.supported());
         assert!(!SchematicMenuCommand::ConfigurePaths.supported());

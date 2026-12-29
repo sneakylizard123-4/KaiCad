@@ -227,7 +227,7 @@ fn project_bundle_loads_and_rewrites_a_child_sheet() {
     .expect("write child schematic");
     std::fs::write(
         &project,
-        r#"{"meta":{"filename":"bundle.kicad_pro","version":3},"sheets":[],"board":{"design_settings":{"rules":{"min_clearance":0.3,"min_track_width":0.25,"min_via_annular_width":0.08}}}}"#,
+        r#"{"meta":{"filename":"bundle.kicad_pro","version":3},"sheets":[],"board":{"design_settings":{"rules":{"min_clearance":0.3,"min_track_width":0.25,"min_via_annular_width":0.08,"min_copper_edge_clearance":0.5}}}}"#,
     )
     .expect("write project file");
     std::fs::write(
@@ -273,6 +273,7 @@ fn project_bundle_loads_and_rewrites_a_child_sheet() {
     assert!((rules.clearance - 0.3).abs() < 1e-9);
     assert!((rules.min_track_width - 0.25).abs() < 1e-9);
     assert!((rules.min_annular_ring - 0.08).abs() < 1e-9);
+    assert_eq!(rules.min_copper_edge_clearance, Some(0.5));
 
     let child_sheet = bundle
         .schematic

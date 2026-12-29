@@ -154,12 +154,13 @@ delete and style/text editing for buses, entries and graphics, bus-label member
 expansion with aliases, bus unfolding into entry/wire/label placements,
 bus-net synthesis with bus-aware ERC, directive labels and rule areas with
 net/component class resolution and `undefined_netclass` ERC, and reused
-child-sheet instances with deterministic cloned object ids. Footprint/pad
-editing, explicit class precedence/override editing and schematic-to-PCB rule
-transfer, complete rule-area semantics, remaining graphic tool dialogs and
-text boxes/tables/images, pin selection, a full symbol library
-manager/editor, reused-sheet annotation tables and cross-probing remain
-unimplemented.
+child-sheet instances with deterministic cloned object ids, plus Tools → Update
+PCB from Schematic... (`F8`), which transfers footprints, values, nets and pad
+nets from the derived netlist to the project board by reference designator.
+Footprint/pad editing, explicit class precedence/override editing and
+schematic-to-PCB rule transfer, complete rule-area semantics, remaining graphic
+tool dialogs and text boxes/tables/images, pin selection, a full symbol library
+manager/editor, back annotation and cross-probing remain unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -785,8 +786,10 @@ drag with split and 45-degree dogleg context actions, and automatic junction
 normalization, and whole-segment drag with live preview and junction maintenance.
 Footprint/pad/via placement and T-interior connection handling, explicit class precedence/override editing and
 schematic-to-PCB rule transfer, complete rule-area semantics, full graphic tool
-dialogs, a full library manager/editor, reused-sheet annotation tables, general
-preferences and cross-probing remain unimplemented. The window uses eframe/glow for presentation but the board image
+dialogs, a full library manager/editor, general
+preferences, back annotation and cross-probing remain unimplemented. Forward
+annotation (`UpdatePcbFromSchematic`) updates the board through
+`forward_annotation::update_pcb_from_schematic` and `StudioState::update_from_schematic`. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
 ### `kai-cad` — application binary
@@ -865,7 +868,8 @@ flowchart LR
    cross-probing between schematic and PCB and view selection synchronization
    remain unimplemented.
 
-There is no code path yet that executes steps 4–7 end to end from a netlist.
+Forward annotation transfers a derived netlist to a board, but there is no code
+path yet that executes steps 4–7 end to end into routed copper.
 
 ## Deterministic validation surfaces
 
@@ -1037,8 +1041,8 @@ parsed symbol arcs/text and pin decorations with body/pin hit testing,
 wire/junction/no-connect/local/global-label placement and shared undo/redo,
 plus `.kicad_pcb`/`.kicad_sch`/`.kicad_mod`/`.kicad_pro` file interchange with
 semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
-bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading and
-opaque preservation, a five-file corpus and a
+bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading
+with per-path reference/page tables and opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
 coverage job), and documentation. The workspace has **702 passing tests**.
 
