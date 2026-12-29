@@ -755,8 +755,8 @@ pub mod pcb {
     pub const VIA_HOLE_WALLS: Color32 = Color32::from_rgb(236, 236, 236);
     pub const CURSOR: Color32 = Color32::WHITE;
 
-    /// KiCad's first eight inner-copper colours.
-    pub const INNER_COPPER: [Color32; 8] = [
+    /// KiCad's `copper.in1` through `copper.in9` colours.
+    pub const INNER_COPPER: [Color32; 9] = [
         Color32::from_rgb(127, 200, 127),
         Color32::from_rgb(206, 125, 44),
         Color32::from_rgb(79, 203, 203),
@@ -765,9 +765,21 @@ pub mod pcb {
         Color32::from_rgb(40, 204, 217),
         Color32::from_rgb(232, 178, 167),
         Color32::from_rgb(242, 237, 161),
+        Color32::from_rgb(141, 203, 129),
     ];
 
-    /// Resolve the colour of a one-based copper layer index.
+    /// KiCad's looping palette for copper layers beyond `In9.Cu`.
+    pub const COPPER_LOOP: [Color32; 7] = [
+        Color32::from_rgb(237, 124, 51),
+        Color32::from_rgb(91, 195, 235),
+        Color32::from_rgb(247, 111, 142),
+        Color32::from_rgb(167, 165, 198),
+        Color32::from_rgb(40, 204, 217),
+        Color32::from_rgb(232, 178, 167),
+        Color32::from_rgb(242, 237, 161),
+    ];
+
+    /// Resolve the colour of a zero-based copper layer index.
     #[must_use]
     pub fn copper(layer_index: usize, layer_count: usize) -> Color32 {
         if layer_index == 0 {
@@ -775,23 +787,47 @@ pub mod pcb {
         } else if layer_index + 1 == layer_count {
             B_CU
         } else {
-            INNER_COPPER[(layer_index - 1) % INNER_COPPER.len()]
+            inner(layer_index)
         }
     }
 
-    /// Resolve an approximate KiCad colour for a non-copper board layer.
+    /// Resolve the colour of a one-based inner copper layer number.
+    #[must_use]
+    pub fn inner(index: usize) -> Color32 {
+        if (1..=INNER_COPPER.len()).contains(&index) {
+            INNER_COPPER[index - 1]
+        } else {
+            COPPER_LOOP[(index - INNER_COPPER.len() - 1) % COPPER_LOOP.len()]
+        }
+    }
+
+    /// Resolve a KiCad default colour for a non-copper board layer.
     #[must_use]
     pub fn layer(name: &str) -> Color32 {
         match name {
-            "F.SilkS" | "F.Silkscreen" => F_SILKS,
-            "B.SilkS" | "B.Silkscreen" => B_SILKS,
+            "F.SilkS" | "F.Silkscreen" | "F.Silk" => F_SILKS,
+            "B.SilkS" | "B.Silkscreen" | "B.Silk" => B_SILKS,
             "F.Fab" => F_FAB,
             "B.Fab" => B_FAB,
+            "F.CrtYd" | "F.Courtyard" => COURTYARD,
+            "B.CrtYd" | "B.Courtyard" => B_CRTYD,
             "Edge.Cuts" => EDGE_CUTS,
-            name if name.contains("CrtYd") || name.contains("Courtyard") => COURTYARD,
-            name if name.starts_with("F.Mask") => Color32::from_rgb(216, 100, 255),
-            name if name.starts_with("B.Mask") => Color32::from_rgb(100, 140, 216),
-            _ => Color32::from_rgb(150, 150, 150),
+            "Margin" => MARGIN,
+            "F.Adhes" => F_ADHES,
+            "B.Adhes" => B_ADHES,
+            "F.Mask" => F_MASK,
+            "B.Mask" => B_MASK,
+            "F.Paste" => F_PASTE,
+            "B.Paste" => B_PASTE,
+            "Dwgs.User" => USER_DRAWINGS,
+            "Cmts.User" => USER_COMMENTS,
+            "Eco1.User" => USER_ECO1,
+            "Eco2.User" => USER_ECO2,
+            name if name.starts_with("User.") => {
+                let index = name[5..].parse::<usize>().unwrap_or(1).saturating_sub(1);
+                USER_LAYERS[index % USER_LAYERS.len()]
+            }
+            _ => Color32::from_rgb(194, 194, 194),
         }
     }
 }
@@ -893,7 +929,8 @@ mod tests {
         assert_eq!(pcb::copper(0, 4), pcb::F_CU);
         assert_eq!(pcb::copper(3, 4), pcb::B_CU);
         assert_eq!(pcb::copper(1, 12), pcb::INNER_COPPER[0]);
-        assert_eq!(pcb::copper(9, 12), pcb::INNER_COPPER[0]);
+        assert_eq!(pcb::copper(9, 12), pcb::INNER_COPPER[8]);
+        assert_eq!(pcb::copper(10, 12), pcb::COPPER_LOOP[0]);
     }
 
     #[test]

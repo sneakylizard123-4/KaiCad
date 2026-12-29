@@ -2176,6 +2176,19 @@ struct RenderWorker {
     results: Receiver<RenderResult>,
 }
 
+fn snapshot_graphic(graphic: &pcb::BoardGraphic) -> pcb::BoardGraphic {
+    pcb::BoardGraphic {
+        id: graphic.id,
+        kind: graphic.kind.clone(),
+        layer: graphic.layer,
+        width: graphic.width,
+        fill: graphic.fill.clone(),
+        text_size: graphic.text_size,
+        text_polygons: graphic.text_polygons.clone(),
+        preserved: Vec::new(),
+    }
+}
+
 /// Copy only the geometry the renderer reads, without retained KiCad source.
 fn render_snapshot(design: &PcbDesign) -> PcbDesign {
     PcbDesign {
@@ -2187,21 +2200,37 @@ fn render_snapshot(design: &PcbDesign) -> PcbDesign {
             .footprints
             .iter()
             .map(|footprint| pcb::footprint::Footprint {
+                id: footprint.id,
+                name: footprint.name.clone(),
+                reference_designator: footprint.reference_designator.clone(),
+                value: footprint.value.clone(),
                 position: footprint.position,
                 rotation: footprint.rotation,
+                layer: footprint.layer.clone(),
                 pad_positions: footprint
                     .pad_positions
                     .iter()
                     .map(|pad| pcb::footprint::PadPosition {
+                        number: pad.number.clone(),
                         x: pad.x,
                         y: pad.y,
+                        pad_type: pad.pad_type,
                         width: pad.width,
                         height: pad.height,
                         rotation: pad.rotation,
-                        pad_type: pad.pad_type,
+                        net_id: pad.net_id,
+                        shape: pad.shape.clone(),
+                        kind: pad.kind.clone(),
+                        roundrect_ratio: pad.roundrect_ratio,
+                        trapezoid_delta: pad.trapezoid_delta,
+                        drill: pad.drill,
                         ..pcb::footprint::PadPosition::default()
                     })
                     .collect(),
+                outline: footprint.outline.clone(),
+                graphics: footprint.graphics.iter().map(snapshot_graphic).collect(),
+                reference_text: footprint.reference_text.clone(),
+                value_text: footprint.value_text.clone(),
                 ..pcb::footprint::Footprint::default()
             })
             .collect(),
@@ -2250,17 +2279,7 @@ fn render_snapshot(design: &PcbDesign) -> PcbDesign {
                 ..pcb::BoardArc::default()
             })
             .collect(),
-        graphics: design
-            .graphics
-            .iter()
-            .map(|graphic| pcb::BoardGraphic {
-                layer: graphic.layer,
-                width: graphic.width,
-                fill: graphic.fill.clone(),
-                kind: graphic.kind.clone(),
-                ..pcb::BoardGraphic::default()
-            })
-            .collect(),
+        graphics: design.graphics.iter().map(snapshot_graphic).collect(),
         ..PcbDesign::default()
     }
 }
@@ -26649,6 +26668,36 @@ mod tests {
         );
         assert_eq!(viewport_size([0.0, 0.0], 1.0), [1, 1]);
         assert_eq!(viewport_size([f32::NAN, 600.0], 1.0), [1, 600]);
+    }
+
+    #[test]
+    fn render_snapshot_keeps_footprint_graphics_and_text() {
+        let mut design = demo_design();
+        let silhouette =
+            design.layers.iter().find(|layer| layer.name == "F.SilkS").map(|l| l.id).unwrap_or(2);
+        let footprint = &mut design.footprints[0];
+        footprint.reference_designator = "R1".into();
+        footprint.graphics.push(pcb::BoardGraphic {
+            layer: silhouette,
+            width: 0.15,
+            kind: pcb::BoardGraphicKind::Line {
+                start: Point::new(-1.0, 0.0),
+                end: Point::new(1.0, 0.0),
+            },
+            ..pcb::BoardGraphic::default()
+        });
+        footprint.reference_text = Some(pcb::footprint::FootprintText {
+            layer: silhouette,
+            ..pcb::footprint::FootprintText::default()
+        });
+        let expected_graphics = footprint.graphics.len();
+        let expected_layer = footprint.layer.clone();
+
+        let snapshot = render_snapshot(&design);
+        assert_eq!(snapshot.footprints[0].graphics.len(), expected_graphics);
+        assert_eq!(snapshot.footprints[0].reference_designator, "R1");
+        assert_eq!(snapshot.footprints[0].layer, expected_layer);
+        assert!(snapshot.footprints[0].reference_text.is_some());
     }
 
     #[test]

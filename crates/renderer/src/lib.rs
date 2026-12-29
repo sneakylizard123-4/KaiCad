@@ -22,6 +22,7 @@ pub mod swapchain;
 pub mod window;
 
 mod scene;
+mod stroke_font;
 
 use pcb::PcbDesign;
 

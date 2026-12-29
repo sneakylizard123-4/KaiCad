@@ -177,7 +177,7 @@ impl Default for BoardGraphicKind {
 }
 
 /// A standalone graphical object on a board layer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoardGraphic {
     /// Stable source UUID, or a deterministic id when the file has none.
     #[serde(default)]
@@ -193,9 +193,34 @@ pub struct BoardGraphic {
     /// Fill mode from the source, for example `none` or `solid`.
     #[serde(default)]
     pub fill: String,
+    /// Font height in millimetres for [`BoardGraphicKind::Text`].
+    #[serde(default = "default_board_text_size")]
+    pub text_size: f64,
+    /// Pre-rendered glyph outline polygons for text with an outline font.
+    #[serde(default)]
+    pub text_polygons: Vec<Vec<Point>>,
     /// Unmodelled graphic children retained for export.
     #[serde(default)]
     pub preserved: Vec<PreservedNode>,
+}
+
+fn default_board_text_size() -> f64 {
+    1.27
+}
+
+impl Default for BoardGraphic {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            kind: BoardGraphicKind::default(),
+            layer: 0,
+            width: 0.0,
+            fill: String::new(),
+            text_size: default_board_text_size(),
+            text_polygons: Vec::new(),
+            preserved: Vec::new(),
+        }
+    }
 }
 
 impl BoardGraphic {

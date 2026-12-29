@@ -130,6 +130,36 @@ fn board_corpus_round_trip_keeps_zones_arcs_graphics_and_models() {
 }
 
 #[test]
+fn board_text_keeps_effects_size_thickness_and_render_cache_outlines() {
+    let source = include_str!("fixtures/compat.kicad_pcb").replace(
+        "(effects (font (size 1 1) (thickness 0.15)))",
+        "(effects (font (face \"Mono\") (size 2 2) (thickness 0.25)))\n    (render_cache \"KaiCad\" 0\n      (polygon (pts (xy 19 24) (xy 21 24) (xy 21 26) (xy 19 26)))\n      (polygon (pts (xy 22 24) (xy 23 24) (xy 23 26))))",
+    );
+    let imported = parse_pcb(&source).expect("board text fixture imports");
+    let graphic = imported
+        .design
+        .graphics
+        .iter()
+        .find(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Text { .. }))
+        .expect("board text");
+    assert_eq!(graphic.text_size, 2.0);
+    assert_eq!(graphic.width, 0.25);
+    assert_eq!(graphic.text_polygons.len(), 2);
+    assert_eq!(graphic.text_polygons[0].len(), 4);
+
+    let document = write_pcb(&imported.design).expect("board text export");
+    let restored = parse_pcb(&document).expect("exported board text reimports");
+    let restored_text = restored
+        .design
+        .graphics
+        .iter()
+        .find(|graphic| matches!(graphic.kind, pcb::BoardGraphicKind::Text { .. }))
+        .expect("restored board text");
+    assert_eq!(restored_text.text_polygons.len(), 2);
+    assert_eq!(restored_text.text_size, 2.0);
+}
+
+#[test]
 fn kicad10_board_corpus_round_trips_name_only_nets_and_semantic_objects() {
     let imported = parse_pcb(include_str!("fixtures/compat-v10.kicad_pcb"))
         .expect("KiCad 10 board fixture imports");

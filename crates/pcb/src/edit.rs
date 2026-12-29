@@ -571,6 +571,8 @@ impl PcbDesign {
             layer: update.layer.unwrap_or(current.layer),
             width: update.width.unwrap_or(current.width),
             fill: update.fill.clone().unwrap_or_else(|| current.fill.clone()),
+            text_size: current.text_size,
+            text_polygons: current.text_polygons.clone(),
             preserved: current.preserved.clone(),
         };
         validate_graphic(self, &next)?;

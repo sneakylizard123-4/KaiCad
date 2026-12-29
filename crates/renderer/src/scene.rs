@@ -3,6 +3,7 @@
 use pcb::PcbDesign;
 
 use crate::framebuffer::pixel_count;
+use crate::stroke_font;
 use crate::{Camera, Color, Framebuffer, RendererError, ViewMode};
 
 const BOARD_THICKNESS: f64 = 1.6;
@@ -15,9 +16,8 @@ const BOARD_FILL: Color = BACKGROUND;
 const BOARD_EDGE: Color = Color::rgb(208, 210, 205);
 const COPPER_TOP: Color = Color::rgb(200, 52, 52);
 const COPPER_BOTTOM: Color = Color::rgb(77, 127, 196);
-/// KiCad's inner-copper colours (`copper.in1` through `copper.in8`), cycled
-/// when a board has more than eight inner layers.
-const COPPER_INNER: [Color; 8] = [
+/// KiCad's `copper.in1` through `copper.in9` colours.
+const COPPER_INNER: [Color; 9] = [
     Color::rgb(127, 200, 127),
     Color::rgb(206, 125, 44),
     Color::rgb(79, 203, 203),
@@ -26,21 +26,37 @@ const COPPER_INNER: [Color; 8] = [
     Color::rgb(40, 204, 217),
     Color::rgb(232, 178, 167),
     Color::rgb(242, 237, 161),
+    Color::rgb(141, 203, 129),
 ];
-/// `pad_plated_hole`; pads have no layer in [`pcb::footprint::PadPosition`],
-/// so the renderer always draws them in KiCad's plated-hole gold.
+/// KiCad's looping palette for copper layers beyond `In9.Cu`.
+const COPPER_LOOP: [Color; 7] = [
+    Color::rgb(237, 124, 51),
+    Color::rgb(91, 195, 235),
+    Color::rgb(247, 111, 142),
+    Color::rgb(167, 165, 198),
+    Color::rgb(40, 204, 217),
+    Color::rgb(232, 178, 167),
+    Color::rgb(242, 237, 161),
+];
+/// Gold used by 3D pads and via barrels.
 const PAD_COPPER: Color = Color::rgb(194, 194, 0);
-const GRAPHIC_COLOR: Color = Color::rgb(210, 210, 205);
+const GRAPHIC_COLOR: Color = Color::rgb(194, 194, 194);
 const F_SILK_COLOR: Color = Color::rgb(242, 237, 161);
 const B_SILK_COLOR: Color = Color::rgb(232, 178, 167);
-const FAB_COLOR: Color = Color::rgb(175, 175, 175);
-const COURTYARD_COLOR: Color = Color::rgb(255, 38, 226);
+const F_FAB_COLOR: Color = Color::rgb(175, 175, 175);
+const B_FAB_COLOR: Color = Color::rgb(88, 93, 132);
+const F_COURTYARD_COLOR: Color = Color::rgb(255, 38, 226);
+const B_COURTYARD_COLOR: Color = Color::rgb(38, 233, 255);
 const KEEPOUT_COLOR: Color = Color::rgb(255, 196, 64);
-/// `via_hole`. KiCad draws a via's annular ring in the copper layer colour and
-/// its hole in this gold; the simplified renderer has no per-layer ring, so it
-/// uses the gold for the ring and shows the board background through the drill.
-const VIA_COPPER: Color = Color::rgb(227, 183, 46);
+/// `via_hole` and `via_holewalls`.
+const VIA_HOLE: Color = Color::rgb(227, 183, 46);
+const VIA_HOLE_WALL: Color = Color::rgb(236, 236, 236);
+/// KiCad draws plated pad holes in the board background colour.
+const PAD_HOLE: Color = BACKGROUND;
+const NON_PLATED_HOLE: Color = Color::rgb(26, 196, 210);
 const DRILL: Color = BACKGROUND;
+/// Default plated-hole wall thickness in millimetres.
+const HOLE_WALL: f64 = 0.035;
 
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
@@ -53,6 +69,9 @@ struct Bounds {
 #[derive(Debug, Clone)]
 struct PadShape {
     corners: [(f64, f64); 4],
+    center: (f64, f64),
+    drill: Option<f64>,
+    non_plated: bool,
     copper_layer: PadCopperLayer,
 }
 
@@ -113,7 +132,7 @@ fn render_2d(
                 for fill in zone.filled_polygons(*layer) {
                     mapped.clear();
                     mapped.extend(fill.iter().map(|point| map((point.x, point.y))));
-                    fill_polygon(framebuffer, &mapped, colour.shade(0.55));
+                    fill_polygon(framebuffer, &mapped, colour);
                 }
             }
         }
@@ -154,20 +173,25 @@ fn render_2d(
         }
     }
 
-    // Surface-mount pads follow their footprint copper layer; through-hole
-    // pads stay visible while any copper layer is visible.
+    // Pads use their copper layer colour, as in KiCad. Through-hole pads use
+    // the front-most visible copper layer and their hole is punched out.
     for pad in pad_shapes(design) {
-        if !pad_visible(&pad, &board_view.visible_layers, &copper) {
+        let Some(colour) = pad_colour(&pad, &board_view.visible_layers, &copper) else {
             continue;
-        }
+        };
         let corners: Vec<(f64, f64)> = pad.corners.iter().copied().map(map).collect();
-        fill_polygon(framebuffer, &corners, PAD_COPPER);
+        fill_polygon(framebuffer, &corners, colour);
+        if let Some(drill) = pad.drill.filter(|drill| drill.is_finite() && *drill > 0.0) {
+            let (x, y) = map(pad.center);
+            let hole = if pad.non_plated { NON_PLATED_HOLE } else { PAD_HOLE };
+            fill_circle(framebuffer, x, y, drill * scale / 2.0, hole);
+        }
     }
 
     for via in &design.vias {
-        if !via_visible(via, &board_view.visible_layers, &copper) {
+        let Some(colour) = via_colour(via, &board_view.visible_layers, &copper) else {
             continue;
-        }
+        };
         if !via.position.x.is_finite()
             || !via.position.y.is_finite()
             || !via.diameter.is_finite()
@@ -176,9 +200,11 @@ fn render_2d(
             continue;
         }
         let (x, y) = map((via.position.x, via.position.y));
-        fill_circle(framebuffer, x, y, via.diameter * scale / 2.0, VIA_COPPER);
+        fill_circle(framebuffer, x, y, via.diameter * scale / 2.0, colour);
         if via.drill.is_finite() && via.drill > 0.0 {
-            fill_circle(framebuffer, x, y, via.drill * scale / 2.0, DRILL);
+            let hole = via.drill * scale / 2.0;
+            fill_circle(framebuffer, x, y, hole + HOLE_WALL * scale, VIA_HOLE_WALL);
+            fill_circle(framebuffer, x, y, hole, VIA_HOLE);
         }
     }
 
@@ -192,10 +218,7 @@ fn render_2d(
         let colour = if keepout {
             KEEPOUT_COLOR
         } else {
-            zone.layers
-                .first()
-                .map(|layer| copper_colour(&copper, *layer).shade(0.8))
-                .unwrap_or(BOARD_EDGE)
+            zone.layers.first().map(|layer| copper_colour(&copper, *layer)).unwrap_or(BOARD_EDGE)
         };
         for polygon in &zone.polygons {
             if polygon.len() < 2 {
@@ -219,8 +242,21 @@ fn render_2d(
             continue;
         }
         let colour = graphic_colour(design, &copper, graphic.layer);
+        if matches!(graphic.kind, pcb::BoardGraphicKind::Text { .. })
+            && !graphic.text_polygons.is_empty()
+        {
+            for polygon in &graphic.text_polygons {
+                if polygon.len() < 3 {
+                    continue;
+                }
+                mapped.clear();
+                mapped.extend(polygon.iter().map(|point| map((point.x, point.y))));
+                fill_polygon(framebuffer, &mapped, colour);
+            }
+            continue;
+        }
         let line_width = (graphic.width.abs() * scale).max(1.0);
-        draw_board_graphic_2d(framebuffer, graphic, &map, colour, line_width);
+        draw_board_graphic_2d(framebuffer, graphic, &map, colour, line_width, scale);
     }
 
     // Footprint graphics and text are stored in footprint-local coordinates.
@@ -241,7 +277,7 @@ fn render_2d(
             }
             let colour = graphic_colour(design, &copper, graphic.layer);
             let line_width = (graphic.width.abs() * scale).max(1.0);
-            draw_board_graphic_2d(framebuffer, graphic, &footprint_map, colour, line_width);
+            draw_board_graphic_2d(framebuffer, graphic, &footprint_map, colour, line_width, scale);
         }
         for (text, placement) in [
             (footprint.reference_designator.as_str(), footprint.reference_text.as_ref()),
@@ -273,6 +309,8 @@ fn render_2d(
                 (footprint.position.x + dx, footprint.position.y + dy),
                 footprint.rotation + placement.rotation,
                 placement.size,
+                placement.thickness,
+                scale,
                 &map,
                 colour,
             );
@@ -306,6 +344,7 @@ fn draw_board_graphic_2d(
     map: &impl Fn((f64, f64)) -> (f64, f64),
     colour: Color,
     line_width: f64,
+    scale: f64,
 ) {
     use pcb::BoardGraphicKind;
     let closed = |framebuffer: &mut Framebuffer, points: &[(f64, f64)]| {
@@ -379,7 +418,17 @@ fn draw_board_graphic_2d(
             closed(framebuffer, &mapped);
         }
         BoardGraphicKind::Text { text, position, rotation } => {
-            draw_text_2d(framebuffer, text, (position.x, position.y), *rotation, 1.0, map, colour);
+            draw_text_2d(
+                framebuffer,
+                text,
+                (position.x, position.y),
+                *rotation,
+                graphic.text_size,
+                graphic.width,
+                scale,
+                map,
+                colour,
+            );
         }
     }
 }
@@ -387,14 +436,36 @@ fn draw_board_graphic_2d(
 fn graphic_colour(design: &PcbDesign, copper: &[u16], layer: u16) -> Color {
     if let Some(entry) = design.layers.iter().find(|candidate| candidate.id == layer) {
         if entry.is_copper() {
-            return copper_colour(copper, layer).shade(0.85);
+            return copper_colour(copper, layer);
         }
         match entry.name.as_str() {
-            "F.SilkS" | "F.Silkscreen" => return F_SILK_COLOR,
-            "B.SilkS" | "B.Silkscreen" => return B_SILK_COLOR,
-            "F.Fab" | "B.Fab" => return FAB_COLOR,
-            name if name.contains("CrtYd") || name.contains("Courtyard") => {
-                return COURTYARD_COLOR;
+            "F.SilkS" | "F.Silkscreen" | "F.Silk" => return F_SILK_COLOR,
+            "B.SilkS" | "B.Silkscreen" | "B.Silk" => return B_SILK_COLOR,
+            "F.Fab" => return F_FAB_COLOR,
+            "B.Fab" => return B_FAB_COLOR,
+            "F.CrtYd" | "F.Courtyard" => return F_COURTYARD_COLOR,
+            "B.CrtYd" | "B.Courtyard" => return B_COURTYARD_COLOR,
+            "Edge.Cuts" => return BOARD_EDGE,
+            "Margin" => return F_COURTYARD_COLOR,
+            "F.Adhes" => return Color::rgb(132, 0, 132),
+            "B.Adhes" => return Color::rgb(0, 0, 132),
+            "F.Mask" => return Color::rgb(86, 50, 123),
+            "B.Mask" => return Color::rgb(1, 112, 116),
+            "F.Paste" => return Color::rgb(162, 146, 142),
+            "B.Paste" => return Color::rgb(0, 176, 178),
+            "Dwgs.User" => return Color::rgb(194, 194, 194),
+            "Cmts.User" => return Color::rgb(89, 148, 220),
+            "Eco1.User" => return Color::rgb(180, 219, 210),
+            "Eco2.User" => return Color::rgb(216, 200, 82),
+            name if name.starts_with("User.") => {
+                const USER: [Color; 4] = [
+                    Color::rgb(194, 194, 194),
+                    Color::rgb(89, 148, 220),
+                    Color::rgb(180, 219, 210),
+                    Color::rgb(216, 200, 82),
+                ];
+                let index = name[5..].parse::<usize>().unwrap_or(1).saturating_sub(1);
+                return USER[index % USER.len()];
             }
             _ => {}
         }
@@ -402,13 +473,16 @@ fn graphic_colour(design: &PcbDesign, copper: &[u16], layer: u16) -> Color {
     GRAPHIC_COLOR
 }
 
-/// Draw text with a small built-in 3x5 stroke font in board space.
+/// Draw text with KiCad's stroke font in board space.
+#[allow(clippy::too_many_arguments)]
 fn draw_text_2d(
     framebuffer: &mut Framebuffer,
     text: &str,
     position: (f64, f64),
     rotation_degrees: f64,
     size: f64,
+    thickness: f64,
+    scale: f64,
     map: &impl Fn((f64, f64)) -> (f64, f64),
     colour: Color,
 ) {
@@ -421,82 +495,42 @@ fn draw_text_2d(
     {
         return;
     }
-    let pixel = size / 5.0;
-    let advance = pixel * 4.0;
-    let characters: Vec<char> = text.chars().collect();
-    let total_width = (characters.len() as f64 * 4.0 - 1.0) * pixel;
-    let mut quad = [(0.0, 0.0); 4];
-    for (index, character) in characters.iter().enumerate() {
-        let Some(rows) = glyph_rows(*character) else {
-            continue;
-        };
-        let char_x = -(total_width / 2.0) + index as f64 * advance;
-        for (row, bits) in rows.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (1 << (2 - col)) == 0 {
-                    continue;
+    let thickness = if thickness.is_finite() && thickness > 0.0 { thickness } else { size / 8.0 };
+    let line_width = (thickness * scale).max(1.0);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_height = size * 1.3;
+    let total_height = line_height * lines.len() as f64;
+    for (line_index, line) in lines.iter().enumerate() {
+        let line_width_mm: f64 = line.chars().map(|c| stroke_font::glyph(c).width * size).sum();
+        let mut pen_x = position.0 - line_width_mm / 2.0;
+        let line_center = position.1 - total_height / 2.0 + line_height * (line_index as f64 + 0.5);
+        let baseline = line_center + size * 0.425;
+        for character in line.chars() {
+            let glyph = stroke_font::glyph(character);
+            for stroke in &glyph.strokes {
+                for pair in stroke.windows(2) {
+                    let map_point = |(gx, gy): (f64, f64)| {
+                        let local_x = pen_x + gx * size;
+                        let local_y = baseline + gy * size;
+                        let (rx, ry) = pcb::rotate_board_xy(
+                            local_x - position.0,
+                            local_y - position.1,
+                            rotation_degrees,
+                        );
+                        map((position.0 + rx, position.1 + ry))
+                    };
+                    draw_thick_line(
+                        framebuffer,
+                        map_point(pair[0]),
+                        map_point(pair[1]),
+                        line_width,
+                        colour,
+                    );
                 }
-                let x0 = char_x + col as f64 * pixel;
-                let y0 = -size / 2.0 + row as f64 * pixel;
-                let corners =
-                    [(x0, y0), (x0 + pixel, y0), (x0 + pixel, y0 + pixel), (x0, y0 + pixel)];
-                for (slot, (x, y)) in quad.iter_mut().zip(corners) {
-                    let (rx, ry) = pcb::rotate_board_xy(x, y, rotation_degrees);
-                    *slot = map((position.0 + rx, position.1 + ry));
-                }
-                fill_polygon(framebuffer, &quad, colour);
             }
+            pen_x += glyph.width * size;
         }
     }
-}
-
-fn glyph_rows(character: char) -> Option<[u8; 5]> {
-    let rows = match character.to_ascii_uppercase() {
-        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
-        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
-        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-        'E' => [0b111, 0b100, 0b111, 0b100, 0b111],
-        'F' => [0b111, 0b100, 0b111, 0b100, 0b100],
-        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
-        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-        'J' => [0b001, 0b001, 0b001, 0b101, 0b111],
-        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
-        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
-        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
-        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
-        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
-        'R' => [0b111, 0b101, 0b110, 0b101, 0b101],
-        'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
-        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
-        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
-        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
-        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
-        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
-        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
-        '_' => [0b000, 0b000, 0b000, 0b000, 0b111],
-        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
-        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
-        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
-        ' ' => [0; 5],
-        _ => return None,
-    };
-    Some(rows)
 }
 
 fn render_3d(
@@ -584,7 +618,7 @@ fn render_3d(
             via.diameter / 2.0,
             0.0,
             BOARD_THICKNESS + 0.06,
-            VIA_COPPER,
+            VIA_HOLE,
         );
         if via.drill.is_finite() && via.drill > 0.0 {
             add_disc(
@@ -706,11 +740,19 @@ fn via_visible(via: &pcb::Via, visible_layers: &[u16], copper: &[u16]) -> bool {
     }
 }
 
+fn inner_copper(index: usize) -> Color {
+    if index >= 1 && index <= COPPER_INNER.len() {
+        COPPER_INNER[index - 1]
+    } else {
+        COPPER_LOOP[(index - COPPER_INNER.len() - 1) % COPPER_LOOP.len()]
+    }
+}
+
 fn copper_colour(layers: &[u16], layer: u16) -> Color {
     match layers.iter().position(|id| *id == layer) {
         Some(0) => COPPER_TOP,
         Some(index) if index + 1 == layers.len() => COPPER_BOTTOM,
-        Some(index) => COPPER_INNER[(index - 1) % COPPER_INNER.len()],
+        Some(index) => inner_copper(index),
         None => COPPER_TOP,
     }
 }
@@ -763,7 +805,13 @@ fn pad_shapes(design: &PcbDesign) -> Vec<PadShape> {
                     None => PadCopperLayer::Always,
                 },
             };
-            pads.push(PadShape { corners, copper_layer });
+            pads.push(PadShape {
+                corners,
+                center: (center_x, center_y),
+                drill: pad.drill,
+                non_plated: pad.kind == "np_thru_hole",
+                copper_layer,
+            });
         }
     }
     pads
@@ -776,6 +824,39 @@ fn pad_visible(pad: &PadShape, visible_layers: &[u16], copper: &[u16]) -> bool {
             visible_layers.is_empty() || copper.iter().any(|id| visible_layers.contains(id))
         }
         PadCopperLayer::Always => true,
+    }
+}
+
+fn pad_colour(pad: &PadShape, visible_layers: &[u16], copper: &[u16]) -> Option<Color> {
+    match pad.copper_layer {
+        PadCopperLayer::Layer(layer) => {
+            layer_visible(visible_layers, layer).then(|| copper_colour(copper, layer))
+        }
+        PadCopperLayer::AllCopper => copper
+            .iter()
+            .find(|id| layer_visible(visible_layers, **id))
+            .map(|layer| copper_colour(copper, *layer)),
+        PadCopperLayer::Always => {
+            Some(copper.first().map(|layer| copper_colour(copper, *layer)).unwrap_or(COPPER_TOP))
+        }
+    }
+}
+
+fn via_colour(via: &pcb::Via, visible_layers: &[u16], copper: &[u16]) -> Option<Color> {
+    let start = copper.iter().position(|id| *id == via.layer_start);
+    let end = copper.iter().position(|id| *id == via.layer_end);
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            let (first, last) = if start <= end { (start, end) } else { (end, start) };
+            copper[first..=last]
+                .iter()
+                .find(|id| layer_visible(visible_layers, **id))
+                .map(|layer| copper_colour(copper, *layer))
+        }
+        _ => [via.layer_start, via.layer_end]
+            .into_iter()
+            .find(|id| layer_visible(visible_layers, *id))
+            .map(|layer| copper_colour(copper, layer)),
     }
 }
 
@@ -1429,16 +1510,19 @@ mod tests {
         }];
 
         let all = BoardView::default();
-        assert!(has_colour(&render(&design, &all), VIA_COPPER));
+        let renderer = render(&design, &all);
+        assert_eq!(probe(&design, &all, &renderer, (10.0, 8.0)), VIA_HOLE);
+        assert!(has_colour(&renderer, COPPER_TOP), "via ring should use F.Cu colour");
 
         let back_only = BoardView { visible_layers: vec![1], ..BoardView::default() };
-        assert!(
-            has_colour(&render(&design, &back_only), VIA_COPPER),
-            "a through via touches B.Cu even when F.Cu is hidden"
-        );
+        let renderer = render(&design, &back_only);
+        assert!(has_colour(&renderer, VIA_HOLE), "via hole is visible with B.Cu only");
+        assert!(has_colour(&renderer, COPPER_BOTTOM), "via ring should use B.Cu colour");
+        assert!(!has_colour(&renderer, COPPER_TOP), "hidden F.Cu should not colour the via");
 
         let unrelated = BoardView { visible_layers: vec![7], ..BoardView::default() };
-        assert!(!has_colour(&render(&design, &unrelated), VIA_COPPER));
+        let renderer = render(&design, &unrelated);
+        assert!(!has_colour(&renderer, VIA_HOLE));
     }
 
     #[test]
@@ -1476,13 +1560,13 @@ mod tests {
 
         let front_only = BoardView { visible_layers: vec![0], ..BoardView::default() };
         let renderer = render(&design, &front_only);
-        assert_eq!(probe(&design, &front_only, &renderer, (5.0, 8.0)), PAD_COPPER);
+        assert_eq!(probe(&design, &front_only, &renderer, (5.0, 8.0)), COPPER_TOP);
         assert_eq!(probe(&design, &front_only, &renderer, (15.0, 8.0)), BACKGROUND);
 
         let back_only = BoardView { visible_layers: vec![1], ..BoardView::default() };
         let renderer = render(&design, &back_only);
         assert_eq!(probe(&design, &back_only, &renderer, (5.0, 8.0)), BACKGROUND);
-        assert_eq!(probe(&design, &back_only, &renderer, (15.0, 8.0)), PAD_COPPER);
+        assert_eq!(probe(&design, &back_only, &renderer, (15.0, 8.0)), COPPER_BOTTOM);
     }
 
     #[test]
@@ -1546,6 +1630,7 @@ mod tests {
                 position: Point::new(0.0, -2.5),
                 rotation: 0.0,
                 size: 1.5,
+                thickness: 0.0,
                 layer: 37,
                 hidden: false,
             }),
@@ -1645,5 +1730,69 @@ mod tests {
             .expect("3D render");
         let fill_colour = COPPER_TOP.shade(0.8).shade(TOP_BRIGHTNESS);
         assert!(has_colour(&renderer, fill_colour), "3D should draw the zone fill");
+    }
+
+    #[test]
+    fn board_text_uses_the_stroke_font_at_its_specified_size() {
+        let mut design = two_layer_design();
+        design.tracks.clear();
+        design.layers.push(PcbLayer::new(37, "F.SilkS", LayerKind::SilkScreen));
+        design.graphics.push(pcb::BoardGraphic {
+            layer: 37,
+            width: 0.15,
+            text_size: 1.0,
+            kind: pcb::BoardGraphicKind::Text {
+                text: "RAG".to_string(),
+                position: Point::new(10.0, 8.0),
+                rotation: 0.0,
+            },
+            ..pcb::BoardGraphic::default()
+        });
+        let view = BoardView { visible_layers: vec![0, 37], ..BoardView::default() };
+        let small = render(&design, &view);
+        let small_pixels = small
+            .framebuffer()
+            .pixels()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3] == [F_SILK_COLOR.r, F_SILK_COLOR.g, F_SILK_COLOR.b])
+            .count();
+        assert!(small_pixels > 10, "stroke text should draw on the silk layer");
+
+        design.graphics[0].text_size = 2.0;
+        design.graphics[0].width = 0.3;
+        let large = render(&design, &view);
+        let large_pixels = large
+            .framebuffer()
+            .pixels()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3] == [F_SILK_COLOR.r, F_SILK_COLOR.g, F_SILK_COLOR.b])
+            .count();
+        assert!(large_pixels > small_pixels, "larger text should cover more pixels");
+    }
+
+    #[test]
+    fn board_text_render_cache_polygons_are_filled_on_the_text_layer() {
+        let mut design = two_layer_design();
+        design.tracks.clear();
+        design.layers.push(PcbLayer::new(37, "F.SilkS", LayerKind::SilkScreen));
+        design.graphics.push(pcb::BoardGraphic {
+            layer: 37,
+            text_size: 1.0,
+            text_polygons: vec![vec![
+                Point::new(8.0, 6.0),
+                Point::new(12.0, 6.0),
+                Point::new(12.0, 10.0),
+                Point::new(8.0, 10.0),
+            ]],
+            kind: pcb::BoardGraphicKind::Text {
+                text: "OUTLINE".to_string(),
+                position: Point::new(10.0, 8.0),
+                rotation: 0.0,
+            },
+            ..pcb::BoardGraphic::default()
+        });
+        let view = BoardView { visible_layers: vec![0, 37], ..BoardView::default() };
+        let renderer = render(&design, &view);
+        assert_eq!(probe(&design, &view, &renderer, (10.0, 8.0)), F_SILK_COLOR);
     }
 }

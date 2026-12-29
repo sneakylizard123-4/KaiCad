@@ -59,6 +59,9 @@ pub struct FootprintText {
     /// Font height in millimetres.
     #[serde(default = "default_footprint_text_size")]
     pub size: f64,
+    /// Stroke width in millimetres. Zero selects the KiCad default.
+    #[serde(default)]
+    pub thickness: f64,
     /// Board layer id that holds the text.
     pub layer: u16,
     /// Whether the field is hidden.
@@ -76,6 +79,7 @@ impl Default for FootprintText {
             position: core::Point::default(),
             rotation: 0.0,
             size: default_footprint_text_size(),
+            thickness: 0.0,
             layer: 37,
             hidden: false,
         }
@@ -151,6 +155,8 @@ pub struct PlacedPad {
     pub height: f64,
     /// Pad type.
     pub pad_type: PadType,
+    /// Drill diameter for through-hole pads, when set.
+    pub drill: Option<f64>,
     /// Assigned net, when one is set.
     pub net_id: Option<Uuid>,
     /// Shape-accurate copper outline in board coordinates.
@@ -230,6 +236,7 @@ impl Footprint {
             width: pad.width,
             height: pad.height,
             pad_type: pad.pad_type,
+            drill: pad.drill,
             net_id: pad.net_id,
             outline,
         })
@@ -341,6 +348,9 @@ pub struct PadPosition {
     /// Corner delta for `trapezoid` pads, as stored by KiCad.
     #[serde(default)]
     pub trapezoid_delta: Option<core::Point>,
+    /// Drill diameter in millimetres for through-hole pads. `None` has no hole.
+    #[serde(default)]
+    pub drill: Option<f64>,
     /// KiCad `remove_unused_layers`: remove copper on unconnected inner layers.
     #[serde(default)]
     pub remove_unused_layers: bool,
@@ -375,6 +385,7 @@ impl Default for PadPosition {
             kind: String::new(),
             roundrect_ratio: None,
             trapezoid_delta: None,
+            drill: None,
             remove_unused_layers: false,
             keep_end_layers: false,
             zone_layer_connections: Vec::new(),

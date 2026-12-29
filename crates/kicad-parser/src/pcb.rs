@@ -718,6 +718,10 @@ fn parse_polygon(node: &SExpr) -> Result<Vec<Point>, ParseError> {
     let points = node
         .child("pts")
         .ok_or_else(|| ParseError::Syntax("gr_poly is missing its points".to_string()))?;
+    parse_points_node(points)
+}
+
+fn parse_points_node(points: &[SExpr]) -> Result<Vec<Point>, ParseError> {
     let mut result = Vec::new();
     for point in points.iter().skip(1) {
         if point.head() != Some("xy") {
@@ -1116,11 +1120,39 @@ fn parse_graphic(
     _warnings: &mut Warnings,
 ) -> Result<BoardGraphic, ParseError> {
     let head = node.head().unwrap_or_default();
+    let is_text = head == "gr_text";
     let layer = resolve_layer(node, layers)?;
     let width = child_number(node, "width")
         .or_else(|| node.child("stroke").and_then(|stroke| nested_number(stroke, "width")))
+        .or_else(|| if is_text { font_effects_thickness(node) } else { None })
         .unwrap_or_default();
     let fill = fill_mode(node).unwrap_or_default();
+    let text_size = if is_text {
+        font_effects_size(node).filter(|value| *value > 0.0).unwrap_or(1.27)
+    } else {
+        1.27
+    };
+    let text_polygons = if is_text {
+        node.child("render_cache")
+            .map(|cache| {
+                cache
+                    .iter()
+                    .filter(|item| item.head() == Some("polygon"))
+                    .flat_map(|polygon| {
+                        polygon
+                            .items()
+                            .unwrap_or_default()
+                            .iter()
+                            .filter(|item| item.head() == Some("pts"))
+                            .filter_map(|pts| parse_points_node(pts.items()?).ok())
+                    })
+                    .filter(|points| points.len() >= 3)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let kind = match head {
         "gr_line" | "fp_line" => BoardGraphicKind::Line {
             start: parse_point(node, "start")?,
@@ -1164,7 +1196,20 @@ fn parse_graphic(
         node,
         &["start", "end", "mid", "center", "pts", "at", "layer", "uuid", "stroke", "width", "fill"],
     );
-    Ok(BoardGraphic { id, kind, layer, width, fill, preserved })
+    Ok(BoardGraphic { id, kind, layer, width, fill, text_size, text_polygons, preserved })
+}
+
+fn font_effects_size(node: &SExpr) -> Option<f64> {
+    let effects = node.child("effects")?;
+    let font = nested_items(effects, "font")?;
+    let size = nested_items(font, "size")?;
+    size.get(1)?.atom()?.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn font_effects_thickness(node: &SExpr) -> Option<f64> {
+    let effects = node.child("effects")?;
+    let font = nested_items(effects, "font")?;
+    nested_number(font, "thickness")
 }
 
 fn child_number(node: &SExpr, child: &str) -> Option<f64> {
@@ -1348,7 +1393,8 @@ fn parse_footprint_text(node: &SExpr, layers: &BTreeMap<String, u16>) -> Option<
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(1.27);
-    Some(FootprintText { position, rotation, size, layer, hidden })
+    let thickness = font_effects_thickness(node).filter(|value| *value > 0.0).unwrap_or(0.0);
+    Some(FootprintText { position, rotation, size, thickness, layer, hidden })
 }
 
 fn nested_items<'a>(items: &'a [SExpr], head: &str) -> Option<&'a [SExpr]> {
@@ -1396,6 +1442,14 @@ fn parse_pad(
         .ok_or_else(|| ParseError::Syntax(format!("pad '{number}' is missing its size")))?;
     let width = number_at(size, 1, "pad width")?;
     let height = number_at(size, 2, "pad height")?;
+    let drill = node.child("drill").and_then(|drill| {
+        drill
+            .iter()
+            .skip(1)
+            .filter_map(SExpr::atom)
+            .find_map(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+    });
     let net_id = nets.resolve(node, warnings)?;
     let roundrect_ratio = node
         .child("roundrect_rratio")
@@ -1447,6 +1501,7 @@ fn parse_pad(
         kind: kind.to_string(),
         roundrect_ratio,
         trapezoid_delta,
+        drill,
         remove_unused_layers,
         keep_end_layers,
         zone_layer_connections,
@@ -2355,6 +2410,25 @@ impl Exporter {
                 );
                 for node in &graphic.preserved {
                     write_node(output, &node.source, 4);
+                }
+                if !has_head(&graphic.preserved, "effects") {
+                    let size = if graphic.text_size.is_finite() && graphic.text_size > 0.0 {
+                        graphic.text_size
+                    } else {
+                        1.27
+                    };
+                    let thickness = if graphic.width.is_finite() && graphic.width > 0.0 {
+                        graphic.width
+                    } else {
+                        size / 8.0
+                    };
+                    let _ = writeln!(
+                        output,
+                        "    (effects (font (size {} {}) (thickness {})))",
+                        number(size),
+                        number(size),
+                        number(thickness)
+                    );
                 }
                 output.push_str("  )\n");
                 continue;
