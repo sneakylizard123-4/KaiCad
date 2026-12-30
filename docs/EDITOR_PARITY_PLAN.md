@@ -33,7 +33,9 @@ and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic
 tool dialogs and text boxes/tables/images,
 pin selection, remaining ERC providers and output workflows and a bounded
 standalone PCB slice remain open. Reused-sheet per-path reference/page tables
-landed after UI-34.
+landed after UI-34; later slices added field style flags and custom-field
+renaming (UI-35), SVG/PDF plot (UI-36), schematic compare with file/local
+history (UI-37) and sheet pin editing (UI-38).
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -1091,11 +1093,10 @@ Total workspace tests: 676.
   controls, five exclusion attributes, Pin Functions table, read-only Library
   link, action buttons and Cancel/OK; errors show inline and selection changes
   close the dialog.
-- **Still open:** Show Name/Italic/Bold style flags are disabled, existing custom
-  field names cannot be renamed in the dialog, Edit Symbol/Edit Library
-  Symbol/Simulation Model show not-implemented notices, Embedded Files is a
-  placeholder, and direct field dragging, modal U/V/F dialogs and full field
-  autoplace remain open.
+- **Still open:** Edit Symbol/Edit Library Symbol/Simulation Model show
+  not-implemented notices, Embedded Files is a placeholder, and direct field
+  dragging, modal U/V/F dialogs and full field autoplace remain open. Show
+  Name/Italic/Bold flags and custom-field renaming landed in UI-35.
 
 **Verified evidence:** schematic tests cover dialog field add/reorder/remove,
 H/V alignment, unit/body style, validation, no-op handling and undo; app
@@ -1422,6 +1423,67 @@ panels and overlays. This gate does not require a native window.
   unavailable validation.
 - Treat orientation, pin-one origin and fabrication conventions as tested
   semantic behavior, not visual guesses.
+
+### UI-35 — Field style flags and custom-field renaming
+
+**Status: complete for the documented subset.**
+
+- `ComponentPropertyPlacement` carries `show_name`, `italic` and `bold`; the
+  schematic parser reads/writes `(show_name yes)` and font `italic`/`bold`, and
+  Symbol Properties edits them with save/reopen round-trip.
+- The Symbol Properties fields grid lets custom-field names be edited in place
+  and rejects core-field renames without changing the document; Show Name draws
+  the field as `Name: value` and Italic/Bold style the field text.
+
+**Verified evidence:** parser property round-trip test and GUI dialog apply/undo
+test cover the new flags and custom-field rename.
+
+### UI-36 — Schematic SVG/PDF plot
+
+**Status: complete for the documented subset.**
+
+- `schematic_plot::plot_document` renders the root sheet to an SVG or PDF
+  vector scene covering the frame and title block, child-sheet symbols and
+  pins, components (graphics, pins, fields, placeholders), sheet graphics
+  (polylines, Beziers, rectangles, circles, arcs, text, text boxes, tables and
+  embedded PNG in SVG), directive labels, rule areas, buses, bus entries, wires,
+  junctions, no-connects and labels. PDF draws a placeholder box for embedded
+  images.
+- File → Plot opens a headless-testable dialog, writes the chosen `.svg` or
+  `.pdf` file and reports errors without changing the schematic.
+
+**Verified evidence:** unit tests check SVG content, PDF structure and the
+no-sheet error; a GUI test opens the dialog, writes both formats and checks the
+files.
+
+### UI-37 — Compare schematic with file and local history
+
+**Status: complete for the documented subset.**
+
+- `schematic_compare::compare_schematics_lines` compares two `SchematicData`
+  values by symbol reference (added/removed and changed fields) and reports
+  sheet/symbol/wire/label/junction/no-connect count differences.
+- File → Compare Schematic with File loads another `.kicad_sch` without changing
+  the current document; Compare Schematic with Local History lists Git
+  snapshots and compares the selected snapshot file with the current document
+  via `local_history::snapshot_file`.
+
+**Verified evidence:** unit tests cover identical documents, changed values
+and counts, and added/removed symbols; a GUI test compares a modified fixture
+file and renders the Compare window.
+
+### UI-38 — Sheet pin editing in Sheet Properties
+
+**Status: complete for the documented subset.**
+
+- `SchematicDocument::update_sheet_with_pins` updates child-sheet properties
+  and the sheet pin list in one undoable edit, validating names and finite
+  positions; `update_sheet_properties` delegates with unchanged pins.
+- The Sheet Properties window lists the child sheet's pins and edits each
+  pin's name, electrical type and X/Y position.
+
+**Verified evidence:** document test covers validation, undo/redo and
+save/reopen round-trip of edited pins.
 
 ### Later — Remaining parity classes
 

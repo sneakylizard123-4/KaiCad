@@ -270,6 +270,15 @@ pub struct ComponentPropertyPlacement {
     /// Whether the field text is visible on the schematic.
     #[serde(default = "default_property_visible")]
     pub visible: bool,
+    /// Whether the field name is shown before the value.
+    #[serde(default)]
+    pub show_name: bool,
+    /// Whether the field text uses an italic style.
+    #[serde(default)]
+    pub italic: bool,
+    /// Whether the field text uses a bold style.
+    #[serde(default)]
+    pub bold: bool,
 }
 
 const fn default_property_visible() -> bool {
@@ -288,6 +297,9 @@ impl Default for ComponentPropertyPlacement {
             justify_top: false,
             justify_bottom: false,
             visible: true,
+            show_name: false,
+            italic: false,
+            bold: false,
         }
     }
 }

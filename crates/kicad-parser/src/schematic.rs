@@ -1294,6 +1294,24 @@ fn parse_text_effects(effects: &[SExpr]) -> (f64, [bool; 4]) {
     (font_size, justify)
 }
 
+fn parse_text_font_flag(effects: &[SExpr], flag: &str) -> bool {
+    find_child_list(effects, "font").is_some_and(|font| {
+        font.iter().skip(1).any(|item| {
+            item.atom() == Some(flag)
+                || (item.head() == Some(flag)
+                    && item.items().is_some_and(|items| {
+                        items.get(1).and_then(SExpr::atom).is_none_or(|value| value != "no")
+                    }))
+        })
+    })
+}
+
+fn parse_property_show_name(item: &SExpr) -> bool {
+    item.child("show_name").is_some_and(|show| {
+        show.get(1).and_then(SExpr::atom).is_none_or(|value| value == "yes" || value == "true")
+    })
+}
+
 fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
     node.items()
         .unwrap_or_default()
@@ -1314,6 +1332,9 @@ fn parse_property_placements(node: &SExpr) -> Vec<ComponentPropertyPlacement> {
                 justify_top: justify[2],
                 justify_bottom: justify[3],
                 visible: !property_hidden(item, effects),
+                show_name: parse_property_show_name(item),
+                italic: parse_text_font_flag(effects, "italic"),
+                bold: parse_text_font_flag(effects, "bold"),
             })
         })
         .collect()
@@ -2386,6 +2407,13 @@ fn merge_component_property_source(
             SExpr::Atom(number(placement.rotation)),
         ])),
     }
+    items.retain(|item| item.head() != Some("show_name"));
+    if placement.show_name {
+        items.push(SExpr::List(vec![
+            SExpr::Atom("show_name".to_string()),
+            SExpr::Atom("yes".to_string()),
+        ]));
+    }
     let effects_index = match items.iter().position(|item| item.head() == Some("effects")) {
         Some(index) => index,
         None => {
@@ -2411,6 +2439,7 @@ fn merge_component_property_source(
         justify.push("bottom");
     }
     set_effects_justify(effects, &justify);
+    set_effects_font_style(effects, placement.italic, placement.bold);
     effects.retain(|item| item.atom() != Some("hide") && item.head() != Some("hide"));
     if !placement.visible {
         if had_top_level_hide {
@@ -2421,6 +2450,30 @@ fn merge_component_property_source(
         } else {
             effects.push(SExpr::Atom("hide".to_string()));
         }
+    }
+}
+
+/// Set or clear the italic and bold flags inside the `(font ...)` item list.
+fn set_effects_font_style(effects: &mut Vec<SExpr>, italic: bool, bold: bool) {
+    let font_index = match effects.iter().position(|item| item.head() == Some("font")) {
+        Some(index) => index,
+        None => {
+            if !italic && !bold {
+                return;
+            }
+            effects.push(SExpr::List(vec![SExpr::Atom("font".to_string())]));
+            effects.len() - 1
+        }
+    };
+    let SExpr::List(font) = &mut effects[font_index] else {
+        return;
+    };
+    font.retain(|item| item.atom() != Some("italic") && item.atom() != Some("bold"));
+    if italic {
+        font.push(SExpr::Atom("italic".to_string()));
+    }
+    if bold {
+        font.push(SExpr::Atom("bold".to_string()));
     }
 }
 
@@ -2642,24 +2695,32 @@ fn write_generated_component_property(
         justify.push_str(" bottom");
     }
     let hide = if placement.visible { "" } else { " hide" };
+    let style = format!(
+        "{}{}",
+        if placement.italic { " italic" } else { "" },
+        if placement.bold { " bold" } else { "" }
+    );
     let effects = if justify.is_empty() {
-        format!("(effects (font (size {0} {0})){1}) ", number(placement.font_size), hide)
+        format!("(effects (font (size {0} {0}){1}){2}) ", number(placement.font_size), style, hide)
     } else {
         format!(
-            "(effects (font (size {0} {0})) (justify{1}){2}) ",
+            "(effects (font (size {0} {0}){1}) (justify{2}){3}) ",
             number(placement.font_size),
+            style,
             justify,
             hide
         )
     };
+    let show_name = if placement.show_name { " (show_name yes)" } else { "" };
     let _ = writeln!(
         output,
-        "    (property {} {} (at {} {} {}) {})",
+        "    (property {} {} (at {} {} {}){} {})",
         quote(&property.name),
         quote(&property.value),
         number(placement.position.x),
         number(placement.position.y),
         number(placement.rotation),
+        show_name,
         effects.trim_end()
     );
 }
@@ -4050,6 +4111,9 @@ mod tests {
                 placement.justify_left = false;
                 placement.justify_right = true;
                 placement.visible = false;
+                placement.show_name = true;
+                placement.italic = true;
+                placement.bold = true;
             }
             if placement.name == "Value" {
                 placement.visible = true;
@@ -4065,6 +4129,9 @@ mod tests {
         assert_eq!(reference.font_size, 2.5);
         assert!(reference.justify_right && !reference.justify_left);
         assert!(!reference.visible);
+        assert!(reference.show_name && reference.italic && reference.bold);
+        assert!(document.contains("(show_name yes)"), "{document}");
+        assert!(document.contains("italic bold"), "{document}");
         let value = placements.iter().find(|p| p.name == "Value").expect("Value");
         assert!(value.visible);
         assert!(

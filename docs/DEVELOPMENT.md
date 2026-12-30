@@ -151,18 +151,18 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **784 tests**, all passing:
+`cargo test --workspace` currently runs **795 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `project_tree.rs`, `schematic.rs`, `schematic_library.rs`, `schematic_menu.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 296 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 81 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 305 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 82 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs`, `ratsnest.rs` and modules) | 131 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
-| `renderer` (`src/lib.rs`, `framebuffer.rs`, `stroke_font.rs` and modules) | 34 |
+| `renderer` (`src/lib.rs`, `framebuffer.rs`, `stroke_font.rs` and modules) | 35 |
 | `schematic` (`src/lib.rs` and modules) | 54 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |

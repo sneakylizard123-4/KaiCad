@@ -2586,6 +2586,7 @@ enum FileMode {
     NewJobset,
     OpenJobset,
     ImportEagle,
+    CompareSchematic,
 }
 
 impl FileMode {
@@ -2602,6 +2603,7 @@ impl FileMode {
             Self::NewJobset => "New Jobset File",
             Self::OpenJobset => "Open Jobset File",
             Self::ImportEagle => "Import EAGLE Schematic",
+            Self::CompareSchematic => "Compare KiCad schematic",
         }
     }
 
@@ -2612,6 +2614,7 @@ impl FileMode {
             Self::SaveBoard | Self::SaveSchematic => "Save",
             Self::ExportNetlist | Self::ExportBom => "Export",
             Self::ImportEagle => "Import",
+            Self::CompareSchematic => "Compare",
         }
     }
 }
@@ -2723,6 +2726,14 @@ struct SchematicArrayDialog {
     error: Option<String>,
 }
 
+/// Plot dialog state for the active schematic sheet.
+#[derive(Debug, Clone)]
+struct SchematicPlotDialog {
+    path: String,
+    format: crate::schematic_plot::PlotFormat,
+    error: Option<String>,
+}
+
 /// Modal state for editing a sheet page number.
 #[derive(Debug, Clone)]
 struct SheetPageNumberDialog {
@@ -2741,14 +2752,19 @@ struct SheetPropertiesDialog {
     y: f64,
     width: f64,
     height: f64,
+    pins: Vec<core::sheet::SheetPin>,
 }
 
 /// One editable field row in the Symbol Properties dialog.
 #[derive(Debug, Clone)]
 struct SymbolPropertyFieldRow {
     name: String,
+    original_name: Option<String>,
     value: String,
     visible: bool,
+    show_name: bool,
+    italic: bool,
+    bold: bool,
     horizontal: FieldHorizontalAlign,
     vertical: FieldVerticalAlign,
     is_new: bool,
@@ -2968,6 +2984,13 @@ impl SymbolLibraryManagerState {
     }
 }
 
+/// Compare window state for schematic-vs-file and schematic-vs-history.
+#[derive(Debug, Clone)]
+struct SchematicCompareState {
+    heading: String,
+    lines: Vec<String>,
+}
+
 /// State for Inspect → Compare Symbol with Library.
 #[derive(Debug, Clone)]
 struct SymbolCompareState {
@@ -3115,6 +3138,7 @@ pub struct StudioApp {
     sheet_properties_dialog: Option<SheetPropertiesDialog>,
     sheet_page_number_dialog: Option<SheetPageNumberDialog>,
     schematic_array_dialog: Option<SchematicArrayDialog>,
+    schematic_plot_dialog: Option<SchematicPlotDialog>,
     schematic_hierarchy_drag: Option<Uuid>,
     schematic_hierarchy_row_rects: Vec<(Uuid, egui::Rect)>,
     symbol_properties_dialog: Option<SymbolPropertiesDialog>,
@@ -3198,6 +3222,7 @@ pub struct StudioApp {
     update_symbols_footprint: bool,
     update_symbols_messages: Vec<String>,
     symbol_compare: Option<SymbolCompareState>,
+    schematic_compare: Option<SchematicCompareState>,
     bulk_links: Option<BulkLinksState>,
     show_annotate_schematic: bool,
     annotation_scope: AnnotationScope,
@@ -3340,6 +3365,7 @@ impl StudioApp {
             sheet_properties_dialog: None,
             sheet_page_number_dialog: None,
             schematic_array_dialog: None,
+            schematic_plot_dialog: None,
             schematic_hierarchy_drag: None,
             schematic_hierarchy_row_rects: Vec::new(),
             symbol_properties_dialog: None,
@@ -3423,6 +3449,7 @@ impl StudioApp {
             update_symbols_footprint: true,
             update_symbols_messages: Vec::new(),
             symbol_compare: None,
+            schematic_compare: None,
             bulk_links: None,
             show_annotate_schematic: false,
             annotation_scope: AnnotationScope::EntireSchematic,
@@ -5114,6 +5141,7 @@ impl StudioApp {
                 ("KiCad Jobset", vec!["kicad_jobset".to_string()], mode == FileMode::NewJobset)
             }
             FileMode::ImportEagle => ("EAGLE Schematic", vec!["sch".to_string()], false),
+            FileMode::CompareSchematic => ("KiCad Schematic", vec!["kicad_sch".to_string()], false),
         };
         let (directory, file_name) = match mode {
             FileMode::NewProject => {
@@ -5129,7 +5157,9 @@ impl StudioApp {
             FileMode::NewJobset => {
                 (std::env::current_dir().ok(), Some("jobs.kicad_jobset".to_string()))
             }
-            FileMode::OpenJobset | FileMode::ImportEagle => (std::env::current_dir().ok(), None),
+            FileMode::OpenJobset | FileMode::ImportEagle | FileMode::CompareSchematic => {
+                (std::env::current_dir().ok(), None)
+            }
         };
         FilePickerRequest {
             title: mode.title().to_string(),
@@ -5207,6 +5237,11 @@ impl StudioApp {
                     self.report_error("Enter an export path first.");
                     self.file_dialog = Some(dialog);
                 }
+                FileMode::CompareSchematic => {
+                    self.mode = StudioMode::Schematic;
+                    self.report_error("Enter a schematic path first.");
+                    self.file_dialog = Some(dialog);
+                }
                 FileMode::OpenBoard | FileMode::SaveBoard => {
                     self.state.set_status("Enter a board path first.", NoticeKind::Error);
                 }
@@ -5221,7 +5256,10 @@ impl StudioApp {
                 FileMode::NewJobset => {
                     path.set_extension("kicad_jobset");
                 }
-                FileMode::NewProject | FileMode::OpenJobset | FileMode::ImportEagle => {}
+                FileMode::NewProject
+                | FileMode::OpenJobset
+                | FileMode::ImportEagle
+                | FileMode::CompareSchematic => {}
                 FileMode::SaveBoard => {
                     path.set_extension("kicad_pcb");
                 }
@@ -5272,6 +5310,7 @@ impl StudioApp {
             FileMode::NewJobset => self.new_jobset_from_path(path),
             FileMode::OpenJobset => self.open_jobset_from_path(path),
             FileMode::ImportEagle => self.import_eagle_from_path(path),
+            FileMode::CompareSchematic => self.compare_schematic_with_file(path),
         }
     }
 
@@ -6150,8 +6189,12 @@ impl StudioApp {
                 });
                 SymbolPropertyFieldRow {
                     name: property.name.clone(),
+                    original_name: Some(property.name.clone()),
                     value: property.value.clone(),
                     visible,
+                    show_name: placement.is_some_and(|placement| placement.show_name),
+                    italic: placement.is_some_and(|placement| placement.italic),
+                    bold: placement.is_some_and(|placement| placement.bold),
                     horizontal,
                     vertical,
                     is_new: false,
@@ -6262,8 +6305,12 @@ impl StudioApp {
             .iter()
             .map(|row| SymbolPropertiesFieldEdit {
                 name: row.name.clone(),
+                original_name: row.original_name.clone(),
                 value: row.value.clone(),
                 visible: row.visible,
+                show_name: row.show_name,
+                italic: row.italic,
+                bold: row.bold,
                 horizontal: row.horizontal,
                 vertical: row.vertical,
             })
@@ -6463,8 +6510,12 @@ impl StudioApp {
         } else {
             dialog.fields.push(SymbolPropertyFieldRow {
                 name: "Footprint".to_string(),
+                original_name: Some("Footprint".to_string()),
                 value: choice.library_id.clone(),
                 visible: false,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Center,
                 vertical: FieldVerticalAlign::Center,
                 is_new: false,
@@ -7374,6 +7425,7 @@ impl StudioApp {
         let mut create_snapshot = false;
         let mut request_restore = false;
         let mut confirm_restore = false;
+        let mut compare_history = false;
         let mut cancel_restore = false;
         let mut close = false;
         let notice = self.local_history_notice.clone();
@@ -7453,8 +7505,15 @@ impl StudioApp {
                                 cancel_restore = true;
                             }
                         });
-                    } else if ui.button("Restore Selected...").clicked() {
-                        request_restore = true;
+                    } else {
+                        ui.horizontal(|ui| {
+                            if ui.button("Restore Selected...").clicked() {
+                                request_restore = true;
+                            }
+                            if ui.button("Compare with Current").clicked() {
+                                compare_history = true;
+                            }
+                        });
                     }
                 }
                 if !notice.is_empty() {
@@ -7501,6 +7560,14 @@ impl StudioApp {
                 .map(|snapshot| snapshot.hash.clone())
         {
             self.restore_local_history_snapshot(hash);
+        }
+        if compare_history
+            && let Some(hash) = self
+                .local_history_selected
+                .and_then(|index| self.local_history_snapshots.get(index))
+                .map(|snapshot| snapshot.hash.clone())
+        {
+            self.compare_schematic_with_history(&hash);
         }
     }
 
@@ -9140,6 +9207,20 @@ impl StudioApp {
             SchematicMenuCommand::SaveAs => self.open_save_schematic_dialog(),
             SchematicMenuCommand::Quit => self.request_quit(ctx),
             SchematicMenuCommand::Revert => self.revert_schematic(),
+            SchematicMenuCommand::CompareSchematicWithFile => {
+                if self.schematic.is_none() {
+                    self.schematic_notice = Notice::error("No schematic is open.");
+                } else {
+                    self.request_file_picker(FileMode::CompareSchematic);
+                }
+            }
+            SchematicMenuCommand::CompareSchematicWithLocalHistory => {
+                if self.schematic.is_none() {
+                    self.schematic_notice = Notice::error("No schematic is open.");
+                } else {
+                    self.open_local_history_for_compare();
+                }
+            }
             SchematicMenuCommand::Cut => self.cut_schematic_selection(),
             SchematicMenuCommand::Copy => self.copy_schematic_selection(),
             SchematicMenuCommand::CopyAsText => {
@@ -9953,6 +10034,7 @@ impl StudioApp {
             | SchematicAction::HighlightNet
             | SchematicAction::CenterOnCursor
             | SchematicAction::SchematicSetup
+            | SchematicAction::Plot
             | SchematicAction::GenerateBillOfMaterials
             | SchematicAction::ShowHiddenPins
             | SchematicAction::InteractiveDeleteTool
@@ -10355,6 +10437,7 @@ impl StudioApp {
                 }
             }
             SchematicAction::SchematicSetup => self.show_schematic_setup = true,
+            SchematicAction::Plot => self.open_schematic_plot_dialog(),
             SchematicAction::PageSettings => self.open_page_settings(),
             SchematicAction::GenerateBillOfMaterials => {
                 self.request_file_picker(FileMode::ExportBom);
@@ -15308,6 +15391,7 @@ impl StudioApp {
                     y: sheet.position.y,
                     width: sheet.size.x,
                     height: sheet.size.y,
+                    pins: sheet.pins.clone(),
                 });
                 self.sheet_rename_target = None;
                 self.sheet_delete_target = None;
@@ -15460,12 +15544,13 @@ impl StudioApp {
             return;
         };
         let result = self.schematic.as_mut().map(|document| {
-            document.update_sheet_properties(
+            document.update_sheet_with_pins(
                 dialog.target,
                 &dialog.name,
                 &dialog.file_name,
                 Point::new(dialog.x, dialog.y),
                 Point::new(dialog.width, dialog.height),
+                &dialog.pins,
             )
         });
         match result {
@@ -15644,6 +15729,226 @@ impl StudioApp {
         }
     }
 
+    fn compare_schematic_with_file(&mut self, path: PathBuf) {
+        let Some(current) = self.schematic.as_ref().map(|document| document.data().clone()) else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        match crate::document::load_schematic(&path) {
+            Ok(loaded) => {
+                let lines =
+                    crate::schematic_compare::compare_schematics_lines(&current, &loaded.data);
+                self.schematic_compare = Some(SchematicCompareState {
+                    heading: format!("Current schematic vs {}", path.display()),
+                    lines,
+                });
+            }
+            Err(error) => {
+                self.schematic_notice =
+                    Notice::error(format!("Could not load comparison schematic: {error}"));
+            }
+        }
+    }
+
+    fn open_local_history_for_compare(&mut self) {
+        if self.local_history_project_dir().is_none() {
+            self.schematic_notice = Notice::error("Open a project before comparing local history.");
+            return;
+        }
+        self.open_local_history();
+        if self.local_history_snapshots.is_empty() {
+            self.schematic_notice =
+                Notice::error("No local history snapshots exist for this project.");
+        } else {
+            self.schematic_notice =
+                Notice::info("Select a snapshot in Local History and click Compare with Current.");
+        }
+    }
+
+    fn compare_schematic_with_history(&mut self, hash: &str) {
+        let Some(current_document) = self.schematic.as_ref() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let Some((directory, relative)) = self.local_history_schematic_relative() else {
+            self.local_history_notice =
+                "Save the schematic inside the project before comparing local history.".to_string();
+            return;
+        };
+        let content = match local_history::snapshot_file(&directory, hash, &relative) {
+            Ok(Some(content)) => content,
+            Ok(None) => {
+                self.local_history_notice = format!("Snapshot {hash} does not contain {relative}.");
+                return;
+            }
+            Err(error) => {
+                self.local_history_notice = format!("Could not read snapshot file: {error}");
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&content);
+        match kicad_parser::parse_schematic(&text) {
+            Ok(imported) => {
+                let lines = crate::schematic_compare::compare_schematics_lines(
+                    current_document.data(),
+                    &imported.data,
+                );
+                let short: String = hash.chars().take(8).collect();
+                self.schematic_compare = Some(SchematicCompareState {
+                    heading: format!("Current schematic vs snapshot {short} ({relative})"),
+                    lines,
+                });
+            }
+            Err(error) => {
+                self.local_history_notice = format!("Could not parse snapshot schematic: {error}");
+            }
+        }
+    }
+
+    fn local_history_schematic_relative(&self) -> Option<(PathBuf, String)> {
+        let directory = self.local_history_project_dir()?;
+        let path = self.schematic.as_ref()?.path()?;
+        let relative = path.strip_prefix(&directory).ok()?;
+        let relative = relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        Some((directory, relative))
+    }
+
+    fn schematic_compare_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.schematic_compare.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Compare Schematic")
+            .id(egui::Id::new("kaicad-schematic-compare-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&state.heading).strong());
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
+                        for line in &state.lines {
+                            ui.label(line);
+                        }
+                    },
+                );
+                ui.separator();
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if close || !open {
+            self.schematic_compare = None;
+        }
+    }
+
+    fn open_schematic_plot_dialog(&mut self) {
+        let Some(document) = self.schematic.as_ref() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let format = crate::schematic_plot::PlotFormat::Svg;
+        let path =
+            document.path().map(|path| path.with_extension(format.extension())).unwrap_or_else(
+                || std::path::PathBuf::from(format!("schematic.{}", format.extension())),
+            );
+        self.schematic_plot_dialog =
+            Some(SchematicPlotDialog { path: path.display().to_string(), format, error: None });
+    }
+
+    fn write_schematic_plot(
+        &self,
+        format: crate::schematic_plot::PlotFormat,
+        path: &std::path::Path,
+    ) -> Result<usize, String> {
+        let document =
+            self.schematic.as_ref().ok_or_else(|| "No schematic is open.".to_string())?;
+        let bytes = crate::schematic_plot::plot_document(document, format)?;
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Could not create output folder: {error}"))?;
+        }
+        std::fs::write(path, &bytes).map_err(|error| format!("Could not write plot: {error}"))?;
+        Ok(bytes.len())
+    }
+
+    fn schematic_plot_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.schematic_plot_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut plot = false;
+        let mut cancel = false;
+        egui::Window::new("Plot Schematic")
+            .id(egui::Id::new("kaicad-schematic-plot-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Format");
+                    for format in crate::schematic_plot::PlotFormat::ALL {
+                        if ui.selectable_label(dialog.format == format, format.label()).clicked() {
+                            dialog.format = format;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output file");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(320.0));
+                });
+                ui.label(
+                    RichText::new("Plots the active sheet as vector outlines and text.")
+                        .weak()
+                        .small(),
+                );
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Plot").clicked() {
+                        plot = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if plot {
+            let path = dialog.path.trim().to_string();
+            if path.is_empty() {
+                dialog.error = Some("Enter an output file path.".to_string());
+                self.schematic_plot_dialog = Some(dialog);
+                return;
+            }
+            let path = std::path::PathBuf::from(&path);
+            match self.write_schematic_plot(dialog.format, &path) {
+                Ok(bytes) => {
+                    self.schematic_plot_dialog = None;
+                    self.schematic_notice =
+                        Notice::info(format!("Plotted {} bytes to {}.", bytes, path.display()));
+                }
+                Err(error) => {
+                    dialog.error = Some(error);
+                    self.schematic_plot_dialog = Some(dialog);
+                }
+            }
+        } else if !open || cancel {
+            self.schematic_plot_dialog = None;
+        } else {
+            self.schematic_plot_dialog = Some(dialog);
+        }
+    }
+
     fn sheet_properties_window(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.sheet_properties_dialog.clone() else {
             return;
@@ -15674,6 +15979,49 @@ impl StudioApp {
                     ui.label("H");
                     ui.add(egui::DragValue::new(&mut dialog.height).speed(0.1).suffix(" mm"));
                 });
+                ui.separator();
+                ui.label("Sheet pins");
+                if dialog.pins.is_empty() {
+                    ui.label(RichText::new("No sheet pins.").weak().small());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .id_salt("kaicad-sheet-pins-list")
+                        .show(ui, |ui| {
+                            for pin in &mut dialog.pins {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut pin.name)
+                                            .desired_width(110.0),
+                                    );
+                                    egui::ComboBox::from_id_salt(("sheet-pin-type", pin.id))
+                                        .selected_text(pin_type_dialog_label(pin.electrical_type))
+                                        .width(110.0)
+                                        .show_ui(ui, |ui| {
+                                            for electrical_type in SHEET_PIN_TYPES {
+                                                ui.selectable_value(
+                                                    &mut pin.electrical_type,
+                                                    electrical_type,
+                                                    pin_type_dialog_label(electrical_type),
+                                                );
+                                            }
+                                        });
+                                    ui.label("X");
+                                    ui.add(
+                                        egui::DragValue::new(&mut pin.position.x)
+                                            .speed(0.1)
+                                            .suffix(" mm"),
+                                    );
+                                    ui.label("Y");
+                                    ui.add(
+                                        egui::DragValue::new(&mut pin.position.y)
+                                            .speed(0.1)
+                                            .suffix(" mm"),
+                                    );
+                                });
+                            }
+                        });
+                }
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() {
                         apply = true;
@@ -18713,6 +19061,9 @@ impl StudioApp {
                     FileMode::ImportEagle => {
                         ("EAGLE schematic path", "project.sch")
                     }
+                    FileMode::CompareSchematic => {
+                        ("Schematic path", "other.kicad_sch")
+                    }
                 };
                 ui.label(label);
                 let response = ui.add(
@@ -18746,6 +19097,9 @@ impl StudioApp {
                     }
                     FileMode::OpenJobset => {
                         "Open an existing .kicad_jobset file. Unknown job types are preserved."
+                    }
+                    FileMode::CompareSchematic => {
+                        "Compare the current schematic with another .kicad_sch file. The current document is not changed."
                     }
                     FileMode::ImportEagle => {
                         "Import parts from an EAGLE XML schematic (.sch). The project is created beside it; nets and boards are not imported yet."
@@ -20243,11 +20597,13 @@ impl eframe::App for StudioApp {
         self.symbol_library_manager_window(ctx);
         self.update_symbols_window(ctx);
         self.symbol_compare_window(ctx);
+        self.schematic_compare_window(ctx);
         self.bulk_edit_links_window(ctx);
         self.annotate_window(ctx);
         self.sheet_properties_window(ctx);
         self.sheet_page_number_window(ctx);
         self.schematic_array_window(ctx);
+        self.schematic_plot_window(ctx);
         self.symbol_properties_window(ctx);
         self.footprint_chooser_window(ctx);
         self.sheet_rename_window(ctx);
@@ -20622,13 +20978,41 @@ fn draw_anchored_text(
     font: egui::FontId,
     color: Color32,
 ) {
-    let galley = painter.layout_no_wrap(text.to_string(), font, color);
+    draw_anchored_styled_text(painter, anchor_pos, align, angle, text, font, color, false, false);
+}
+
+/// Draw text with optional italic and bold styling.
+#[allow(clippy::too_many_arguments)]
+fn draw_anchored_styled_text(
+    painter: &egui::Painter,
+    anchor_pos: egui::Pos2,
+    align: egui::Align2,
+    angle: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    italic: bool,
+    bold: bool,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    let format =
+        egui::TextFormat { font_id: font.clone(), color, italics: italic, ..Default::default() };
+    job.append(text, 0.0, format);
+    let galley = painter.layout_job(job);
     // with_angle_and_anchor rotates around the anchor inside the text box,
     // so first place the box with the anchor at the requested point.
     let rect = align.anchor_size(anchor_pos, galley.size());
-    let shape =
-        egui::epaint::TextShape::new(rect.min, galley, color).with_angle_and_anchor(angle, align);
+    let shape = egui::epaint::TextShape::new(rect.min, galley.clone(), color)
+        .with_angle_and_anchor(angle, align);
     painter.add(egui::Shape::Text(shape));
+    if bold {
+        // egui has no bold weight for the default proportional font. Draw a
+        // small extra offset copy to make the glyph strokes look heavier.
+        let offset = rect.min + egui::vec2(0.6, 0.0);
+        let shape =
+            egui::epaint::TextShape::new(offset, galley, color).with_angle_and_anchor(angle, align);
+        painter.add(egui::Shape::Text(shape));
+    }
 }
 
 /// Default text height for schematic items that store no explicit font size.
@@ -21164,7 +21548,7 @@ fn rotate_schematic_vector(vector: Point, degrees: f64) -> Point {
     Point::new(vector.x * cos + vector.y * sin, vector.y * cos - vector.x * sin)
 }
 
-fn effective_property_rotation(
+pub(crate) fn effective_property_rotation(
     symbol: &core::component::ComponentPlacement,
     stored_rotation: f64,
 ) -> f64 {
@@ -21448,9 +21832,12 @@ fn draw_symbol_component(
         .map(|p| p.value.clone())
         .unwrap_or_default();
     let draw_placed = |placement: &core::component::ComponentPropertyPlacement,
-                       text: &str,
+                       field_name: &str,
+                       value: &str,
                        color: Color32| {
         let color = if placement.visible { color } else { palette.hidden };
+        let text =
+            if placement.show_name { format!("{field_name}: {value}") } else { value.to_string() };
         let draw_rotation = effective_property_rotation(&component.placement, placement.rotation);
         let mut horizontal = if placement.justify_left {
             egui::Align::Min
@@ -21489,7 +21876,17 @@ fn draw_symbol_component(
         let align = egui::Align2([horizontal, vertical]);
         let font = crate::schematic_canvas::text_size(transform, placement.font_size);
         let angle = -draw_rotation.to_radians() as f32;
-        draw_anchored_text(painter, map(placement.position), align, angle, text, font, color);
+        draw_anchored_styled_text(
+            painter,
+            map(placement.position),
+            align,
+            angle,
+            &text,
+            font,
+            color,
+            placement.italic,
+            placement.bold,
+        );
     };
     let placed =
         |name: &str| component.property_placements.iter().find(|placement| placement.name == name);
@@ -21497,7 +21894,7 @@ fn draw_symbol_component(
         crate::schematic_canvas::text_size(transform, core::component::DEFAULT_PROPERTY_FONT_SIZE);
     if let Some(placement) = placed("Reference") {
         if placement.visible || show_hidden_fields {
-            draw_placed(placement, &ref_text, palette.reference);
+            draw_placed(placement, "Reference", &ref_text, palette.reference);
         }
     } else if let Some((top, _)) = anchor {
         painter.text(
@@ -21519,7 +21916,7 @@ fn draw_symbol_component(
     }
     if let Some(placement) = placed("Value") {
         if (placement.visible || show_hidden_fields) && !value_text.is_empty() {
-            draw_placed(placement, &value_text, palette.value);
+            draw_placed(placement, "Value", &value_text, palette.value);
         }
     } else if !value_text.is_empty()
         && let Some((_, bottom)) = anchor
@@ -21540,7 +21937,7 @@ fn draw_symbol_component(
             continue;
         };
         if placement.visible || show_hidden_fields {
-            draw_placed(placement, &property.value, palette.fields);
+            draw_placed(placement, &property.name, &property.value, palette.fields);
         }
     }
 }
@@ -22277,6 +22674,21 @@ fn symbol_body_style_count(symbol: &core::Symbol) -> u32 {
         .unwrap_or(1)
         .max(1)
 }
+
+const SHEET_PIN_TYPES: [PinType; 12] = [
+    PinType::Input,
+    PinType::Output,
+    PinType::Bidirectional,
+    PinType::TriState,
+    PinType::Passive,
+    PinType::Free,
+    PinType::Unspecified,
+    PinType::Power,
+    PinType::PowerOut,
+    PinType::OpenCollector,
+    PinType::OpenEmitter,
+    PinType::NoConnect,
+];
 
 fn pin_type_dialog_label(pin_type: PinType) -> &'static str {
     match pin_type {
@@ -23191,7 +23603,11 @@ fn symbol_properties_fields_group(
                         )
                     };
                     let name_rect = cell_rect(0);
-                    if row.is_new {
+                    let rename_allowed = row
+                        .original_name
+                        .as_deref()
+                        .is_none_or(|name| !symbol_field_mandatory(name));
+                    if row.is_new || rename_allowed {
                         let mut name_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(name_rect.shrink2(egui::vec2(4.0, 2.0)))
@@ -23300,17 +23716,35 @@ fn symbol_properties_fields_group(
                         let response = ui.interact(
                             rect,
                             ui.id().with(("symbol-field-style", row_index, column)),
-                            egui::Sense::hover(),
+                            egui::Sense::click(),
                         );
+                        let checked = match column {
+                            3 => row.show_name,
+                            6 => row.italic,
+                            _ => row.bold,
+                        };
                         paint_kicad_checkbox_box(
                             ui.painter(),
                             egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)),
-                            false,
-                            false,
-                            false,
+                            checked,
+                            true,
+                            response.hovered(),
                         );
-                        let _ = response
-                            .on_hover_text("This field style is not editable in KaiCad yet.");
+                        if response.clicked() {
+                            let next = !checked;
+                            match column {
+                                3 => row.show_name = next,
+                                6 => row.italic = next,
+                                _ => row.bold = next,
+                            }
+                            selected = Some(row_index);
+                        }
+                        let tooltip = match column {
+                            3 => "Show the field name",
+                            6 => "Italic text",
+                            _ => "Bold text",
+                        };
+                        let _ = response.on_hover_text(tooltip);
                     }
                     let h_rect = cell_rect(4);
                     let h_response = ui.interact(
@@ -23413,8 +23847,12 @@ fn symbol_properties_fields_group(
             };
             dialog.fields.push(SymbolPropertyFieldRow {
                 name,
+                original_name: None,
                 value: String::new(),
                 visible: false,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Left,
                 vertical: FieldVerticalAlign::Center,
                 is_new: true,
@@ -26688,6 +27126,7 @@ mod tests {
         });
         footprint.reference_text = Some(pcb::footprint::FootprintText {
             layer: silhouette,
+            text_polygons: Vec::new(),
             ..pcb::footprint::FootprintText::default()
         });
         let expected_graphics = footprint.graphics.len();
@@ -29201,6 +29640,17 @@ mod tests {
             "Power Stage"
         );
 
+        let child_pins = app
+            .schematic
+            .as_ref()
+            .expect("schematic")
+            .data()
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == child_id)
+            .expect("child sheet")
+            .pins
+            .clone();
         app.sheet_properties_dialog = Some(SheetPropertiesDialog {
             target: child_id,
             name: "Power Supply".to_string(),
@@ -29209,6 +29659,7 @@ mod tests {
             y: 38.1,
             width: 45.0,
             height: 30.0,
+            pins: child_pins,
         });
         let _ = context.run(make_input(), |ctx| app.sheet_properties_window(ctx));
         let output = context.run(make_input(), |ctx| app.sheet_properties_window(ctx));
@@ -29253,6 +29704,17 @@ mod tests {
             y: 0.0,
             width: 30.0,
             height: 20.0,
+            pins: app
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .data()
+                .sheets
+                .iter()
+                .find(|sheet| sheet.id == second)
+                .expect("second sheet")
+                .pins
+                .clone(),
         });
         app.confirm_sheet_properties();
         assert!(app.schematic_notice.kind == NoticeKind::Error);
@@ -30680,6 +31142,76 @@ mod tests {
     }
 
     #[test]
+    fn plot_action_opens_dialog_and_writes_svg_and_pdf() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.run_schematic_action(SchematicAction::Plot);
+        assert!(app.schematic_plot_dialog.is_some(), "plot dialog opens");
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-plot-test-{}", uuid::Uuid::new_v4()));
+        let svg_path = directory.join("sheet.svg");
+        let pdf_path = directory.join("sheet.pdf");
+        let svg_len = app
+            .write_schematic_plot(crate::schematic_plot::PlotFormat::Svg, &svg_path)
+            .expect("SVG plot");
+        let pdf_len = app
+            .write_schematic_plot(crate::schematic_plot::PlotFormat::Pdf, &pdf_path)
+            .expect("PDF plot");
+        assert!(svg_len > 100 && pdf_len > 100);
+        let svg = std::fs::read_to_string(&svg_path).expect("read SVG");
+        assert!(svg.contains(">R1</text>"));
+        let pdf = std::fs::read(&pdf_path).expect("read PDF");
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn compare_schematic_with_file_shows_value_difference_in_window() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(&fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-compare-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let other = directory.join("other.kicad_sch");
+        let source = std::fs::read_to_string(&fixture).expect("fixture text");
+        std::fs::write(&other, source.replace("\"10k\"", "\"22k\"")).expect("write other");
+        app.compare_schematic_with_file(other.clone());
+        let state = app.schematic_compare.clone().expect("compare state");
+        assert!(state.heading.contains("other.kicad_sch"), "{}", state.heading);
+        assert!(state.lines.iter().any(|line| line.contains("10k -> 22k")), "{:?}", state.lines);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input, |ctx| app.schematic_compare_window(ctx));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let output = context.run(input, |ctx| app.schematic_compare_window(ctx));
+        let texts = rendered_text(&output);
+        assert!(texts.iter().any(|text| text == "Compare Schematic"), "{texts:?}");
+        assert!(texts.iter().any(|text| text.contains("Current schematic vs")), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn symbol_properties_dialog_applies_general_tab_fields_atomically() {
         let context = egui::Context::default();
         let mut app = StudioApp::from_context(&context, None);
@@ -30700,8 +31232,12 @@ mod tests {
             dialog.show_pin_names = false;
             dialog.fields.push(SymbolPropertyFieldRow {
                 name: "Field5".to_string(),
+                original_name: None,
                 value: "NEW".to_string(),
                 visible: true,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Right,
                 vertical: FieldVerticalAlign::Bottom,
                 is_new: true,

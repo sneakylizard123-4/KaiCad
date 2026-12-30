@@ -225,8 +225,13 @@ impl FieldVerticalAlign {
 #[derive(Debug, Clone)]
 pub(crate) struct SymbolPropertiesFieldEdit {
     pub name: String,
+    /// Original property name for dialog renames; `None` marks a new field.
+    pub original_name: Option<String>,
     pub value: String,
     pub visible: bool,
+    pub show_name: bool,
+    pub italic: bool,
+    pub bold: bool,
     pub horizontal: FieldHorizontalAlign,
     pub vertical: FieldVerticalAlign,
 }
@@ -691,6 +696,8 @@ pub enum SchematicEditError {
     InvalidFieldName,
     /// Reference, Value and Footprint cannot be removed as custom fields.
     CannotRemoveCoreField,
+    /// Reference, Value, Footprint, Datasheet and Description cannot be renamed.
+    CannotRenameCoreField,
     /// The clipboard has no objects to paste.
     EmptyClipboard,
     /// The requested label type has no toolbar placement tool (power labels).
@@ -752,6 +759,12 @@ impl fmt::Display for SchematicEditError {
             ),
             Self::CannotRemoveCoreField => {
                 write!(formatter, "Reference, Value and Footprint fields cannot be removed")
+            }
+            Self::CannotRenameCoreField => {
+                write!(
+                    formatter,
+                    "Reference, Value, Footprint, Datasheet and Description fields cannot be renamed"
+                )
             }
             Self::EmptyClipboard => write!(formatter, "the schematic clipboard is empty"),
             Self::UnsupportedLabelType => {
@@ -6757,6 +6770,27 @@ impl SchematicDocument {
         position: Point,
         size: Point,
     ) -> Result<bool, SchematicEditError> {
+        let pins = self
+            .data
+            .sheets
+            .iter()
+            .find(|sheet| sheet.id == sheet_id)
+            .map(|sheet| sheet.pins.clone())
+            .ok_or(SchematicEditError::InvalidSheet)?;
+        self.update_sheet_with_pins(sheet_id, name, file_name, position, size, &pins)
+    }
+
+    /// Update a child sheet and its sheet pins as one undoable edit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_sheet_with_pins(
+        &mut self,
+        sheet_id: Uuid,
+        name: &str,
+        file_name: &str,
+        position: Point,
+        size: Point,
+        pins: &[core::sheet::SheetPin],
+    ) -> Result<bool, SchematicEditError> {
         let name = name.trim();
         let file_name = file_name.trim();
         if name.is_empty()
@@ -6771,6 +6805,18 @@ impl SchematicDocument {
             || size.y <= 0.0
         {
             return Err(SchematicEditError::InvalidSheet);
+        }
+        for pin in pins {
+            let trimmed = pin.name.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > LABEL_NAME_MAX_LEN
+                || trimmed.chars().any(char::is_control)
+                || !pin.position.x.is_finite()
+                || !pin.position.y.is_finite()
+                || !pin.rotation.is_finite()
+            {
+                return Err(SchematicEditError::InvalidSheet);
+            }
         }
         let mut candidate = self.data.clone();
         let index = candidate
@@ -6788,11 +6834,18 @@ impl SchematicDocument {
         }
         let snapped = snap_point(position, self.grid_mm);
         let position = Point::new(snapped.x, snapped.y);
+        let mut normalized_pins = pins.to_vec();
+        for pin in &mut normalized_pins {
+            pin.name = pin.name.trim().to_string();
+            let snapped_pin = snap_point(pin.position, self.grid_mm);
+            pin.position = Point::new(snapped_pin.x, snapped_pin.y);
+        }
         let sheet = &mut candidate.sheets[index];
         if sheet.name == name
             && sheet.file_name == file_name
             && sheet.position == position
             && sheet.size == size
+            && sheet.pins == normalized_pins
         {
             return Ok(false);
         }
@@ -6800,6 +6853,7 @@ impl SchematicDocument {
         sheet.file_name = file_name.to_string();
         sheet.position = position;
         sheet.size = size;
+        sheet.pins = normalized_pins;
         self.commit_candidate(candidate);
         Ok(true)
     }
@@ -7244,6 +7298,22 @@ impl SchematicDocument {
                 return Err(SchematicEditError::MissingComponentField);
             }
         }
+        for field in &edits.fields {
+            let Some(original_name) = field.original_name.as_deref() else {
+                continue;
+            };
+            if !original.properties.iter().any(|property| property.name == original_name) {
+                return Err(SchematicEditError::MissingComponentField);
+            }
+            if original_name != field.name
+                && matches!(
+                    original_name,
+                    "Reference" | "Value" | "Footprint" | "Datasheet" | "Description"
+                )
+            {
+                return Err(SchematicEditError::CannotRenameCoreField);
+            }
+        }
         for property in &original.properties {
             if matches!(
                 property.name.as_str(),
@@ -7311,6 +7381,20 @@ impl SchematicDocument {
                 set_component_reference(component, path.as_deref(), &reference);
                 changed = true;
             }
+            let mut renamed_placements = Vec::with_capacity(component.property_placements.len());
+            for placement in &component.property_placements {
+                let rename = edits.fields.iter().find(|field| {
+                    field.original_name.as_deref() == Some(placement.name.as_str())
+                        && field.name != placement.name
+                });
+                let mut updated = placement.clone();
+                if let Some(field) = rename {
+                    updated.name = field.name.clone();
+                    changed = true;
+                }
+                renamed_placements.push(updated);
+            }
+            component.property_placements = renamed_placements;
             let placement_count = component.property_placements.len();
             component.property_placements.retain(|placement| seen.contains(&placement.name));
             if component.property_placements.len() != placement_count {
@@ -7336,6 +7420,18 @@ impl SchematicDocument {
                         field.vertical.apply(placement);
                         changed = true;
                     }
+                    if placement.show_name != field.show_name {
+                        placement.show_name = field.show_name;
+                        changed = true;
+                    }
+                    if placement.italic != field.italic {
+                        placement.italic = field.italic;
+                        changed = true;
+                    }
+                    if placement.bold != field.bold {
+                        placement.bold = field.bold;
+                        changed = true;
+                    }
                     continue;
                 }
                 let base = component.placement.position;
@@ -7344,6 +7440,9 @@ impl SchematicDocument {
                     if field.visible == initial_visible
                         && field.horizontal == FieldHorizontalAlign::Center
                         && field.vertical == FieldVerticalAlign::Center
+                        && !field.show_name
+                        && !field.italic
+                        && !field.bold
                     {
                         continue;
                     }
@@ -7354,6 +7453,9 @@ impl SchematicDocument {
                             base.y - COMPONENT_HEIGHT / 2.0 - DEFAULT_PROPERTY_FONT_SIZE,
                         ),
                         visible: field.visible,
+                        show_name: field.show_name,
+                        italic: field.italic,
+                        bold: field.bold,
                         ..Default::default()
                     };
                     field.horizontal.apply(&mut placement);
@@ -7368,6 +7470,9 @@ impl SchematicDocument {
                         ),
                         rotation: reference_rotation,
                         visible: field.visible,
+                        show_name: field.show_name,
+                        italic: field.italic,
+                        bold: field.bold,
                         ..Default::default()
                     };
                     field.horizontal.apply(&mut placement);
@@ -11570,36 +11675,56 @@ mod tests {
         let fields = vec![
             SymbolPropertiesFieldEdit {
                 name: "Reference".to_string(),
+                original_name: Some("Reference".to_string()),
                 value: "R9".to_string(),
                 visible: true,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Right,
                 vertical: FieldVerticalAlign::Top,
             },
             SymbolPropertiesFieldEdit {
                 name: "Value".to_string(),
+                original_name: Some("Value".to_string()),
                 value: "4k7".to_string(),
                 visible: true,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Center,
                 vertical: FieldVerticalAlign::Center,
             },
             SymbolPropertiesFieldEdit {
                 name: "Footprint".to_string(),
+                original_name: Some("Footprint".to_string()),
                 value: "Resistor_SMD:R_0402".to_string(),
                 visible: false,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Center,
                 vertical: FieldVerticalAlign::Center,
             },
             SymbolPropertiesFieldEdit {
                 name: "Datasheet".to_string(),
+                original_name: Some("Datasheet".to_string()),
                 value: "~".to_string(),
                 visible: false,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Center,
                 vertical: FieldVerticalAlign::Center,
             },
             SymbolPropertiesFieldEdit {
                 name: "QTY".to_string(),
+                original_name: None,
                 value: "4".to_string(),
                 visible: true,
+                show_name: false,
+                italic: false,
+                bold: false,
                 horizontal: FieldHorizontalAlign::Left,
                 vertical: FieldVerticalAlign::Bottom,
             },
@@ -11649,11 +11774,46 @@ mod tests {
             document.apply_selected_component_properties_dialog(&missing_mandatory),
             Err(SchematicEditError::CannotRemoveCoreField)
         );
+        // Rename of a custom field keeps its placement and style flags.
+        let mut renamed = edits.clone();
+        renamed.fields[4].name = "QUANTITY".to_string();
+        renamed.fields[4].original_name = Some("QTY".to_string());
+        renamed.fields[4].show_name = true;
+        renamed.fields[4].italic = true;
+        renamed.fields[4].bold = true;
+        renamed.fields[4].value = "7".to_string();
+        assert!(document.apply_selected_component_properties_dialog(&renamed).expect("rename"));
+        {
+            let component = &document.data().components[0];
+            assert!(component.properties.iter().any(|property| property.name == "QUANTITY"));
+            assert!(!component.properties.iter().any(|property| property.name == "QTY"));
+            let placement = component
+                .property_placements
+                .iter()
+                .find(|placement| placement.name == "QUANTITY")
+                .expect("renamed placement");
+            assert!(placement.show_name && placement.italic && placement.bold);
+            assert!(!component.property_placements.iter().any(|p| p.name == "QTY"));
+        }
+        // Core fields cannot be renamed.
+        let before_core_rename = document.undo_len();
+        let mut core_rename = edits.clone();
+        core_rename.fields[0].name = "Designator".to_string();
+        core_rename.fields[0].original_name = Some("Reference".to_string());
+        assert_eq!(
+            document.apply_selected_component_properties_dialog(&core_rename),
+            Err(SchematicEditError::CannotRenameCoreField)
+        );
+        assert_eq!(document.undo_len(), before_core_rename);
         let mut duplicate = edits.clone();
         duplicate.fields.push(SymbolPropertiesFieldEdit {
             name: "QTY".to_string(),
+            original_name: None,
             value: "5".to_string(),
             visible: true,
+            show_name: false,
+            italic: false,
+            bold: false,
             horizontal: FieldHorizontalAlign::Left,
             vertical: FieldVerticalAlign::Bottom,
         });
@@ -11661,10 +11821,12 @@ mod tests {
             document.apply_selected_component_properties_dialog(&duplicate),
             Err(SchematicEditError::InvalidFieldName)
         );
-        assert_eq!(document.undo_len(), before_invalid);
+        assert_eq!(document.undo_len(), before_core_rename);
         assert_eq!(document.data().components[0].id, snapshot.components[0].id);
         assert_eq!(document.data().components[0].properties.len(), 5);
-        assert!(document.undo());
+        while document.undo_len() > undo_before {
+            assert!(document.undo());
+        }
         assert_eq!(document.undo_len(), undo_before);
     }
 
@@ -12436,6 +12598,83 @@ mod tests {
         assert!(reopened.data().sheets.iter().any(|sheet| {
             sheet.id == top_level && sheet.parent == Some(root_id) && sheet.name == "Top Level"
         }));
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn sheet_pin_edits_are_validated_undoable_and_round_trip() {
+        let directory = std::env::temp_dir().join(format!("kaicad-sheet-pins-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let root_path = directory.join("root.kicad_sch");
+        let mut document = SchematicDocument::empty();
+        let power = document
+            .create_sheet(
+                "Power",
+                Some("power.kicad_sch"),
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0),
+            )
+            .expect("power sheet");
+        let pin_id = Uuid::new_v4();
+        let pin = core::sheet::SheetPin {
+            id: pin_id,
+            name: "VIN".to_string(),
+            electrical_type: core::symbol::PinType::Input,
+            position: Point::new(50.8, 63.5),
+            rotation: 180.0,
+            font_size: 1.27,
+            justify_left: false,
+            justify_right: false,
+        };
+        assert_eq!(
+            document.update_sheet_with_pins(
+                power,
+                "Power",
+                "power.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0),
+                std::slice::from_ref(&pin),
+            ),
+            Ok(true)
+        );
+        let empty_named = core::sheet::SheetPin { name: "  ".to_string(), ..pin.clone() };
+        assert_eq!(
+            document.update_sheet_with_pins(
+                power,
+                "Power",
+                "power.kicad_sch",
+                Point::new(50.8, 50.8),
+                Point::new(30.0, 20.0),
+                &[empty_named],
+            ),
+            Err(SchematicEditError::InvalidSheet)
+        );
+        let mut edited = pin.clone();
+        edited.name = "VCC".to_string();
+        edited.electrical_type = core::symbol::PinType::Power;
+        edited.position = Point::new(50.8, 66.04);
+        assert_eq!(
+            document.update_sheet_with_pins(
+                power,
+                "Supply",
+                "supply.kicad_sch",
+                Point::new(63.5, 38.1),
+                Point::new(45.0, 30.0),
+                std::slice::from_ref(&edited),
+            ),
+            Ok(true)
+        );
+        assert!(document.undo());
+        let reverted =
+            document.data().sheets.iter().find(|sheet| sheet.id == power).expect("reverted");
+        assert_eq!(reverted.pins, vec![pin]);
+        assert!(document.redo());
+        document.save_path(&root_path).expect("save pins");
+        let mut reopened = SchematicDocument::empty();
+        reopened.open_path(&root_path).expect("reopen pins");
+        let reopened_supply =
+            reopened.data().sheets.iter().find(|sheet| sheet.id == power).expect("reopened supply");
+        assert_eq!(reopened_supply.pins, vec![edited]);
         std::fs::remove_dir_all(directory).expect("clean temp dir");
     }
 

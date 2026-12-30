@@ -142,8 +142,8 @@ inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
 schematic editor with parsed symbol graphics and hit testing, project-library
 symbol/power placement, recursive child-sheet editing, component transforms and
 deletion, field editing with Show checkboxes, the KiCad-style E Symbol Properties
-dialog (General, Pin Functions and Embedded Files tabs) and style controls, editable label text and
-orientation, child-sheet properties/rename/delete/sibling reorder, Symbol Fields Table,
+dialog (General, Pin Functions and Embedded Files tabs) with Show Name/Italic/Bold style flags and custom-field renaming, editable label text and
+orientation, child-sheet properties and sheet pin editing/rename/delete/sibling reorder, Symbol Fields Table, SVG/PDF File → Plot, Compare Schematic with File and Local History,
 find/replace, right-click context menus,
 geometry-derived connectivity with Net Navigator and ERC markers with
 persisted rule severities and exclusions, the eight KiCad schematic menus and
@@ -349,10 +349,12 @@ Dependencies: `core`, `serde`, `serde_json`, `uuid`. Modules:
   graphic types in `pcb::board`. Footprint ids are preserved or assigned
   deterministically by `ensure_footprint_ids`; `footprint_by_id`,
   `placed_pads`, `create_net` and `assign_pad_net` provide PCB-1 board APIs;
-  `Footprint.value` is semantic. `Footprint.graphics` stores footprint-local
+  `Footprint.value` is semantic.   `Footprint.graphics` stores footprint-local
   `fp_line`/`fp_rect`/`fp_circle`/`fp_arc`/`fp_poly` shapes on their layer
-  ids; `reference_text` and `value_text` store Reference/Value field
-  placement, size, layer and visibility parsed from `property`/`fp_text`.
+  ids, plus visible `fp_text user` items as text graphics with `${REFERENCE}`
+  and `${VALUE}` expanded for drawing; `reference_text` and `value_text`
+  store Reference/Value field placement, size, thickness, layer, visibility
+  and outline-font glyph polygons parsed from `property`/`fp_text`.
   Flipping a footprint mirrors local `y` and swaps standard top/bottom layer
   ids on its graphics and field text. KiCad export writes the modeled
   graphics and field placements and rewrites preserved Reference/Value
@@ -734,6 +736,9 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   `common/eda_base_frame.cpp`. Entries map to shared `schematic_ui` actions,
   menu-only commands, session-local Open Recent and panel toggles with explicit
   support flags so unsupported commands render disabled.
+- `schematic_plot` — renders the current schematic sheet to a vector scene and writes SVG or PDF (frame, title block, child sheets, components, sheet graphics, labels, buses, wires, junctions and no-connects; SVG embeds PNG images and PDF uses a placeholder box).
+- `schematic_compare` — compares two `SchematicData` values by symbol reference, changed fields and object counts for the Compare Schematic window.
+- `local_history` — lists Git snapshots for the project and reads a snapshot file with `git show` for Compare Schematic with Local History.
 - `footprint_catalog` — resolves project, user global and installed KiCad
   footprint library tables (including included `Table` entries and variable
   expansion, with project shadowing), lazily scans `.kicad_mod` metadata and

@@ -225,7 +225,7 @@ define_schematic_actions! {
     SchematicSetup => ("Schematic Setup...", Some("Edit schematic setup including annotation styles and electrical rules"), None, OptionsSchematic, true),
     PageSettings => ("Page Settings...", Some("Settings for paper size and title block info"), None, SheetSet, true),
     Print => ("Print...", None, Some("Ctrl+P"), Print, false),
-    Plot => ("Plot...", None, None, Plot, false),
+    Plot => ("Plot...", None, None, Plot, true),
     Paste => ("Paste", Some("Paste item(s) from clipboard"), Some("Ctrl+V"), Paste, true),
     Undo => ("Undo", None, Some("Ctrl+Z"), Undo, true),
     Redo => ("Redo", None, Some("Ctrl+Y"), Redo, true),

@@ -291,6 +291,8 @@ impl SchematicMenuCommand {
                 | Self::NextMarker
                 | Self::ExcludeMarker
                 | Self::CompareSymbolWithLibrary
+                | Self::CompareSchematicWithFile
+                | Self::CompareSchematicWithLocalHistory
                 | Self::UpdatePcbFromSchematic
                 | Self::UpdateSymbolsFromLibrary
                 | Self::BulkEditSymbolLibraryLinks

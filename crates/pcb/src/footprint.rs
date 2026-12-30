@@ -62,6 +62,10 @@ pub struct FootprintText {
     /// Stroke width in millimetres. Zero selects the KiCad default.
     #[serde(default)]
     pub thickness: f64,
+    /// Pre-rendered glyph outline polygons for outline font text, in
+    /// footprint-local millimetres.
+    #[serde(default)]
+    pub text_polygons: Vec<Vec<core::Point>>,
     /// Board layer id that holds the text.
     pub layer: u16,
     /// Whether the field is hidden.
@@ -80,6 +84,7 @@ impl Default for FootprintText {
             rotation: 0.0,
             size: default_footprint_text_size(),
             thickness: 0.0,
+            text_polygons: Vec::new(),
             layer: 37,
             hidden: false,
         }
@@ -209,6 +214,11 @@ impl Footprint {
             if text.rotation.is_finite() {
                 text.rotation = normalize_degrees(180.0 - text.rotation);
             }
+            for polygon in &mut text.text_polygons {
+                for point in polygon {
+                    point.y = -point.y;
+                }
+            }
             text.layer = flip_layer_id(text.layer);
         }
     }
@@ -275,6 +285,11 @@ fn flip_graphic_local(graphic: &mut BoardGraphic) {
             mirror(position);
             if rotation.is_finite() {
                 *rotation = normalize_degrees(180.0 - *rotation);
+            }
+            for polygon in &mut graphic.text_polygons {
+                for point in polygon {
+                    mirror(point);
+                }
             }
         }
     }
@@ -966,17 +981,30 @@ mod tests {
         let mut footprint = Footprint {
             reference_designator: "R1".into(),
             position: core::Point::new(10.0, 10.0),
-            graphics: vec![super::BoardGraphic {
-                layer: 37,
-                kind: super::BoardGraphicKind::Line {
-                    start: core::Point::new(-1.0, 2.0),
-                    end: core::Point::new(1.0, -2.0),
+            graphics: vec![
+                super::BoardGraphic {
+                    layer: 37,
+                    kind: super::BoardGraphicKind::Line {
+                        start: core::Point::new(-1.0, 2.0),
+                        end: core::Point::new(1.0, -2.0),
+                    },
+                    ..super::BoardGraphic::default()
                 },
-                ..super::BoardGraphic::default()
-            }],
+                super::BoardGraphic {
+                    layer: 37,
+                    kind: super::BoardGraphicKind::Text {
+                        text: "USER".into(),
+                        position: core::Point::new(1.0, 2.0),
+                        rotation: 15.0,
+                    },
+                    text_polygons: vec![vec![core::Point::new(0.0, 1.5)]],
+                    ..super::BoardGraphic::default()
+                },
+            ],
             reference_text: Some(super::FootprintText {
                 position: core::Point::new(0.0, -2.0),
                 rotation: 30.0,
+                text_polygons: vec![vec![core::Point::new(0.0, 1.5)]],
                 layer: 37,
                 ..super::FootprintText::default()
             }),
@@ -991,9 +1019,19 @@ mod tests {
             }
             other => panic!("expected line, got {other:?}"),
         }
+        assert_eq!(footprint.graphics[1].layer, 36);
+        assert_eq!(footprint.graphics[1].text_polygons[0][0], core::Point::new(0.0, -1.5));
+        match &footprint.graphics[1].kind {
+            super::BoardGraphicKind::Text { position, rotation, .. } => {
+                assert_eq!(*position, core::Point::new(1.0, -2.0));
+                assert_eq!(*rotation, 165.0);
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
         let text = footprint.reference_text.as_ref().expect("reference text");
         assert_eq!(text.layer, 36);
         assert_eq!(text.position, core::Point::new(0.0, 2.0));
         assert_eq!(text.rotation, 150.0);
+        assert_eq!(text.text_polygons[0][0], core::Point::new(0.0, -1.5));
     }
 }

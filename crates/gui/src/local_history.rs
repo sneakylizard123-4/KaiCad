@@ -184,6 +184,28 @@ fn split_summary(first_line: &str) -> (String, usize) {
     (summary.trim().to_string(), count)
 }
 
+/// Read one file from a snapshot without changing the working tree.
+pub(crate) fn snapshot_file(
+    project_dir: &Path,
+    hash: &str,
+    relative: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    if !history_exists(project_dir) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "project has no local history"));
+    }
+    let history = history_dir(project_dir);
+    let full_hash =
+        String::from_utf8_lossy(&git_ok(&history, &["rev-parse", &format!("{hash}^{{commit}}")])?)
+            .trim()
+            .to_string();
+    let spec = format!("{full_hash}:{relative}");
+    match git(&history, &["show", &spec]) {
+        Ok(output) if output.status.success() => Ok(Some(output.stdout)),
+        Ok(_) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Restore project files from one snapshot, backing up overwritten files first.
 pub(crate) fn restore_snapshot(project_dir: &Path, hash: &str) -> io::Result<Vec<PathBuf>> {
     if !history_exists(project_dir) {

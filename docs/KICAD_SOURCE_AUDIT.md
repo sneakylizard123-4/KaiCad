@@ -35,7 +35,7 @@ KaiCad?** It is a source-inventory companion to the
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic/board opening, dirty prompts, native file dialogs, launcher title/status fields, launcher hotkeys and project symbol library editor, schematic autosave/backup, per-project display settings, template selector/copy, parts-only EAGLE schematic import, `.kicad_jobset` editor with `.kicad_prl` open-jobset persistence, git-backed `.history` snapshots/tags/restore (shells out to `git`) | Jobset runner/CLI, other third-party importers, update manager, PCM, general project settings, project archiver/downgrade, diff/merge and version-control UI |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, lasso selection, class-assignment inspector, menus/panels | Full library manager/editor, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and KiCad 11 ellipses, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, lasso selection, class-assignment inspector, SVG/PDF plot, schematic compare, menus/panels | Full library manager/editor, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and KiCad 11 ellipses, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
 | Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
@@ -140,11 +140,12 @@ Unported workflows include:
 - **Hierarchy:** KaiCad loads/saves recursive child-sheet files, edits the
   active sheet, switches sheets from the hierarchy pane or canvas, navigates
   Back/Up/Forward with breadcrumbs, creates child sheets, places hierarchical
-  labels and synchronizes typed sheet pins; top-level sheets, explicit page
-  numbers, drag reorder and per-path reference/page tables are supported.
-  Unported: used-once/reused-instance trees, sheet path/instance management,
-  individual pin type/position editing, cross-sheet label navigation,
-  sheet/page settings and title-block editing. Related source:
+  labels, synchronizes typed sheet pins and edits each pin's name, type and
+  X/Y position in Sheet Properties; top-level sheets, explicit page numbers,
+  drag reorder and per-path reference/page tables are supported. Unported:
+  used-once/reused-instance trees, sheet path/instance management,
+  adding/removing pins, cross-sheet label navigation, sheet/page settings and
+  title-block editing. Related source:
   `sch_sheet_path.cpp`, `sch_sheet_pin.cpp`, `sync_sheet_pin/` (17 files),
   `dialog_sheet_props`, `dialog_sheet_pin_props`.
 - **Electrical capture objects:** buses, bus entries, bus aliases and vector/
@@ -161,8 +162,9 @@ Unported workflows include:
   checkboxes in Properties, and edits field value, visibility, H/V alignment,
   custom-field add/reorder/remove, unit/body style, angle, mirror,
   pin-number/name visibility and exclusion attributes in the KiCad-style E
-  Symbol Properties dialog with General, Pin Functions and Embedded Files tabs;
-  it also edits font size/angle/X/Y position, Symbol Fields Table Value,
+  Symbol Properties dialog with General, Pin Functions and Embedded Files tabs,
+  including Show Name/Italic/Bold font-style flags and existing custom-field
+  renaming; it also edits font size/angle/X/Y position, Symbol Fields Table Value,
   Footprint and custom-field values with sortable columns and CSV export,
   selected label names, and literal replace-all over all-sheet labels; search
   supports match case, whole words, wildcards, regular expressions and
@@ -170,8 +172,7 @@ Unported workflows include:
   and title-block title/date/revision/company; sheet lines, polylines,
   rectangles, circles, arcs, text, text boxes, tables, Bezier curves and PNG
   images exist, and explicit child-sheet page numbers edit and persist. Unported:
-  dialog Show Name/Italic/Bold font-style flags, renaming existing custom fields
-  in the dialog, pin-function assignment editing, embedded-file management,
+  pin-function assignment editing, embedded-file management,
   Edit Symbol/Edit Library Symbol/Simulation Model actions, KiCad 11 ellipses,
   lock/override, general wire/label/shape property dialogs, general
   text/graphics bulk editing, field autoplacement, multi-object property
@@ -253,8 +254,12 @@ KaiCad supports only the `.kicad_sch` subset. Unported source areas:
   the editor and third-party formats remain unported.
 - **BOM:** plugin-based BOM export (`bom_plugins.cpp`, `dialog_bom`), grouped
   and variant-aware BOMs and Python BOM export.
-- **Plot/print:** schematic plotter and print dialogs (`sch_plotter.cpp`,
-  `printing/sch_printout.cpp`) for PDF/SVG/PostScript/HPGL and printer output.
+- **Plot/print:** File → Plot writes the current sheet to SVG or PDF (vector
+  scene, embedded PNG in SVG, placeholder in PDF); print, PostScript/HPGL,
+  bundle plotting and KiCad plot/print dialogs (`sch_plotter.cpp`,
+  `printing/sch_printout.cpp`) remain unported. Schematic compare with another
+  file or local-history snapshot writes a summary window; graphical diff and
+  merge remain unported.
 - **Graphics import:** SVG/DXF/bitmap graphics import into schematics and
   symbols (`import_gfx/`, `gfx_import_utils.cpp`).
 - **Editor dialogs absent:** the 50 non-base `eeschema/dialogs/` files include

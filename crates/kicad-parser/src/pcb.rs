@@ -1132,27 +1132,7 @@ fn parse_graphic(
     } else {
         1.27
     };
-    let text_polygons = if is_text {
-        node.child("render_cache")
-            .map(|cache| {
-                cache
-                    .iter()
-                    .filter(|item| item.head() == Some("polygon"))
-                    .flat_map(|polygon| {
-                        polygon
-                            .items()
-                            .unwrap_or_default()
-                            .iter()
-                            .filter(|item| item.head() == Some("pts"))
-                            .filter_map(|pts| parse_points_node(pts.items()?).ok())
-                    })
-                    .filter(|points| points.len() >= 3)
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let text_polygons = if is_text { render_cache_polygons(node) } else { Vec::new() };
     let kind = match head {
         "gr_line" | "fp_line" => BoardGraphicKind::Line {
             start: parse_point(node, "start")?,
@@ -1197,6 +1177,28 @@ fn parse_graphic(
         &["start", "end", "mid", "center", "pts", "at", "layer", "uuid", "stroke", "width", "fill"],
     );
     Ok(BoardGraphic { id, kind, layer, width, fill, text_size, text_polygons, preserved })
+}
+
+/// Glyph outline polygons from a KiCad `render_cache` node, in the node's
+/// coordinate space.
+fn render_cache_polygons(node: &SExpr) -> Vec<Vec<Point>> {
+    node.child("render_cache")
+        .map(|cache| {
+            cache
+                .iter()
+                .filter(|item| item.head() == Some("polygon"))
+                .flat_map(|polygon| {
+                    polygon
+                        .items()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|item| item.head() == Some("pts"))
+                        .filter_map(|pts| parse_points_node(pts.items()?).ok())
+                })
+                .filter(|points| points.len() >= 3)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn font_effects_size(node: &SExpr) -> Option<f64> {
@@ -1294,14 +1296,21 @@ fn parse_footprint_node(
                         .and_then(|items| items.get(1))
                         .and_then(SExpr::atom)
                         .map(str::to_ascii_lowercase);
-                    if matches!(field.as_deref(), Some("reference" | "value"))
-                        && let Some(text) = parse_footprint_text(child, layers)
-                    {
-                        if field.as_deref() == Some("reference") {
-                            reference_text = Some(text);
-                        } else {
-                            value_text = Some(text);
+                    if matches!(field.as_deref(), Some("reference" | "value")) {
+                        if let Some(text) = parse_footprint_text(child, layers, position, angle) {
+                            if field.as_deref() == Some("reference") {
+                                reference_text = Some(text);
+                            } else {
+                                value_text = Some(text);
+                            }
                         }
+                    } else if head == "fp_text"
+                        && field.as_deref() == Some("user")
+                        && let Some(graphic) = parse_footprint_user_text(
+                            child, layers, &reference, &value, position, angle,
+                        )
+                    {
+                        graphics.push(graphic);
                     }
                 }
                 if let Some(node) = preserved_node(child) {
@@ -1377,13 +1386,16 @@ fn is_standard_footprint_metadata(head: &str) -> bool {
     )
 }
 
-fn parse_footprint_text(node: &SExpr, layers: &BTreeMap<String, u16>) -> Option<FootprintText> {
+fn parse_footprint_text(
+    node: &SExpr,
+    layers: &BTreeMap<String, u16>,
+    origin: Point,
+    footprint_rotation: f64,
+) -> Option<FootprintText> {
     let (position, rotation) = parse_at(node).ok()?;
     let layer_name = node.child("layer")?.get(1)?.atom()?;
     let layer = layers.get(layer_name).copied().or_else(|| canonical_layer_id(layer_name))?;
-    let hidden =
-        node.child("hide").is_some_and(|hide| hide.get(1).and_then(SExpr::atom) != Some("no"))
-            || node.child("effects").is_some_and(holds_hide_atom);
+    let hidden = footprint_text_hidden(node);
     let size = node
         .child("effects")
         .and_then(|effects| nested_items(effects, "font"))
@@ -1394,7 +1406,85 @@ fn parse_footprint_text(node: &SExpr, layers: &BTreeMap<String, u16>) -> Option<
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(1.27);
     let thickness = font_effects_thickness(node).filter(|value| *value > 0.0).unwrap_or(0.0);
-    Some(FootprintText { position, rotation, size, thickness, layer, hidden })
+    let text_polygons =
+        footprint_local_polygons(render_cache_polygons(node), origin, footprint_rotation);
+    Some(FootprintText { position, rotation, size, thickness, text_polygons, layer, hidden })
+}
+
+fn footprint_text_hidden(node: &SExpr) -> bool {
+    node.items().unwrap_or_default().iter().any(|item| {
+        item.atom() == Some("hide")
+            || (item.head() == Some("hide")
+                && item.items().and_then(|items| items.get(1)).and_then(SExpr::atom) != Some("no"))
+    }) || node.child("effects").is_some_and(holds_hide_atom)
+}
+
+/// Parse a visible `fp_text user` item as a footprint-local text graphic.
+///
+/// The source item stays in `Footprint::preserved` for export. Its
+/// `render_cache` polygons use board coordinates, so they are converted to
+/// footprint-local coordinates like footprint graphics.
+fn parse_footprint_user_text(
+    node: &SExpr,
+    layers: &BTreeMap<String, u16>,
+    reference: &str,
+    value: &str,
+    origin: Point,
+    footprint_rotation: f64,
+) -> Option<BoardGraphic> {
+    if footprint_text_hidden(node) {
+        return None;
+    }
+    let (position, rotation) = parse_at(node).ok()?;
+    let layer_name = node.child("layer")?.get(1)?.atom()?;
+    let layer = layers.get(layer_name).copied().or_else(|| canonical_layer_id(layer_name))?;
+    let text = node
+        .items()
+        .and_then(|items| items.get(2))
+        .and_then(SExpr::atom)?
+        .replace("${REFERENCE}", reference)
+        .replace("${VALUE}", value);
+    let width = font_effects_thickness(node).filter(|value| *value > 0.0).unwrap_or(0.0);
+    let text_size = font_effects_size(node).filter(|value| *value > 0.0).unwrap_or(1.27);
+    let text_polygons =
+        footprint_local_polygons(render_cache_polygons(node), origin, footprint_rotation);
+    let id = parse_uuid(node).unwrap_or_else(|| {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("kicad-footprint-text|{layer}|{text}|{}", position.x + position.y).as_bytes(),
+        )
+    });
+    let preserved = preserved_children(node, &["at", "layer", "uuid", "effects", "render_cache"]);
+    Some(BoardGraphic {
+        id,
+        kind: BoardGraphicKind::Text { text, position, rotation },
+        layer,
+        width,
+        fill: String::new(),
+        text_size,
+        text_polygons,
+        preserved,
+    })
+}
+
+fn footprint_local_polygons(
+    polygons: Vec<Vec<Point>>,
+    origin: Point,
+    rotation: f64,
+) -> Vec<Vec<Point>> {
+    polygons
+        .into_iter()
+        .map(|polygon| {
+            polygon
+                .into_iter()
+                .map(|point| {
+                    let (x, y) =
+                        pcb::rotate_board_xy(point.x - origin.x, point.y - origin.y, -rotation);
+                    Point::new(x, y)
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn nested_items<'a>(items: &'a [SExpr], head: &str) -> Option<&'a [SExpr]> {
@@ -3451,5 +3541,57 @@ mod tests {
         assert_eq!(restored.graphics.len(), 2);
         assert_eq!(restored.reference_text, footprint.reference_text);
         assert_eq!(restored.value_text, footprint.value_text);
+    }
+
+    #[test]
+    fn footprint_user_text_and_outline_fields_are_parsed_for_rendering() {
+        const MOD: &str = r#"(footprint "R_0603" (version 20260101) (generator pcbnew)
+          (layer "F.Cu")
+          (at 10 20 90)
+          (property "Reference" "R7" (at 0 -2 0) (layer "F.SilkS")
+            (effects (font (face "Mono") (size 1.5 1.5) (thickness 0.2)))
+            (render_cache "R7" 0 (polygon (pts (xy 9 18) (xy 11 18) (xy 11 20)))))
+          (fp_text user "${REFERENCE}" (at 1 2 0) (layer "F.Fab") (uuid "00000000-0000-0000-0000-000000000123")
+            (effects (font (size 1 1) (thickness 0.15)))
+            (render_cache "R7" 0 (polygon (pts (xy 11 21) (xy 12 21) (xy 12 22)))))
+          (fp_text user "hidden" (at 0 0 0) (layer "F.SilkS") hide)
+          (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))
+        )"#;
+        let footprint = parse_footprint(MOD).expect("footprint parses").footprint;
+        let reference = footprint.reference_text.as_ref().expect("reference text");
+        assert_eq!(reference.size, 1.5);
+        assert_eq!(reference.thickness, 0.2);
+        assert_eq!(reference.text_polygons.len(), 1);
+        let close = |point: core::Point, x: f64, y: f64| {
+            (point.x - x).abs() < 1e-9 && (point.y - y).abs() < 1e-9
+        };
+        assert!(close(reference.text_polygons[0][0], 2.0, -1.0));
+        assert!(close(reference.text_polygons[0][2], 0.0, 1.0));
+
+        assert_eq!(footprint.graphics.len(), 1, "hidden user text stays out of graphics");
+        let user = &footprint.graphics[0];
+        match &user.kind {
+            pcb::BoardGraphicKind::Text { text, position, rotation } => {
+                assert_eq!(text, "R7");
+                assert_eq!(*position, core::Point::new(1.0, 2.0));
+                assert_eq!(*rotation, 0.0);
+            }
+            other => panic!("expected user text, got {other:?}"),
+        }
+        assert_eq!(user.layer, 49);
+        assert_eq!(user.text_size, 1.0);
+        assert_eq!(user.width, 0.15);
+        assert_eq!(user.text_polygons.len(), 1);
+        assert!(close(user.text_polygons[0][0], -1.0, 1.0));
+        assert!(close(user.text_polygons[0][2], -2.0, 2.0));
+
+        let document = write_footprint(&footprint).expect("footprint writes");
+        assert_eq!(document.matches("(fp_text user").count(), 2, "{document}");
+        assert!(document.contains("(render_cache \"R7\""), "{document}");
+        let restored = parse_footprint(&document).expect("footprint reparses").footprint;
+        assert_eq!(restored.graphics.len(), 1);
+        assert!(
+            restored.reference_text.as_ref().is_some_and(|text| !text.text_polygons.is_empty())
+        );
     }
 }

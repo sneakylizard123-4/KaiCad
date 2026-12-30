@@ -276,6 +276,19 @@ fn render_2d(
                 continue;
             }
             let colour = graphic_colour(design, &copper, graphic.layer);
+            if matches!(graphic.kind, pcb::BoardGraphicKind::Text { .. })
+                && !graphic.text_polygons.is_empty()
+            {
+                for polygon in &graphic.text_polygons {
+                    if polygon.len() < 3 {
+                        continue;
+                    }
+                    mapped.clear();
+                    mapped.extend(polygon.iter().map(|point| footprint_map((point.x, point.y))));
+                    fill_polygon(framebuffer, &mapped, colour);
+                }
+                continue;
+            }
             let line_width = (graphic.width.abs() * scale).max(1.0);
             draw_board_graphic_2d(framebuffer, graphic, &footprint_map, colour, line_width, scale);
         }
@@ -303,6 +316,17 @@ fn render_2d(
                 footprint.rotation,
             );
             let colour = graphic_colour(design, &copper, placement.layer);
+            if !placement.text_polygons.is_empty() {
+                for polygon in &placement.text_polygons {
+                    if polygon.len() < 3 {
+                        continue;
+                    }
+                    mapped.clear();
+                    mapped.extend(polygon.iter().map(|point| footprint_map((point.x, point.y))));
+                    fill_polygon(framebuffer, &mapped, colour);
+                }
+                continue;
+            }
             draw_text_2d(
                 framebuffer,
                 text,
@@ -1631,6 +1655,7 @@ mod tests {
                 rotation: 0.0,
                 size: 1.5,
                 thickness: 0.0,
+                text_polygons: Vec::new(),
                 layer: 37,
                 hidden: false,
             }),
@@ -1768,6 +1793,82 @@ mod tests {
             .filter(|pixel| pixel[..3] == [F_SILK_COLOR.r, F_SILK_COLOR.g, F_SILK_COLOR.b])
             .count();
         assert!(large_pixels > small_pixels, "larger text should cover more pixels");
+    }
+
+    #[test]
+    fn footprint_user_text_and_outline_field_text_draw() {
+        let mut base = two_layer_design();
+        base.tracks.clear();
+        base.layers.push(PcbLayer::new(37, "F.SilkS", LayerKind::SilkScreen));
+        let view = BoardView { visible_layers: vec![0, 37], ..BoardView::default() };
+
+        let mut outline_field = base.clone();
+        outline_field.footprints.push(pcb::Footprint {
+            reference_designator: "R1".into(),
+            layer: "F.Cu".into(),
+            position: Point::new(10.0, 8.0),
+            reference_text: Some(pcb::FootprintText {
+                position: Point::new(0.0, -2.0),
+                layer: 37,
+                text_polygons: vec![vec![
+                    Point::new(-1.0, -3.0),
+                    Point::new(1.0, -3.0),
+                    Point::new(1.0, -1.0),
+                    Point::new(-1.0, -1.0),
+                ]],
+                ..pcb::FootprintText::default()
+            }),
+            ..pcb::Footprint::default()
+        });
+        let renderer = render(&outline_field, &view);
+        assert_eq!(probe(&outline_field, &view, &renderer, (10.0, 6.0)), F_SILK_COLOR);
+
+        let mut user_outline = base.clone();
+        user_outline.footprints.push(pcb::Footprint {
+            reference_designator: "R1".into(),
+            layer: "F.Cu".into(),
+            position: Point::new(10.0, 8.0),
+            graphics: vec![pcb::BoardGraphic {
+                layer: 37,
+                text_size: 1.0,
+                text_polygons: vec![vec![
+                    Point::new(-1.0, 1.0),
+                    Point::new(1.0, 1.0),
+                    Point::new(1.0, 3.0),
+                    Point::new(-1.0, 3.0),
+                ]],
+                kind: pcb::BoardGraphicKind::Text {
+                    text: "X".to_string(),
+                    position: Point::new(0.0, 2.0),
+                    rotation: 0.0,
+                },
+                ..pcb::BoardGraphic::default()
+            }],
+            ..pcb::Footprint::default()
+        });
+        let renderer = render(&user_outline, &view);
+        assert_eq!(probe(&user_outline, &view, &renderer, (10.0, 10.0)), F_SILK_COLOR);
+
+        let mut user_stroke = base.clone();
+        user_stroke.footprints.push(pcb::Footprint {
+            reference_designator: "R1".into(),
+            layer: "F.Cu".into(),
+            position: Point::new(10.0, 8.0),
+            graphics: vec![pcb::BoardGraphic {
+                layer: 37,
+                width: 0.3,
+                text_size: 2.0,
+                kind: pcb::BoardGraphicKind::Text {
+                    text: "A".to_string(),
+                    position: Point::new(0.0, 2.0),
+                    rotation: 0.0,
+                },
+                ..pcb::BoardGraphic::default()
+            }],
+            ..pcb::Footprint::default()
+        });
+        let renderer = render(&user_stroke, &view);
+        assert!(has_colour(&renderer, F_SILK_COLOR), "footprint user text should draw");
     }
 
     #[test]
