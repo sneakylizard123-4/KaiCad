@@ -2298,7 +2298,8 @@ fn build_physical_connectivity(
     PhysicalConnectivity { connected_pin_points, dangling_wire_endpoints }
 }
 
-fn pin_type_kicad_name(pin_type: PinType) -> &'static str {
+/// KiCad pin type name used in the editable pin conflict matrix.
+pub fn pin_type_kicad_name(pin_type: PinType) -> &'static str {
     match pin_type {
         PinType::Input => "Input",
         PinType::Output => "Output",
@@ -2315,12 +2316,74 @@ fn pin_type_kicad_name(pin_type: PinType) -> &'static str {
     }
 }
 
+/// Parse a KiCad pin type name from the pin conflict matrix.
+pub fn parse_pin_type_kicad_name(name: &str) -> Option<PinType> {
+    match name.trim() {
+        "Input" => Some(PinType::Input),
+        "Output" => Some(PinType::Output),
+        "Bidirectional" => Some(PinType::Bidirectional),
+        "Tri-state" => Some(PinType::TriState),
+        "Passive" => Some(PinType::Passive),
+        "Free" => Some(PinType::Free),
+        "Unspecified" => Some(PinType::Unspecified),
+        "Power input" => Some(PinType::Power),
+        "Power output" => Some(PinType::PowerOut),
+        "Open collector" => Some(PinType::OpenCollector),
+        "Open emitter" => Some(PinType::OpenEmitter),
+        "Unconnected" => Some(PinType::NoConnect),
+        _ => None,
+    }
+}
+
+fn pin_type_index(pin_type: PinType) -> usize {
+    match pin_type {
+        PinType::Input => 0,
+        PinType::Output => 1,
+        PinType::Bidirectional => 2,
+        PinType::TriState => 3,
+        PinType::Passive => 4,
+        PinType::Free => 5,
+        PinType::Unspecified => 6,
+        PinType::Power => 7,
+        PinType::PowerOut => 8,
+        PinType::OpenCollector => 9,
+        PinType::OpenEmitter => 10,
+        PinType::NoConnect => 11,
+    }
+}
+
+/// Canonical key for one editable pin conflict matrix cell.
+///
+/// The two KiCad pin type names are ordered by the matrix column order and
+/// joined with `|`, for example `Input|Output`.
+pub fn pin_conflict_key(a: PinType, b: PinType) -> String {
+    let (first, second) = if pin_type_index(a) <= pin_type_index(b) { (a, b) } else { (b, a) };
+    format!("{}|{}", pin_type_kicad_name(first), pin_type_kicad_name(second))
+}
+
+/// Normalize a stored pin conflict override key to canonical form.
+///
+/// Returns `None` when either side is not a known KiCad pin type name.
+pub fn normalize_pin_conflict_key(key: &str) -> Option<String> {
+    let (left, right) = key.split_once('|')?;
+    let left = parse_pin_type_kicad_name(left)?;
+    let right = parse_pin_type_kicad_name(right)?;
+    Some(pin_conflict_key(left, right))
+}
+
 /// Default KiCad electrical pin conflict matrix.
 ///
 /// Order matches `common/pin_type.h`: Input, Output, Bidirectional, Tri-state,
 /// Passive, Free, Unspecified, Power input, Power output, Open collector,
 /// Open emitter, Unconnected.
-fn pin_conflict_matrix(a: PinType, b: PinType) -> Option<ViolationSeverity> {
+fn pin_conflict_matrix(
+    a: PinType,
+    b: PinType,
+    overrides: &BTreeMap<String, Option<ViolationSeverity>>,
+) -> Option<ViolationSeverity> {
+    if let Some(severity) = overrides.get(&pin_conflict_key(a, b)) {
+        return *severity;
+    }
     const OK: u8 = 0;
     const WARN: u8 = 1;
     const ERROR: u8 = 2;
@@ -2338,21 +2401,7 @@ fn pin_conflict_matrix(a: PinType, b: PinType) -> Option<ViolationSeverity> {
         [OK, ERROR, WARN, WARN, OK, OK, WARN, OK, ERROR, OK, OK, ERROR],
         [ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR, ERROR],
     ];
-    let index = |pin_type: PinType| match pin_type {
-        PinType::Input => 0,
-        PinType::Output => 1,
-        PinType::Bidirectional => 2,
-        PinType::TriState => 3,
-        PinType::Passive => 4,
-        PinType::Free => 5,
-        PinType::Unspecified => 6,
-        PinType::Power => 7,
-        PinType::PowerOut => 8,
-        PinType::OpenCollector => 9,
-        PinType::OpenEmitter => 10,
-        PinType::NoConnect => 11,
-    };
-    match MATRIX[index(a)][index(b)] {
+    match MATRIX[pin_type_index(a)][pin_type_index(b)] {
         OK => None,
         WARN => Some(ViolationSeverity::Warning),
         _ => Some(ViolationSeverity::Error),
@@ -2437,6 +2486,27 @@ pub fn run_connectivity_erc(data: &SchematicData) -> ConnectivityErcResult {
 pub fn run_connectivity_erc_with_netclasses(
     data: &SchematicData,
     net_classes: &[String],
+) -> ConnectivityErcResult {
+    run_connectivity_erc_inner(data, net_classes, &BTreeMap::new())
+}
+
+/// Run geometry-aware electrical rule checks with project net classes and
+/// editable pin conflict matrix overrides.
+///
+/// Override keys use [`pin_conflict_key`]. `None` ignores that pin-type pair
+/// and `Some` replaces the default conflict severity.
+pub fn run_connectivity_erc_with_options(
+    data: &SchematicData,
+    net_classes: &[String],
+    pin_conflict_overrides: &BTreeMap<String, Option<ViolationSeverity>>,
+) -> ConnectivityErcResult {
+    run_connectivity_erc_inner(data, net_classes, pin_conflict_overrides)
+}
+
+fn run_connectivity_erc_inner(
+    data: &SchematicData,
+    net_classes: &[String],
+    pin_conflict_overrides: &BTreeMap<String, Option<ViolationSeverity>>,
 ) -> ConnectivityErcResult {
     let aliases = collect_bus_aliases(data);
     let connectivity = derive_connectivity(data);
@@ -2658,7 +2728,8 @@ pub fn run_connectivity_erc_with_netclasses(
                 if stacked {
                     continue;
                 }
-                let Some(severity) = pin_conflict_matrix(type_a, type_b) else {
+                let Some(severity) = pin_conflict_matrix(type_a, type_b, pin_conflict_overrides)
+                else {
                     continue;
                 };
                 violations.push(ConnectivityViolation {
@@ -4429,5 +4500,52 @@ mod tests {
                 && violation.description.contains("share no bus members")
         }));
         assert!(result.violations.iter().all(|v| v.rule_id != "label_dangling"));
+    }
+
+    #[test]
+    fn pin_conflict_matrix_overrides_change_or_ignore_findings() {
+        let symbol = Symbol {
+            name: "Test:OUT".to_string(),
+            library: "Test".to_string(),
+            pins: vec![test_pin("1", "OUT", PinType::Output, 0.0, 0.0)],
+            ..Symbol::default()
+        };
+        let u1 = test_component("U1", "Test:OUT", 0.0, 0.0, Vec::new(), "OUT");
+        let u2 = test_component("U2", "Test:OUT", 0.0, 0.0, Vec::new(), "OUT");
+        let root = Sheet {
+            id: Uuid::new_v4(),
+            name: "Root".to_string(),
+            components: vec![u1.id, u2.id],
+            ..Sheet::default()
+        };
+        let data = SchematicData {
+            sheets: vec![root],
+            symbols: vec![symbol],
+            components: vec![u1, u2],
+            ..SchematicData::default()
+        };
+        let default_result = run_connectivity_erc(&data);
+        let default_conflict = default_result
+            .violations
+            .iter()
+            .find(|violation| violation.rule_id == "pin_to_pin")
+            .expect("default output conflict");
+        assert_eq!(default_conflict.severity, ViolationSeverity::Error);
+
+        let key = pin_conflict_key(PinType::Output, PinType::Output);
+        assert_eq!(key, "Output|Output");
+        assert_eq!(normalize_pin_conflict_key("Output|Output"), Some(key.clone()));
+        assert_eq!(normalize_pin_conflict_key("Bogus|Input"), None);
+        let warning = BTreeMap::from([(key.clone(), Some(ViolationSeverity::Warning))]);
+        let result = run_connectivity_erc_with_options(&data, &[], &warning);
+        let conflict = result
+            .violations
+            .iter()
+            .find(|violation| violation.rule_id == "pin_to_pin")
+            .expect("overridden output conflict");
+        assert_eq!(conflict.severity, ViolationSeverity::Warning);
+        let ignored = BTreeMap::from([(key, None)]);
+        let result = run_connectivity_erc_with_options(&data, &[], &ignored);
+        assert!(result.violations.iter().all(|violation| violation.rule_id != "pin_to_pin"));
     }
 }

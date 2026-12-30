@@ -222,6 +222,48 @@ impl SymbolCatalog {
         Self::load_with_defaults_indexed(base, table, defaults, None)
     }
 
+    /// Load project libraries plus a user global table and default libraries.
+    ///
+    /// Global entries are appended after project entries, so a project
+    /// library shadows a global library with the same nickname. Global and
+    /// project nicknames shadow default libraries.
+    pub fn load_with_global_indexed(
+        base: &Path,
+        table: Option<&LibraryTable>,
+        global: Option<&LibraryTable>,
+        defaults: Option<&LibraryTable>,
+        index: Option<&DefaultSymbolIndex>,
+    ) -> Self {
+        let combined = global.map(|global| {
+            let mut merged = match table {
+                Some(table) => table.clone(),
+                None => {
+                    let path = base.join(LibraryTableKind::Symbol.file_name());
+                    if path.is_file() {
+                        LibraryTable::load(&path).unwrap_or_else(|_| {
+                            let mut empty = LibraryTable::new(LibraryTableKind::Symbol);
+                            empty.version = global.version.clone();
+                            empty
+                        })
+                    } else {
+                        let mut empty = LibraryTable::new(LibraryTableKind::Symbol);
+                        empty.version = global.version.clone();
+                        empty
+                    }
+                }
+            };
+            let existing: BTreeSet<String> =
+                merged.libraries.iter().map(|entry| entry.name.clone()).collect();
+            for entry in &global.libraries {
+                if !existing.contains(&entry.name) {
+                    merged.libraries.push(entry.clone());
+                }
+            }
+            merged
+        });
+        Self::load_with_defaults_indexed(base, combined.as_ref().or(table), defaults, index)
+    }
+
     /// Load project libraries plus default libraries with a cached index.
     ///
     /// The index avoids scanning stock library files again when the catalog is
@@ -790,6 +832,23 @@ fn describe_pin(pin: &core::Pin) -> String {
         pin.body_style,
         if pin.visible { "" } else { ", hidden" }
     )
+}
+
+/// Path of KaiCad's editable user global symbol library table.
+pub fn user_global_symbol_table_path() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(config.join("kaicad").join("global-sym-lib-table"))
+}
+
+/// Load the user global symbol library table when its file exists.
+pub fn load_user_global_symbol_table() -> Option<LibraryTable> {
+    let path = user_global_symbol_table_path()?;
+    if !path.is_file() {
+        return None;
+    }
+    LibraryTable::load(&path).ok()
 }
 
 /// Discover KiCad's installed default symbol library table.
@@ -1408,6 +1467,47 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["Parts:R"]);
         assert_eq!(shadowed_catalog.library_availability("Parts:R"), LibraryAvailability::Included);
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn global_libraries_load_and_project_libraries_shadow_them() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-global-catalog-{}", uuid::Uuid::new_v4()));
+        let project = directory.join("project");
+        let global_dir = directory.join("global");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::create_dir_all(&global_dir).expect("global dir");
+        write_library(&project);
+        let global_library = global_dir.join("global_parts.kicad_sym");
+        std::fs::write(
+            &global_library,
+            r##"(kicad_symbol_lib (version 20231120)
+              (symbol "G" (property "Reference" "G") (property "Value" "G")
+                (symbol "G_1_1"
+                  (pin passive line (at -3 0 0) (length 2) (name "~") (number "1"))
+                  (pin passive line (at 3 0 180) (length 2) (name "~") (number "2")))))"##,
+        )
+        .expect("write global symbol library");
+        let global = LibraryTable::parse(&format!(
+            "(sym_lib_table (lib (name \"GlobalParts\")(type \"KiCad\")(uri \"{}\")))",
+            global_library.display()
+        ))
+        .expect("global table parses");
+        let catalog =
+            SymbolCatalog::load_with_global_indexed(&project, None, Some(&global), None, None);
+        assert!(catalog.find("Parts:R").is_some());
+        assert!(catalog.find("GlobalParts:G").is_some());
+
+        let shadow = LibraryTable::parse(&format!(
+            "(sym_lib_table (lib (name \"Parts\")(type \"KiCad\")(uri \"{}\")))",
+            global_library.display()
+        ))
+        .expect("shadow table parses");
+        let catalog =
+            SymbolCatalog::load_with_global_indexed(&project, None, Some(&shadow), None, None);
+        assert!(catalog.find("Parts:R").is_some());
+        assert!(catalog.find("Parts:G").is_none());
         std::fs::remove_dir_all(directory).expect("clean temp dir");
     }
 }

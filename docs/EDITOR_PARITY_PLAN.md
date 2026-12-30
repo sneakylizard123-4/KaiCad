@@ -27,7 +27,7 @@ and the UI-34 lasso selection, design-class inspector and Switch to PCB Editor
 slice are implemented (re-run the test count on a machine with the Rust
 toolchain). Editing global/system
 library tables and user/third-party
-global libraries, full library/symbol editing, T-interior connection handling,
+global libraries, full library/symbol editing,
 explicit class precedence/override editing
 and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic
 tool dialogs and text boxes/tables/images,
@@ -35,7 +35,7 @@ pin selection, remaining ERC providers and output workflows and a bounded
 standalone PCB slice remain open. Reused-sheet per-path reference/page tables
 landed after UI-34; later slices added field style flags and custom-field
 renaming (UI-35), SVG/PDF plot (UI-36), schematic compare with file/local
-history (UI-37), sheet pin editing (UI-38) and a library Symbol Editor, Embedded Files management, direct field dragging and live connected-drag preview (UI-39).
+history (UI-37), sheet pin editing (UI-38), a library Symbol Editor, Embedded Files management, direct field dragging and live connected-drag preview (UI-39), editable Pin Functions/Simulation Model dialogs, Symbol Editor preview/validation, multi-bend dogleg routing and T-interior reshaping (UI-40), and sheet-pin add/remove, modal U/V/F field dialogs, BOM columns/grouping, an editable pin conflict matrix, net-class precedence and schematic-to-PCB net-class transfer, PostScript/HPGL and all-sheet bundle plotting, a user global symbol-library table, and Symbol Editor unit/body-style and polyline/arc/style editing (UI-41).
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -104,7 +104,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 702.
+the current verified workspace total is 819.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -568,7 +568,7 @@ layout and shortcut descriptions for current behavior.**
 - **Still open:** AUI drag/detach/close/panel ordering and saved sizes; variant
   add/remove; IPC plugin toolbar; selectable schematic grid pitches; full
   collision-aware field autoplace; modal U/V/F dialogs (E opens Symbol
-  Properties in UI-31; U/V/F focus Properties); T-interior connected endpoints; net-item tab navigation; Pins/
+  Properties in UI-31; U/V/F focus Properties); net-item tab navigation; Pins/
   Graphics/Images/Text/Locked/Rule Area selection/lock models; Copy as Text
   beyond simple tab text; configurable hotkeys/mouse preferences; net-class
   message details.
@@ -598,7 +598,7 @@ grid and dock-size/close notes for current behavior.**
 - **Still open:** AUI drag/detach and panel ordering; custom/user grid pitches
   and grid overrides; variant add/remove; IPC plugin toolbar; full
   collision-aware field autoplace; modal U/V/F dialogs (E opens Symbol
-  Properties since UI-31); T-interior connected endpoints; net-item `Tab`/`Shift+Tab` navigation; Pins/Graphics/
+  Properties since UI-31); net-item `Tab`/`Shift+Tab` navigation; Pins/Graphics/
   Images/Text/Locked/Rule Area selection/lock models; configurable hotkeys/mouse
   preferences; net-class message details.
 
@@ -959,10 +959,10 @@ Preferences labels. Total workspace tests: 618 (historical).
   placement, selection, move, clipboard, delete, net/component-class field
   editing, rule-area attribute editing, directive-label visibility and
   rule-area selection filter flags, canvas drawing and menu actions.
-- **Still open:** explicit precedence/override
-  editing, schematic-to-PCB netclass transfer, class-driven colors/DRC,
-  rule-area circle/arc shapes, rule-area semantic effects on BOM/board/
-  simulation beyond stored flags, and extra directive field properties.
+- **Still open:** class-driven colors/DRC, rule-area circle/arc shapes,
+  rule-area semantic effects on BOM/board/simulation beyond stored flags, and
+  extra directive field properties. UI-41 added net-class precedence editing
+  and schematic-to-PCB net-class membership transfer.
 
 **Verified evidence:** parser tests cover directive/legacy/rule-area round-trip
 and sorted project netclass names; schematic tests cover class derivation,
@@ -987,9 +987,9 @@ tests: 636 (historical at UI-27).
   wire capture, endpoint edits, wire/connected moves, wire/no-connect deletion
   and no-connect placement/removal while preserving manual junctions and
   user-deleted junction positions.
-- **Still open:** whole wire segment dragging, T-interior junction reshaping,
-  attached-wire preview before commit, drag-net collision handling, bus/shape
-  connectivity and hierarchy junction maintenance.
+- **Still open:** drag-net collision handling, bus/shape connectivity and
+  hierarchy junction maintenance (whole wire segment dragging landed in UI-30;
+  attached-wire preview landed in UI-39; T-interior reshaping landed in UI-40).
 
 **Verified evidence:** schematic document tests cover component-pin connected
   drag with wire/label attachment, shared-endpoint wire drag, automatic
@@ -1014,10 +1014,10 @@ tests: 636 (historical at UI-27).
 - `SchematicDocument::dogleg_selected_wire` inserts one 45-degree plus
   orthogonal elbow in the selected segment nearest the cursor; the wire
   context menu offers 45° Dogleg Here.
-- **Still open:** T-interior junction reshaping, multi-bend dogleg routing,
-  drag-net collision handling, bus/shape connectivity and hierarchy junction
-  maintenance (whole wire segment dragging landed in UI-30; attached-wire and
-  label live preview landed in UI-39).
+- **Still open:** drag-net collision handling, bus/shape connectivity and
+  hierarchy junction maintenance (whole wire segment dragging landed in UI-30;
+  attached-wire and label live preview landed in UI-39; T-interior reshaping and
+  multi-bend dogleg routing landed in UI-40).
 
 **Verified evidence:** schematic tests cover attached wire/marker/junction
   vertex moves, split style preservation/deterministic IDs/no-ops, dogleg
@@ -1039,9 +1039,9 @@ tests: 636 (historical at UI-27).
 - Studio pointer drag on a selected wire segment away from a vertex previews
   the moved segment endpoints with 1.27 mm grid snap (Shift bypasses) and
   commits on release with one undoable edit and junction maintenance.
-- **Still open:** T-interior junction reshaping, attached-wire and label live
-  preview during drag, multi-bend dogleg routing, drag-net collision handling,
-  bus/shape connectivity and hierarchy junction maintenance.
+- **Still open:** drag-net collision handling, bus/shape connectivity and
+  hierarchy junction maintenance (attached-wire and label live preview landed
+  in UI-39; T-interior reshaping and multi-bend dogleg routing landed in UI-40).
 
 **Verified evidence:** schematic tests cover segment endpoint/attachment/junction
 moves, zero-delta/error/no-op handling and undo; app headless tests cover
@@ -1093,10 +1093,11 @@ Total workspace tests: 676.
   controls, five exclusion attributes, Pin Functions table, read-only Library
   link, action buttons and Cancel/OK; errors show inline and selection changes
   close the dialog.
-- **Still open:** Simulation Model shows a not-implemented notice, and modal
-  U/V/F dialogs and full field autoplace remain open. Show Name/Italic/Bold
-  flags, custom-field renaming, Embedded Files management, the Symbol Editor
-  and direct field dragging landed in UI-35/UI-39.
+- **Still open:** full field autoplace remains open. Modal U/V/F field dialogs landed in UI-41.
+  Show Name/Italic/Bold flags, custom-field renaming, Embedded Files
+  management, the Symbol Editor and direct field dragging landed in
+  UI-35/UI-39; editable Pin Functions rows and the Simulation Model dialog
+  landed in UI-40.
 
 **Verified evidence:** schematic tests cover dialog field add/reorder/remove,
 H/V alignment, unit/body style, validation, no-op handling and undo; app
@@ -1223,8 +1224,8 @@ including the 12×12 pin conflict matrix, driver rules, alias-aware bus-label
 member and bus conflict checks, bus-net synthesis, directive/rule-area class
 resolution with `undefined_netclass`, severity configuration and persistent
 exclusions. Remaining KiCad ERC providers, full net-name priority edge cases,
-complete rule-area semantic checks and a user-editable conflict matrix remain
-open.
+complete rule-area semantic checks remain open; UI-41 made the pin conflict
+matrix user-editable.
 Child-sheet files and active-sheet editing landed in UI-14; reused-sheet
 instances landed in UI-24 and per-path reference/page tables later; full sheet
 management remains open.
@@ -1484,6 +1485,91 @@ file and renders the Compare window.
 
 **Verified evidence:** document test covers validation, undo/redo and
 save/reopen round-trip of edited pins.
+
+### UI-40 — Pin functions, Simulation Model, multi-bend dogleg, T reshaping, Symbol Editor preview and validation
+
+**Status: complete for the documented subset.**
+
+- The Symbol Properties Pin Functions tab is editable: Base Name text, an
+  Alternate Assignment combo of the symbol pin's alternates, and Electrical
+  Type and Graphic Style combos. OK writes base name, electrical type and
+  graphic style to the embedded symbol and the chosen alternate to the placed
+  component pin in the same undoable dialog edit. The `.kicad_sym` writer emits
+  pin `(alternate "name" type graphic)` nodes and the parser reads them back.
+- Simulation Model... opens a Simulation Model dialog that edits `Sim.Device`,
+  `Sim.Type`, `Sim.Pins`, `Sim.Params`, `Sim.Library` and `Sim.Name`. Its values
+  join the still-open Symbol Properties field rows so OK commits them with the
+  other dialog edits in one undo step and Cancel discards them. These are
+  legacy `Sim.*` symbol fields: there is no SPICE simulation engine and no
+  KiCad 10 native simulation-model node.
+- `SchematicDocument::dogleg_selected_wire_multi` inserts a symmetric two-bend
+  45-degree route (two equal 45-degree bends with a straight middle leg) into a
+  non-octilinear selected wire segment; the wire context menu adds Multi-Bend
+  Dogleg Here.
+- Moving a selected wire vertex or segment whose old point lies on another
+  wire's segment interior breaks that through-wire at the old point and moves
+  the shared point with the drag, so T connections reshape with automatic
+  junctions normalized.
+- The Symbol Editor adds a live Preview box that draws rectangles, polylines,
+  circles, arcs, text, pins, pin names and pin numbers, and lists Validation
+  findings: errors (missing or duplicate names, fields and pin numbers, invalid
+  positions or lengths) block save; warnings (no pins, no graphics, empty
+  alternate names) do not.
+- **Still open:** drag-net collision handling, bus/shape connectivity and
+  hierarchy junction maintenance; derived symbols and library sync/browser
+  (UI-41 added unit/body-style and fuller graphic geometry editing); a SPICE
+  engine and KiCad 10 native simulation-model storage; full field autoplace.
+
+**Verified evidence:** schematic tests cover two-bend geometry/no-op/undo and
+T-interior reshaping/junction cleanup; `kicad-parser` tests cover pin alternate
+write/parse round-trip; app headless tests cover the editable Pin Functions
+grid, alternate/type/style/undo, Simulation Model fields/undo and the Symbol
+Editor Preview/Validation labels; `symbol_editor.rs` tests cover issue listing,
+preview bounds, arc sampling and validation. Total workspace tests: 813.
+
+### UI-41 — Remaining small gaps, plotting formats, global libraries and Symbol Editor depth
+
+**Status: complete for the documented subset.**
+
+- Sheet Properties adds and removes sheet pins in the same undoable edit as
+  the other sheet fields; new pins get unique names, deterministic ids and a
+  snapped position on the left border.
+- `U`, `V` and `F` open modal Reference, Value and Footprint field dialogs on
+  the selected symbol. Enter or OK commits through the atomic field-edit path
+  and Escape or Cancel discards.
+- Generate Bill of Materials uses project-persisted column choices (six
+  built-ins plus discovered custom fields) and an optional Group identical rows
+  switch that merges references in one row.
+- The 12×12 ERC pin conflict matrix accepts per-pair Warning/Error/Critical/
+  Ignore overrides from Preferences/Schematic Setup, persisted in project
+  settings; `run_connectivity_erc_with_options` applies them.
+- Net-class precedence is editable in Preferences/Schematic Setup. Update PCB
+  from Schematic transfers schematic-derived net-class membership to matching
+  board classes, creates missing classes without limits and keeps board
+  membership for nets without a schematic class.
+- File → Plot supports SVG, PDF, PostScript and HPGL and can plot all loaded
+  sheets as a bundle into a folder; PlotFormat has four formats and duplicate
+  sheet file stems get numeric suffixes.
+- Manage Symbol Libraries opens a Global Libraries... editor that saves a user
+  global table at `kaicad/global-sym-lib-table`; the catalog loads global
+  libraries after project libraries and before installed defaults.
+- The Symbol Editor edits pin unit/body style and graphic unit/body style,
+  stroke width, fill, polyline points (add/remove/modify) and arc start/mid/
+  end points; Add Arc creates an arc. Derived-symbol creation remains open.
+- **Still open:** drag-net collision handling, bus/shape connectivity,
+  hierarchy junction maintenance, pin drag semantics, full field autoplace,
+  general wire/junction/no-connect property dialogs, derived symbols, rescue/
+  remap, KiCad's system global table path, Print, graphical compare, design
+  blocks, variants, back annotation, cross-probing, unified project loading,
+  SPICE and importers.
+
+**Verified evidence:** schematic test covers pin conflict overrides; app tests
+cover BOM columns/grouping, bucket sheet-pin add/remove, modal U/V/F field
+edits and the Symbol Editor labels; `schematic_plot` tests cover PostScript,
+HPGL and bundle output; `schematic_library` tests cover global library loading
+and project shadowing; `forward_annotation` tests cover net-class precedence
+transfer; `symbol_editor` tests cover pin unit/body-style and graphic geometry/
+style save/reopen. Total workspace tests: 819.
 
 ### Later — Remaining parity classes
 

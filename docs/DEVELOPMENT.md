@@ -151,19 +151,19 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **806 tests**, all passing:
+`cargo test --workspace` currently runs **819 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `symbol_editor.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 312 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `symbol_editor.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 324 |
 | `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 86 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs`, `ratsnest.rs` and modules) | 131 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs`, `stroke_font.rs` and modules) | 35 |
-| `schematic` (`src/lib.rs` and modules) | 54 |
+| `schematic` (`src/lib.rs` and modules) | 55 |
 | `store` (`src/tests.rs`) | 38 |
 | `crates/kai-cad/tests/smoke.rs` (cross-crate integration) | 22 |
 
@@ -290,7 +290,8 @@ Dragging the selected schematic object previews a 1.27 mm grid-snapped move
 (Shift bypasses snap) and commits one undoable edit on release; dragging a
 selected wire vertex previews the moved vertex and commits the edit with
 attached objects on release. The wire context menu splits the wire or inserts a
-45-degree dogleg. Dragging elsewhere pans and Esc cancels an active drag. `V`
+single-bend or two-bend 45-degree dogleg; dragging a T point reshapes the
+through-wire. Dragging elsewhere pans and Esc cancels an active drag. `V`
 opens Edit Value for a selected component, `W` draws continuous wire chains, `J`
 places junctions, `Q` places or removes no-connects, and `L`/`Ctrl+L` place
 local/global labels using the editable label-name field. In Wire mode each
@@ -328,8 +329,11 @@ defaults, chooser rows use a lazily built cached index, and definitions load on
 demand. Recursive child-sheet files load and save; the Hierarchy
 pane and canvas double-click switch the active edit sheet, Back/Up/Forward and
 breadcrumb paths work, new child sheets get unique files, hierarchical labels can
-be placed and sheet pins synchronize atomically. Field visibility, font size,
-angle and X/Y are editable; the Symbol Fields Table edits Value/Footprint in bulk;
+be placed and sheet pins synchronize atomically; Sheet Properties adds and
+removes pins in the same undoable edit. Field visibility, font size,
+angle and X/Y are editable, `U`/`V`/`F` open modal field dialogs, and the
+Symbol Fields Table edits Value/Footprint in bulk; BOM export uses persisted
+built-in/custom column choices and optional grouping of identical rows;
 right-click canvas menus offer transform, edit, highlight, delete and sheet
 actions. Deterministic geometry-derived connectivity links pins, wires,
 junctions, labels, power symbols and sheet pins; Net Navigator highlights selected
@@ -343,14 +347,26 @@ and 30 bus-aware ERC rules cover member and conflict checks, directive labels
 and rule areas resolve net/component classes, and project net settings drive
 `undefined_netclass` ERC. Connected drag keeps attached wire ends and markers,
 wire start/end points edit in Properties, selected wire vertices drag with live
-preview, split and 45° dogleg context actions edit wire geometry, and automatic
-junctions normalize after edits, whole wire segments drag with live preview and junction maintenance, connected drag previews attached wires and labels live, and field text drags directly with grid snap. Lasso selection selects fully enclosed objects with a freehand polygon; the Net Navigator lists derived class assignments. Pin selection
-and T-interior connection handling, explicit class precedence/override editing and schematic-to-PCB rule
-transfer, complete rule-area semantics, remaining graphic tool dialogs and
-text boxes/tables/images, a full symbol library manager/editor, back annotation
-and cross-probing are not implemented. Forward annotation (Tools → Update PCB
-from Schematic... or `F8`) updates footprints, values, nets and pad nets in the
-project board by reference designator.
+preview, split and 45°/multi-bend dogleg context actions edit wire geometry, T
+connections reshape when their shared point moves, and automatic junctions
+normalize after edits; whole wire segments drag with live preview and junction
+maintenance, connected drag previews attached wires and labels live, and field
+text drags directly with grid snap. Symbol Properties edits Pin Functions rows
+and opens a Simulation Model dialog for `Sim.*` SPICE fields. The Symbol Editor
+shows a preview canvas and validation list and edits pin/graphic unit and body
+style, polyline/arc geometry, stroke width and fill. Project and user global
+symbol-library tables edit in Manage Symbol Libraries; project libraries shadow
+global ones, which shadow installed defaults. File → Plot writes SVG, PDF,
+PostScript or HPGL, or all loaded sheets as a bundle. Lasso selection selects fully
+enclosed objects with a freehand polygon; the Net Navigator lists derived
+class assignments; pin-conflict pair overrides and net-class precedence edit in
+Preferences/Schematic Setup. Pin selection, schematic-to-PCB track/clearance rule
+transfer, class-driven colors/DRC, complete rule-area semantics, remaining
+graphic tool dialogs and text boxes/tables/images, derived symbols and a full
+symbol library manager/editor, back annotation and cross-probing are not
+implemented. Forward annotation (Tools → Update PCB from Schematic... or `F8`)
+updates footprints, values, nets, pad nets and net-class membership (with the
+configured precedence) in the project board by reference designator.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -412,11 +428,13 @@ inside schematics or project-wide file navigation yet.
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
 view auto-fits the board while the 2D views support zoom and pan; schematic
-T-interior connection handling, remaining graphic
-tool dialogs and text boxes/tables/images, explicit class precedence/override
-editing and schematic-to-PCB rule transfer, complete
-rule-area semantics, pin selection, a full symbol library manager/editor and
-full import/export workflows are not implemented; back annotation and cross-probing are not implemented (forward annotation of footprints, values, nets and pad nets from the schematic is implemented, but it matches by reference designator and has no options dialog);
+drag-net collision handling, remaining graphic
+tool dialogs and text boxes/tables/images, schematic-to-PCB track/clearance
+rule transfer, class-driven colors/DRC, complete
+rule-area semantics, pin selection, derived symbols and a full symbol library
+manager/editor beyond
+the dialog editor, and
+full import/export workflows are not implemented; back annotation and cross-probing are not implemented (forward annotation of footprints, values, nets, pad nets and net-class membership from the schematic is implemented, but it matches by reference designator and has no options dialog);
 native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and

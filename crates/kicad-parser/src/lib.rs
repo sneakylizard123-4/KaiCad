@@ -1427,6 +1427,10 @@ mod tests {
         symbol.properties.iter_mut().find(|item| item.name == "Value").expect("Value").value =
             "22k".to_string();
         symbol.pins[0].position.x = -5.08;
+        symbol.pins[0].alternates = vec![core::symbol::PinAlternate {
+            name: "ALT".to_string(),
+            electrical_type: core::PinType::Input,
+        }];
         symbol.pin_numbers_visible = false;
         let mut second = symbol.clone();
         second.id = uuid::Uuid::new_v4();
@@ -1456,6 +1460,13 @@ mod tests {
         );
         assert_eq!(saved_r.pins.len(), 1);
         assert_eq!(saved_r.pins[0].position.x, -5.08);
+        assert_eq!(
+            saved_r.pins[0].alternates,
+            vec![core::symbol::PinAlternate {
+                name: "ALT".to_string(),
+                electrical_type: core::PinType::Input,
+            }]
+        );
         let saved_r2 = saved.symbols.iter().find(|item| item.name == "R2").expect("R2");
         assert_eq!(saved_r2.pins.len(), 1);
         assert_eq!(saved_r2.pins[0].number, "2");

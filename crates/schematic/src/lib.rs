@@ -10,8 +10,10 @@ pub use connectivity::{
     CONNECTIVITY_ERC_RULES, ClassAssignments, Connectivity, ConnectivityErcResult,
     ConnectivityViolation, DerivedNet, NetPin, NetPoint, apply_erc_severity_overrides,
     bus_members_for_bus, derive_class_assignments, derive_connectivity, derive_netlist,
-    export_kicad_netlist, parse_bus_members, parse_bus_members_with_aliases, run_connectivity_erc,
-    run_connectivity_erc_with_netclasses,
+    export_kicad_netlist, normalize_pin_conflict_key, parse_bus_members,
+    parse_bus_members_with_aliases, parse_pin_type_kicad_name, pin_conflict_key,
+    pin_type_kicad_name, run_connectivity_erc, run_connectivity_erc_with_netclasses,
+    run_connectivity_erc_with_options,
 };
 pub use erc::{ERCResult, Violation, ViolationSeverity, run_erc};
 pub use graph::{Edge, EdgeProperty, Graph, Node, NodeProperty, NodeType};

@@ -10,6 +10,7 @@ use core::component::Component;
 use core::geometry::{Point, Point as CorePoint};
 use core::sheet::{LabelType, SheetGraphic};
 use core::symbol::SymbolGraphic;
+use uuid::Uuid;
 
 use crate::schematic::{
     COMPONENT_HEIGHT, COMPONENT_WIDTH, SchematicDocument, arc_polyline, resolve_schematic_symbol,
@@ -36,15 +37,19 @@ const FRAME_WIDTH_MM: f64 = 0.15;
 pub(crate) enum PlotFormat {
     Svg,
     Pdf,
+    PostScript,
+    Hpgl,
 }
 
 impl PlotFormat {
-    pub(crate) const ALL: [Self; 2] = [Self::Svg, Self::Pdf];
+    pub(crate) const ALL: [Self; 4] = [Self::Svg, Self::Pdf, Self::PostScript, Self::Hpgl];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Svg => "SVG",
             Self::Pdf => "PDF",
+            Self::PostScript => "PostScript",
+            Self::Hpgl => "HPGL",
         }
     }
 
@@ -52,6 +57,8 @@ impl PlotFormat {
         match self {
             Self::Svg => "svg",
             Self::Pdf => "pdf",
+            Self::PostScript => "ps",
+            Self::Hpgl => "hpgl",
         }
     }
 }
@@ -252,10 +259,14 @@ fn bezier_points(points: &[Point]) -> Vec<(f64, f64)> {
 
 /// Build the vector scene for the active sheet of `document`.
 fn build_scene(document: &SchematicDocument) -> PlotScene {
+    build_scene_for(document, document.active_sheet_id())
+}
+
+fn build_scene_for(document: &SchematicDocument, sheet_id: Option<Uuid>) -> PlotScene {
     let (page_width, page_height) = document.page_size_mm();
     let mut scene = PlotScene::new(page_width, page_height);
     let data = document.data();
-    let Some(active_sheet_id) = document.active_sheet_id() else {
+    let Some(active_sheet_id) = sheet_id else {
         draw_frame(&mut scene);
         return scene;
     };
@@ -379,7 +390,7 @@ fn build_scene(document: &SchematicDocument) -> PlotScene {
         draw_component(&mut scene, data, component);
     }
 
-    let Some(active_sheet) = document.active_sheet() else {
+    let Some(active_sheet) = data.sheets.iter().find(|sheet| sheet.id == active_sheet_id) else {
         return scene;
     };
 
@@ -1387,6 +1398,15 @@ fn scene_to_pdf(scene: &PlotScene) -> Vec<u8> {
     pdf
 }
 
+fn render_scene(scene: &PlotScene, format: PlotFormat) -> Vec<u8> {
+    match format {
+        PlotFormat::Svg => scene_to_svg(scene).into_bytes(),
+        PlotFormat::Pdf => scene_to_pdf(scene),
+        PlotFormat::PostScript => scene_to_postscript(scene),
+        PlotFormat::Hpgl => scene_to_hpgl(scene),
+    }
+}
+
 /// Plot the active schematic sheet in the requested vector format.
 pub(crate) fn plot_document(
     document: &SchematicDocument,
@@ -1396,10 +1416,351 @@ pub(crate) fn plot_document(
         return Err("No schematic sheet is open.".to_string());
     }
     let scene = build_scene(document);
-    match format {
-        PlotFormat::Svg => Ok(scene_to_svg(&scene).into_bytes()),
-        PlotFormat::Pdf => Ok(scene_to_pdf(&scene)),
+    Ok(render_scene(&scene, format))
+}
+
+/// Plot one schematic sheet in the requested vector format.
+pub(crate) fn plot_document_sheet(
+    document: &SchematicDocument,
+    sheet_id: Uuid,
+    format: PlotFormat,
+) -> Result<Vec<u8>, String> {
+    if !document.data().sheets.iter().any(|sheet| sheet.id == sheet_id) {
+        return Err("The schematic sheet no longer exists.".to_string());
     }
+    let scene = build_scene_for(document, Some(sheet_id));
+    Ok(render_scene(&scene, format))
+}
+
+/// Plot every loaded sheet of a schematic bundle.
+///
+/// Returns one `(file name, bytes)` pair per sheet in sheet order. File names
+/// use the root file stem or the child sheet file stem and get a numeric
+/// suffix when two sheets share a name.
+pub(crate) fn plot_all_sheets(
+    document: &SchematicDocument,
+    format: PlotFormat,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if document.data().sheets.is_empty() {
+        return Err("No schematic sheet is open.".to_string());
+    }
+    let root_stem = document
+        .path()
+        .and_then(std::path::Path::file_stem)
+        .map(|stem| stem.to_string_lossy().into_owned());
+    let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
+    for sheet in &document.data().sheets {
+        let base = if sheet.parent.is_none() {
+            root_stem.clone().unwrap_or_else(|| "root".to_string())
+        } else if sheet.file_name.trim().is_empty() {
+            sheet.name.clone()
+        } else {
+            std::path::Path::new(sheet.file_name.trim())
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| sheet.name.clone())
+        };
+        let base = if base.trim().is_empty() { "sheet".to_string() } else { base };
+        let mut file_name = format!("{base}.{}", format.extension());
+        let mut suffix = 1usize;
+        while !used.insert(file_name.clone()) {
+            file_name = format!("{base}-{suffix}.{}", format.extension());
+            suffix += 1;
+        }
+        let bytes = plot_document_sheet(document, sheet.id, format)?;
+        files.push((file_name, bytes));
+    }
+    Ok(files)
+}
+
+fn ps_position(scene: &PlotScene, x: f64, y: f64) -> (f64, f64) {
+    (x * MM_TO_PT, (scene.height - y) * MM_TO_PT)
+}
+
+fn ps_escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+        .chars()
+        .map(|ch| if ch.is_ascii() { ch.to_string() } else { "?".to_string() })
+        .collect()
+}
+
+fn scene_to_postscript(scene: &PlotScene) -> Vec<u8> {
+    let mut out = String::new();
+    let width_pt = scene.width * MM_TO_PT;
+    let height_pt = scene.height * MM_TO_PT;
+    let _ = writeln!(out, "%!PS-Adobe-3.0");
+    let _ = writeln!(out, "%%BoundingBox: 0 0 {:.0} {:.0}", width_pt.ceil(), height_pt.ceil());
+    let _ = writeln!(out, "%%Creator: KaiCad");
+    let _ = writeln!(out, "%%Pages: 1");
+    let _ = writeln!(out, "%%EndComments");
+    let _ = writeln!(out, "%%Page: 1 1");
+    let set_color = |out: &mut String, color: [u8; 3]| {
+        let _ = writeln!(
+            out,
+            "{:.4} {:.4} {:.4} setrgbcolor",
+            color[0] as f64 / 255.0,
+            color[1] as f64 / 255.0,
+            color[2] as f64 / 255.0
+        );
+    };
+    let path_from = |out: &mut String, points: &[(f64, f64)]| {
+        let mut iter = points.iter();
+        if let Some(first) = iter.next() {
+            let _ = writeln!(out, "{:.4} {:.4} moveto", first.0, first.1);
+        }
+        for point in iter {
+            let _ = writeln!(out, "{:.4} {:.4} lineto", point.0, point.1);
+        }
+    };
+    for item in &scene.items {
+        match item {
+            PlotItem::Line { a, b, width, color, dash } => {
+                set_color(&mut out, *color);
+                let _ = writeln!(out, "{:.4} setlinewidth", width * MM_TO_PT);
+                if *dash {
+                    out.push_str("[2 1] 0 setdash\n");
+                } else {
+                    out.push_str("[] 0 setdash\n");
+                }
+                let a = ps_position(scene, a.0, a.1);
+                let b = ps_position(scene, b.0, b.1);
+                let _ = writeln!(
+                    out,
+                    "newpath {:.4} {:.4} moveto {:.4} {:.4} lineto stroke",
+                    a.0, a.1, b.0, b.1
+                );
+            }
+            PlotItem::Polyline { points, width, color, dash, fill } => {
+                if points.len() < 2 {
+                    continue;
+                }
+                let points: Vec<(f64, f64)> =
+                    points.iter().map(|point| ps_position(scene, point.0, point.1)).collect();
+                if let Some(fill) = fill {
+                    out.push_str("gsave\n");
+                    set_color(&mut out, *fill);
+                    out.push_str("newpath\n");
+                    path_from(&mut out, &points);
+                    out.push_str("closepath fill\ngrestore\n");
+                }
+                set_color(&mut out, *color);
+                let _ = writeln!(out, "{:.4} setlinewidth", width * MM_TO_PT);
+                if *dash {
+                    out.push_str("[2 1] 0 setdash\n");
+                } else {
+                    out.push_str("[] 0 setdash\n");
+                }
+                out.push_str("newpath\n");
+                path_from(&mut out, &points);
+                out.push_str("stroke\n");
+            }
+            PlotItem::Rect { min, max, width, color, fill, dash } => {
+                let points = vec![
+                    ps_position(scene, min.0, min.1),
+                    ps_position(scene, max.0, min.1),
+                    ps_position(scene, max.0, max.1),
+                    ps_position(scene, min.0, max.1),
+                ];
+                if let Some(fill) = fill {
+                    out.push_str("gsave\n");
+                    set_color(&mut out, *fill);
+                    out.push_str("newpath\n");
+                    path_from(&mut out, &points);
+                    out.push_str("closepath fill\ngrestore\n");
+                }
+                set_color(&mut out, *color);
+                let _ = writeln!(out, "{:.4} setlinewidth", width * MM_TO_PT);
+                if *dash {
+                    out.push_str("[2 1] 0 setdash\n");
+                } else {
+                    out.push_str("[] 0 setdash\n");
+                }
+                out.push_str("newpath\n");
+                path_from(&mut out, &points);
+                out.push_str("closepath stroke\n");
+            }
+            PlotItem::Circle { center, radius, width, color, fill } => {
+                let c = ps_position(scene, center.0, center.1);
+                let r = radius * MM_TO_PT;
+                if let Some(fill) = fill {
+                    set_color(&mut out, *fill);
+                    let _ = writeln!(
+                        out,
+                        "newpath {:.4} {:.4} {:.4} 0 360 arc closepath fill",
+                        c.0, c.1, r
+                    );
+                }
+                set_color(&mut out, *color);
+                let _ = writeln!(out, "{:.4} setlinewidth", width * MM_TO_PT);
+                out.push_str("[] 0 setdash\n");
+                let _ = writeln!(
+                    out,
+                    "newpath {:.4} {:.4} {:.4} 0 360 arc closepath stroke",
+                    c.0, c.1, r
+                );
+            }
+            PlotItem::Text {
+                position,
+                text,
+                size,
+                color,
+                angle,
+                horizontal,
+                vertical,
+                italic,
+                bold,
+            } => {
+                let font_size_pt = size * MM_TO_PT;
+                let width = approx_text_width(text, font_size_pt);
+                let dx = match horizontal {
+                    Horizontal::Left => 0.0,
+                    Horizontal::Center => -width / 2.0,
+                    Horizontal::Right => -width,
+                };
+                let dy = match vertical {
+                    Vertical::Top => -font_size_pt * 0.85,
+                    Vertical::Middle => -font_size_pt * 0.35,
+                    Vertical::Bottom => 0.0,
+                };
+                let (x, y) = ps_position(scene, position.0, position.1);
+                let radians = angle.to_radians();
+                let (sin, cos) = radians.sin_cos();
+                let rotated_x = x + dx * cos + dy * sin;
+                let rotated_y = y - dx * sin + dy * cos;
+                let font = match (*italic, *bold) {
+                    (true, true) => "Helvetica-BoldOblique",
+                    (true, false) => "Helvetica-Oblique",
+                    (false, true) => "Helvetica-Bold",
+                    (false, false) => "Helvetica",
+                };
+                set_color(&mut out, *color);
+                let _ = writeln!(
+                    out,
+                    "gsave {:.4} {:.4} translate {} rotate 0 0 moveto /{} findfont {:.4} scalefont setfont ({}) show grestore",
+                    rotated_x,
+                    rotated_y,
+                    -angle,
+                    font,
+                    font_size_pt,
+                    ps_escape(text)
+                );
+            }
+            PlotItem::Image { position, size, .. } => {
+                let p = ps_position(scene, position.0, position.1);
+                let w = size.0 * MM_TO_PT;
+                let h = size.1 * MM_TO_PT;
+                set_color(&mut out, NOTE_COLOR);
+                let _ = writeln!(
+                    out,
+                    "{:.4} setlinewidth newpath {:.4} {:.4} moveto {:.4} 0 rlineto 0 {:.4} rlineto {:.4} 0 rlineto closepath stroke",
+                    FRAME_WIDTH_MM * MM_TO_PT,
+                    p.0,
+                    p.1,
+                    w,
+                    -h,
+                    -w
+                );
+            }
+        }
+    }
+    out.push_str("showpage\n%%EOF\n");
+    out.into_bytes()
+}
+
+fn scene_to_hpgl(scene: &PlotScene) -> Vec<u8> {
+    const UNITS_PER_MM: f64 = 40.0;
+    let x = |value: f64| (value * UNITS_PER_MM).round() as i64;
+    let y = |value: f64| ((scene.height - value) * UNITS_PER_MM).round() as i64;
+    let pen = |color: [u8; 3]| -> u8 {
+        if color[0] >= color[1] && color[0] >= color[2] {
+            2
+        } else if color[1] >= color[2] {
+            3
+        } else {
+            4
+        }
+    };
+    let mut out = String::new();
+    out.push_str("IN;SP1;");
+    let mut polylines: Vec<Vec<(f64, f64)>> = Vec::new();
+    for item in &scene.items {
+        match item {
+            PlotItem::Line { a, b, color, .. } => {
+                let _ = write!(
+                    out,
+                    "SP{};PU{},{};PD{},{};PU;",
+                    pen(*color),
+                    x(a.0),
+                    y(a.1),
+                    x(b.0),
+                    y(b.1)
+                );
+            }
+            PlotItem::Polyline { points, color, .. } => {
+                if points.len() < 2 {
+                    continue;
+                }
+                let _ = write!(out, "SP{};PU{},{};", pen(*color), x(points[0].0), y(points[0].1));
+                out.push_str("PD");
+                for point in points.iter().skip(1) {
+                    let _ = write!(out, "{},{};", x(point.0), y(point.1));
+                }
+                out.push_str("PU;");
+            }
+            PlotItem::Rect { min, max, color, .. } => {
+                let corners = vec![
+                    (min.0, min.1),
+                    (max.0, min.1),
+                    (max.0, max.1),
+                    (min.0, max.1),
+                    (min.0, min.1),
+                ];
+                polylines.push(corners);
+                let _ = &color;
+            }
+            PlotItem::Circle { center, radius, color, .. } => {
+                let mut points = Vec::with_capacity(33);
+                for index in 0..=32 {
+                    let angle = index as f64 / 32.0 * std::f64::consts::TAU;
+                    points.push((center.0 + radius * angle.cos(), center.1 + radius * angle.sin()));
+                }
+                let _ = color;
+                polylines.push(points);
+            }
+            PlotItem::Text { position, text, .. } => {
+                let label: String =
+                    text.chars().filter(|ch| !ch.is_control() && *ch != ';').collect();
+                if !label.is_empty() {
+                    let _ = write!(out, "PU{},{};LB{}\x03;", x(position.0), y(position.1), label);
+                }
+            }
+            PlotItem::Image { position, size, .. } => {
+                let corners = vec![
+                    (position.0, position.1),
+                    (position.0 + size.0, position.1),
+                    (position.0 + size.0, position.1 + size.1),
+                    (position.0, position.1 + size.1),
+                    (position.0, position.1),
+                ];
+                polylines.push(corners);
+            }
+        }
+    }
+    for points in polylines {
+        if points.len() < 2 {
+            continue;
+        }
+        let _ = write!(out, "PU{},{};PD", x(points[0].0), y(points[0].1));
+        for point in points.iter().skip(1) {
+            let _ = write!(out, "{},{};", x(point.0), y(point.1));
+        }
+        out.push_str("PU;");
+    }
+    out.push_str("SP0;IN;");
+    out.into_bytes()
 }
 
 #[cfg(test)]
@@ -1444,5 +1805,29 @@ mod tests {
     fn plot_without_sheet_is_an_error() {
         let document = SchematicDocument::from_data(core::project::SchematicData::default());
         assert!(plot_document(&document, PlotFormat::Svg).is_err());
+    }
+
+    #[test]
+    fn plot_postscript_hpgl_and_bundle_are_well_formed() {
+        let document = fixture_document();
+        let ps = String::from_utf8(plot_document(&document, PlotFormat::PostScript).expect("PS"))
+            .expect("PS is UTF-8");
+        assert!(ps.starts_with("%!PS-Adobe-3.0"), "{ps}");
+        assert!(ps.contains("%%BoundingBox:"), "{ps}");
+        assert!(ps.contains("setrgbcolor"), "{ps}");
+        assert!(ps.contains("show"), "{ps}");
+        assert!(ps.ends_with("%%EOF\n"), "{ps}");
+
+        let hpgl = String::from_utf8(plot_document(&document, PlotFormat::Hpgl).expect("HPGL"))
+            .expect("HPGL is UTF-8");
+        assert!(hpgl.starts_with("IN;SP1;"), "{hpgl}");
+        assert!(hpgl.ends_with("SP0;IN;"), "{hpgl}");
+        assert!(hpgl.contains("PU"), "{hpgl}");
+        assert!(hpgl.contains("PD"), "{hpgl}");
+
+        let files = plot_all_sheets(&document, PlotFormat::Svg).expect("bundle");
+        assert_eq!(files.len(), document.data().sheets.len());
+        assert!(files[0].0.ends_with(".svg"), "{}", files[0].0);
+        assert!(String::from_utf8(files[0].1.clone()).expect("SVG").contains("<svg"));
     }
 }

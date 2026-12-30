@@ -200,6 +200,11 @@ impl SymbolEditorState {
         }
     }
 
+    /// Validation findings for the open in-memory library.
+    pub fn issues(&self) -> Vec<SymbolIssue> {
+        self.library.as_ref().map_or_else(Vec::new, library_issues)
+    }
+
     /// Save the open library. Returns a short status line on success.
     pub fn save(&mut self) -> Result<String, String> {
         let Some(path) = self.library_path.clone() else {
@@ -389,54 +394,217 @@ pub fn normalize_library(library: &mut SymbolLibrary) {
     }
 }
 
-/// Check symbol names, fields and pins before writing.
-pub fn validate_library(library: &SymbolLibrary) -> Result<(), String> {
+/// Severity of one symbol library validation finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+/// One validation finding shown in the Symbol Editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolIssue {
+    /// Symbol name or position label that the finding refers to.
+    pub symbol: Option<String>,
+    pub severity: IssueSeverity,
+    pub message: String,
+}
+
+/// Collect every validation error and warning in a symbol library.
+///
+/// Errors block saving and match [`validate_library`]. Warnings mark symbols
+/// that can be saved but are incomplete, such as a symbol with no pins or no
+/// graphics.
+pub fn library_issues(library: &SymbolLibrary) -> Vec<SymbolIssue> {
+    let mut issues = Vec::new();
     let mut names: BTreeSet<&str> = BTreeSet::new();
     for (index, symbol) in library.symbols.iter().enumerate() {
         let name = symbol.name.as_str();
+        let label =
+            if name.is_empty() { format!("Symbol {}", index + 1) } else { name.to_string() };
+        let error = |message: String| SymbolIssue {
+            symbol: Some(label.clone()),
+            severity: IssueSeverity::Error,
+            message,
+        };
         if name.is_empty() {
-            return Err(format!("Symbol {}: enter a name.", index + 1));
+            issues.push(error(format!("Symbol {}: enter a name.", index + 1)));
+            continue;
         }
         if name.chars().any(char::is_whitespace) {
-            return Err(format!("Symbol name '{name}' must not contain whitespace."));
+            issues.push(error(format!("Symbol name '{name}' must not contain whitespace.")));
         }
         if !names.insert(name) {
-            return Err(format!("Duplicate symbol name '{name}'."));
+            issues.push(error(format!("Duplicate symbol name '{name}'.")));
         }
         let mut properties: BTreeSet<&str> = BTreeSet::new();
         for property in &symbol.properties {
             let property_name = property.name.as_str();
             if property_name.is_empty() {
-                return Err(format!("Symbol '{name}': a property name is empty."));
+                issues.push(error(format!("Symbol '{name}': a property name is empty.")));
+                continue;
             }
             if !properties.insert(property_name) {
-                return Err(format!("Symbol '{name}': duplicate property '{property_name}'."));
+                issues
+                    .push(error(format!("Symbol '{name}': duplicate property '{property_name}'.")));
             }
         }
         if !symbol.properties.iter().any(|property| property.name == "Reference") {
-            return Err(format!("Symbol '{name}': add a Reference field."));
+            issues.push(error(format!("Symbol '{name}': add a Reference field.")));
         }
         if !symbol.properties.iter().any(|property| property.name == "Value") {
-            return Err(format!("Symbol '{name}': add a Value field."));
+            issues.push(error(format!("Symbol '{name}': add a Value field.")));
         }
         let mut pin_keys: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
         for pin in &symbol.pins {
             let number = pin.number.as_str();
             if number.is_empty() {
-                return Err(format!("Symbol '{name}': a pin has no number."));
+                issues.push(error(format!("Symbol '{name}': a pin has no number.")));
+                continue;
             }
             if !pin_keys.insert((pin.unit.max(1), pin.body_style.max(1), number)) {
-                return Err(format!("Symbol '{name}': duplicate pin number '{number}'."));
+                issues.push(error(format!("Symbol '{name}': duplicate pin number '{number}'.")));
             }
             if !pin.position.x.is_finite() || !pin.position.y.is_finite() {
-                return Err(format!("Symbol '{name}': pin {number} has an invalid position."));
+                issues
+                    .push(error(format!("Symbol '{name}': pin {number} has an invalid position.")));
             }
             if !pin.length.is_finite() || pin.length <= 0.0 {
-                return Err(format!("Symbol '{name}': pin {number} needs a positive length."));
+                issues
+                    .push(error(format!("Symbol '{name}': pin {number} needs a positive length.")));
+            }
+            for alternate in &pin.alternates {
+                if alternate.name.trim().is_empty() {
+                    issues.push(SymbolIssue {
+                        symbol: Some(label.clone()),
+                        severity: IssueSeverity::Warning,
+                        message: format!(
+                            "Symbol '{name}': pin {number} has an empty alternate name."
+                        ),
+                    });
+                }
             }
         }
+        if symbol.pins.is_empty() {
+            issues.push(SymbolIssue {
+                symbol: Some(label.clone()),
+                severity: IssueSeverity::Warning,
+                message: format!("Symbol '{name}' has no pins."),
+            });
+        }
+        if symbol.graphics.is_empty() {
+            issues.push(SymbolIssue {
+                symbol: Some(label.clone()),
+                severity: IssueSeverity::Warning,
+                message: format!("Symbol '{name}' has no graphics."),
+            });
+        }
     }
-    Ok(())
+    issues
+}
+
+/// Check symbol names, fields and pins before writing.
+///
+/// Returns the first error from [`library_issues`]. Warnings do not block a
+/// save.
+pub fn validate_library(library: &SymbolLibrary) -> Result<(), String> {
+    library_issues(library)
+        .into_iter()
+        .find(|issue| issue.severity == IssueSeverity::Error)
+        .map_or(Ok(()), |issue| Err(issue.message))
+}
+
+/// Sample points along a three-point arc from `start` through `mid` to `end`.
+///
+/// Collinear points return the three input points. Library Y points up.
+pub fn arc_preview_points(start: Point, mid: Point, end: Point) -> Vec<Point> {
+    let (ax, ay) = (start.x, start.y);
+    let (bx, by) = (mid.x, mid.y);
+    let (cx, cy) = (end.x, end.y);
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-12 {
+        return vec![start, mid, end];
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let radius = ((ax - ux).powi(2) + (ay - uy).powi(2)).sqrt();
+    let a0 = (ay - uy).atan2(ax - ux);
+    let am = (by - uy).atan2(bx - ux);
+    let a1 = (cy - uy).atan2(cx - ux);
+    let normalize = |angle: f64| {
+        let mut value = angle % std::f64::consts::TAU;
+        if value < 0.0 {
+            value += std::f64::consts::TAU;
+        }
+        value
+    };
+    let ccw = normalize(a1 - a0);
+    let to_mid = normalize(am - a0);
+    let sweep = if to_mid > ccw { ccw - std::f64::consts::TAU } else { ccw };
+    let segments = 24;
+    (0..=segments)
+        .map(|step| {
+            let angle = a0 + sweep * step as f64 / segments as f64;
+            Point::new(ux + radius * angle.cos(), uy + radius * angle.sin())
+        })
+        .collect()
+}
+
+/// Bounds of a symbol's graphics and visible pins in library millimetres.
+///
+/// The result is `[min_x, min_y, max_x, max_y]` with library Y pointing up.
+/// Returns `None` when the symbol has no drawable geometry.
+pub fn symbol_preview_bounds(symbol: &Symbol) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    let mut include = |x: f64, y: f64| {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        match &mut bounds {
+            Some([min_x, min_y, max_x, max_y]) => {
+                *min_x = min_x.min(x);
+                *min_y = min_y.min(y);
+                *max_x = max_x.max(x);
+                *max_y = max_y.max(y);
+            }
+            None => bounds = Some([x, y, x, y]),
+        }
+    };
+    for graphic in &symbol.graphics {
+        match graphic {
+            SymbolGraphic::Rectangle { start, end, .. } => {
+                include(start.x, start.y);
+                include(end.x, end.y);
+            }
+            SymbolGraphic::Polyline { points, .. } => {
+                for point in points {
+                    include(point.x, point.y);
+                }
+            }
+            SymbolGraphic::Circle { center, radius, .. } => {
+                include(center.x - radius, center.y - radius);
+                include(center.x + radius, center.y + radius);
+            }
+            SymbolGraphic::Arc { start, mid, end, .. } => {
+                include(start.x, start.y);
+                include(mid.x, mid.y);
+                include(end.x, end.y);
+            }
+            SymbolGraphic::Text { position, .. } => include(position.x, position.y),
+        }
+    }
+    for pin in &symbol.pins {
+        if !pin.visible {
+            continue;
+        }
+        include(pin.position.x, pin.position.y);
+        let root = pin.root_in_library();
+        include(root.x, root.y);
+    }
+    bounds
 }
 
 #[cfg(test)]
@@ -520,6 +688,80 @@ mod tests {
     }
 
     #[test]
+    fn edits_pin_unit_body_style_and_graphic_geometry_round_trip() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-symedit-units-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = write_library(&directory);
+        let libraries = discover_libraries(&directory, None);
+        let mut state = SymbolEditorState::new(directory.clone(), libraries);
+        state.open(0).expect("open");
+        state.select_symbol("R");
+        {
+            let symbol = state.selected_symbol_mut().expect("selected");
+            symbol.pins[0].unit = 2;
+            symbol.pins[0].body_style = 2;
+            let style = symbol.graphics[0].style_mut();
+            style.unit = 2;
+            style.body_style = 2;
+            style.stroke_width = 0.4;
+            style.fill = core::symbol::SymbolFill::Background;
+            symbol.graphics.push(core::symbol::SymbolGraphic::Polyline {
+                points: vec![
+                    core::Point::new(-1.0, 0.0),
+                    core::Point::new(0.0, 1.0),
+                    core::Point::new(1.0, 0.0),
+                ],
+                style: core::symbol::SymbolGraphicStyle::default(),
+            });
+            symbol.graphics.push(core::symbol::SymbolGraphic::Arc {
+                start: core::Point::new(-2.0, 0.0),
+                mid: core::Point::new(0.0, 2.0),
+                end: core::Point::new(2.0, 0.0),
+                style: core::symbol::SymbolGraphicStyle::default(),
+            });
+        }
+        state.mark_selected_dirty();
+        state.save().expect("save");
+        let saved = std::fs::read_to_string(&path).expect("saved");
+        assert!(saved.contains("R_2_2"), "{saved}");
+        assert!(saved.contains("(fill (type background))"), "{saved}");
+        assert!(saved.contains("(polyline"), "{saved}");
+        assert!(saved.contains("(arc"), "{saved}");
+        let reloaded = state.selected_symbol().expect("selected");
+        let edited_pin =
+            reloaded.pins.iter().find(|pin| pin.number == "1").expect("pin 1 reloaded");
+        assert_eq!(edited_pin.unit, 2);
+        assert_eq!(edited_pin.body_style, 2);
+        let rectangle_style = reloaded
+            .graphics
+            .iter()
+            .find_map(|graphic| match graphic {
+                core::symbol::SymbolGraphic::Rectangle { style, .. } => Some(*style),
+                _ => None,
+            })
+            .expect("rectangle reloaded");
+        assert_eq!(rectangle_style.unit, 2);
+        assert_eq!(rectangle_style.fill, core::symbol::SymbolFill::Background);
+        let polyline = reloaded
+            .graphics
+            .iter()
+            .find_map(|graphic| match graphic {
+                core::symbol::SymbolGraphic::Polyline { points, .. } => Some(points),
+                _ => None,
+            })
+            .expect("polyline reloaded");
+        assert_eq!(polyline.len(), 3);
+        assert!(
+            reloaded
+                .graphics
+                .iter()
+                .any(|graphic| matches!(graphic, core::symbol::SymbolGraphic::Arc { .. }))
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn new_rename_delete_symbol_round_trip() {
         let directory =
             std::env::temp_dir().join(format!("kaicad-symedit-{}", uuid::Uuid::new_v4()));
@@ -549,6 +791,58 @@ mod tests {
         assert_eq!(state.source_names.len(), 3);
         assert!(state.source_names.contains("LED"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn validation_lists_errors_and_incomplete_symbol_warnings() {
+        let mut library = SymbolLibrary::new("parts");
+        let mut complete = default_symbol("parts", "A");
+        complete.pins[0].alternates.push(core::symbol::PinAlternate {
+            name: "ALT".to_string(),
+            electrical_type: core::PinType::Input,
+        });
+        library.symbols.push(complete);
+        let mut empty = default_symbol("parts", "B");
+        empty.pins.clear();
+        empty.graphics.clear();
+        library.symbols.push(empty);
+        let issues = super::library_issues(&library);
+        assert!(
+            issues.iter().all(|issue| issue.severity == super::IssueSeverity::Warning),
+            "{issues:?}"
+        );
+        assert!(issues.iter().any(|issue| issue.message.contains("has no pins")), "{issues:?}");
+        assert!(issues.iter().any(|issue| issue.message.contains("has no graphics")), "{issues:?}");
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(super::validate_library(&library).is_ok());
+        library.symbols[0].name = "BAD NAME".to_string();
+        let issues = super::library_issues(&library);
+        assert!(
+            issues.iter().any(|issue| issue.severity == super::IssueSeverity::Error
+                && issue.message.contains("whitespace")),
+            "{issues:?}"
+        );
+        assert!(super::validate_library(&library).is_err());
+    }
+
+    #[test]
+    fn preview_bounds_and_arc_points_cover_symbol_geometry() {
+        let symbol = default_symbol("parts", "A");
+        let bounds = super::symbol_preview_bounds(&symbol).expect("bounds");
+        assert_eq!(bounds, [-5.08, -2.54, 5.08, 2.54]);
+        let mut empty = default_symbol("parts", "B");
+        empty.pins.clear();
+        empty.graphics.clear();
+        assert_eq!(super::symbol_preview_bounds(&empty), None);
+        let arc = super::arc_preview_points(
+            core::Point::new(1.0, 0.0),
+            core::Point::new(0.0, 1.0),
+            core::Point::new(-1.0, 0.0),
+        );
+        assert!(arc.len() > 3);
+        assert!(arc[0].distance_to(&core::Point::new(1.0, 0.0)) < 1e-6);
+        assert!(arc.last().expect("end").distance_to(&core::Point::new(-1.0, 0.0)) < 1e-6);
+        assert!(arc.iter().any(|point| point.distance_to(&core::Point::new(0.0, 1.0)) < 1e-6));
     }
 
     #[test]

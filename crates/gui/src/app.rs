@@ -46,9 +46,9 @@ use crate::schematic::{
     PASTE_OFFSET, SCHEMATIC_ZOOM_STEP, SchematicAlign, SchematicDistribute, SchematicDocument,
     SchematicEditError, SchematicSearchKind, SchematicSearchOptions, SchematicSelection,
     SchematicSelectionMode, SchematicTool, SchematicTransform, SymbolPropertiesDialogEdits,
-    SymbolPropertiesFieldEdit, WireClick, WireLineMode, arc_polyline, component_library_key,
-    nearest_segment_projection, resolve_schematic_symbol, schematic_symbol_bounds,
-    symbol_graphic_applies, symbol_pin_applies,
+    SymbolPropertiesFieldEdit, SymbolPropertiesPinEdit, WireClick, WireLineMode, arc_polyline,
+    component_library_key, nearest_segment_projection, resolve_schematic_symbol,
+    schematic_symbol_bounds, symbol_graphic_applies, symbol_pin_applies,
 };
 use crate::schematic_library::{
     CatalogEntry, DefaultSymbolIndex, SymbolCatalog, compare_symbol_with_library,
@@ -788,6 +788,7 @@ impl StudioState {
         &mut self,
         data: &core::project::SchematicData,
         mut resolve_footprint: impl FnMut(&str) -> Option<pcb::footprint::Footprint>,
+        net_class_precedence: &[String],
     ) -> crate::forward_annotation::ForwardAnnotationReport {
         let mut candidate = self.design.clone();
         let report = crate::forward_annotation::update_pcb_from_schematic(
@@ -795,8 +796,17 @@ impl StudioState {
             &mut candidate,
             &mut resolve_footprint,
         );
+        let class_changes = crate::forward_annotation::apply_schematic_net_classes(
+            data,
+            &mut candidate,
+            net_class_precedence,
+        );
+        let mut summary = report.summary();
+        if class_changes > 0 {
+            summary.push_str(&format!("; {class_changes} net class assignment(s) updated"));
+        }
         if candidate == self.design {
-            self.notice = Notice::info(report.summary());
+            self.notice = Notice::info(summary);
             return report;
         }
         self.editor.record_edit(self.design.clone());
@@ -809,7 +819,7 @@ impl StudioState {
         self.notice = Notice {
             text: format!(
                 "{}. Save the board to keep the changes. {errors} DRC error(s).",
-                report.summary()
+                summary
             ),
             kind: if errors == 0 { NoticeKind::Info } else { NoticeKind::Error },
         };
@@ -2741,6 +2751,7 @@ struct SchematicArrayDialog {
 struct SchematicPlotDialog {
     path: String,
     format: crate::schematic_plot::PlotFormat,
+    all_sheets: bool,
     error: Option<String>,
 }
 
@@ -2763,6 +2774,56 @@ struct SheetPropertiesDialog {
     width: f64,
     height: f64,
     pins: Vec<core::sheet::SheetPin>,
+}
+
+impl SheetPropertiesDialog {
+    fn add_pin(&mut self) {
+        let mut number = self.pins.len() + 1;
+        let name = loop {
+            let candidate = format!("PIN{number}");
+            if self.pins.iter().all(|pin| pin.name != candidate) {
+                break candidate;
+            }
+            number += 1;
+        };
+        let mut salt = self.pins.len();
+        let id = loop {
+            let candidate = Uuid::new_v5(
+                &self.target,
+                format!("kaicad-sheet-pin-edit|{name}|{salt}").as_bytes(),
+            );
+            if self.pins.iter().all(|pin| pin.id != candidate) {
+                break candidate;
+            }
+            salt += 1;
+        };
+        let min_y = self.y + 1.27;
+        let max_y = (self.y + self.height - 1.27).max(min_y);
+        let y = (self.y + 5.08 + self.pins.len() as f64 * 2.54).clamp(min_y, max_y);
+        self.pins.push(core::sheet::SheetPin {
+            id,
+            name,
+            electrical_type: PinType::Unspecified,
+            position: Point::new(self.x, y),
+            rotation: 180.0,
+            ..core::sheet::SheetPin::default()
+        });
+    }
+
+    fn remove_pin(&mut self, index: usize) {
+        if index < self.pins.len() {
+            self.pins.remove(index);
+        }
+    }
+}
+
+/// Modal state for the U/V/F single-field editors.
+#[derive(Debug, Clone)]
+struct FieldEditDialog {
+    target: Uuid,
+    field: String,
+    value: String,
+    error: Option<String>,
 }
 
 /// One editable field row in the Symbol Properties dialog.
@@ -2788,14 +2849,29 @@ enum SymbolPropertiesTab {
     EmbeddedFiles,
 }
 
-/// Read-only row shown in the Pin Functions tab.
+/// Editable row shown in the Pin Functions tab.
 #[derive(Debug, Clone)]
 struct SymbolPropertiesPinRow {
+    pin_index: usize,
     number: String,
     name: String,
     alternate: String,
-    electrical_type: String,
-    graphic_style: String,
+    alternates: Vec<String>,
+    electrical_type: PinType,
+    graphic_style: core::symbol::PinGraphic,
+}
+
+/// Modal state for the Simulation Model dialog.
+#[derive(Debug, Clone)]
+struct SimulationModelDialog {
+    target: Uuid,
+    device: String,
+    model_type: String,
+    pins: String,
+    params: String,
+    library: String,
+    name: String,
+    error: Option<String>,
 }
 
 /// Request produced by a Symbol Properties dialog button.
@@ -2871,6 +2947,7 @@ enum CanvasContextAction {
     UnfoldBus(Uuid),
     SplitWire(Point, f64),
     DoglegWire(Point, f64),
+    MultiDoglegWire(Point, f64),
     ZoomToFit,
     UnselectAll,
 }
@@ -2944,6 +3021,7 @@ struct SymbolLibraryRow {
 #[derive(Debug, Clone)]
 struct SymbolLibraryManagerState {
     base: PathBuf,
+    global: bool,
     version: Option<String>,
     preserved: Vec<String>,
     rows: Vec<SymbolLibraryRow>,
@@ -3148,12 +3226,14 @@ pub struct StudioApp {
     sheet_rename_input: String,
     sheet_delete_target: Option<Uuid>,
     sheet_properties_dialog: Option<SheetPropertiesDialog>,
+    field_edit_dialog: Option<FieldEditDialog>,
     sheet_page_number_dialog: Option<SheetPageNumberDialog>,
     schematic_array_dialog: Option<SchematicArrayDialog>,
     schematic_plot_dialog: Option<SchematicPlotDialog>,
     schematic_hierarchy_drag: Option<Uuid>,
     schematic_hierarchy_row_rects: Vec<(Uuid, egui::Rect)>,
     symbol_properties_dialog: Option<SymbolPropertiesDialog>,
+    simulation_model_dialog: Option<SimulationModelDialog>,
     schematic_colors: theme::SchematicColors,
     schematic_themes: Vec<theme::SchematicTheme>,
     schematic_theme_id: String,
@@ -3185,6 +3265,7 @@ pub struct StudioApp {
     schematic_lasso_select: Option<Vec<Point>>,
     schematic_catalog: SymbolCatalog,
     default_symbol_libraries: Option<kicad_parser::LibraryTable>,
+    global_symbol_libraries: Option<kicad_parser::LibraryTable>,
     default_symbol_index: Option<DefaultSymbolIndex>,
     symbol_chooser: Option<SymbolChooserState>,
     pending_symbol: Option<PendingSymbol>,
@@ -3208,6 +3289,12 @@ pub struct StudioApp {
     show_erc_exclusions: bool,
     erc_exclusions: BTreeSet<String>,
     erc_severity_overrides: BTreeMap<String, Option<schematic::ViolationSeverity>>,
+    erc_pin_conflict_overrides: BTreeMap<String, Option<schematic::ViolationSeverity>>,
+    net_class_precedence: Vec<String>,
+    erc_pin_conflict_a: PinType,
+    erc_pin_conflict_b: PinType,
+    bom_columns: BTreeSet<String>,
+    bom_group_identical: bool,
     selected_erc_marker: Option<String>,
     schematic_interactive_delete: bool,
     show_preferences: bool,
@@ -3376,12 +3463,14 @@ impl StudioApp {
             sheet_rename_input: String::new(),
             sheet_delete_target: None,
             sheet_properties_dialog: None,
+            field_edit_dialog: None,
             sheet_page_number_dialog: None,
             schematic_array_dialog: None,
             schematic_plot_dialog: None,
             schematic_hierarchy_drag: None,
             schematic_hierarchy_row_rects: Vec::new(),
             symbol_properties_dialog: None,
+            simulation_model_dialog: None,
             schematic_colors: theme::SchematicColors::default_theme(),
             schematic_themes: Vec::new(),
             schematic_theme_id: theme::DEFAULT_SCHEMATIC_THEME_ID.to_string(),
@@ -3413,6 +3502,7 @@ impl StudioApp {
             schematic_lasso_select: None,
             schematic_catalog: SymbolCatalog::default(),
             default_symbol_libraries: default_symbol_libraries(),
+            global_symbol_libraries: crate::schematic_library::load_user_global_symbol_table(),
             default_symbol_index: None,
             symbol_chooser: None,
             pending_symbol: None,
@@ -3436,6 +3526,15 @@ impl StudioApp {
             show_erc_exclusions: false,
             erc_exclusions: BTreeSet::new(),
             erc_severity_overrides: BTreeMap::new(),
+            erc_pin_conflict_overrides: BTreeMap::new(),
+            net_class_precedence: Vec::new(),
+            erc_pin_conflict_a: PinType::Input,
+            erc_pin_conflict_b: PinType::Output,
+            bom_columns: ["Reference", "Value", "Footprint", "Library", "Sheet", "Do Not Populate"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            bom_group_identical: false,
             selected_erc_marker: None,
             schematic_interactive_delete: false,
             show_preferences: false,
@@ -3718,6 +3817,47 @@ impl StudioApp {
                 }
             }
         }
+        if let Some(order) =
+            settings.get("net_class_precedence").and_then(serde_json::Value::as_array)
+        {
+            self.net_class_precedence = order
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(overrides) =
+            settings.get("erc_pin_conflicts").and_then(serde_json::Value::as_object)
+        {
+            self.erc_pin_conflict_overrides.clear();
+            for (key, value) in overrides {
+                let Some(key) = schematic::normalize_pin_conflict_key(key) else {
+                    continue;
+                };
+                let Some(value) = value.as_str() else {
+                    continue;
+                };
+                let severity = match value {
+                    "ignore" => None,
+                    "warning" => Some(schematic::ViolationSeverity::Warning),
+                    "error" => Some(schematic::ViolationSeverity::Error),
+                    "critical" => Some(schematic::ViolationSeverity::Critical),
+                    _ => continue,
+                };
+                self.erc_pin_conflict_overrides.insert(key, severity);
+            }
+        }
+        if let Some(columns) = settings.get("bom_columns").and_then(serde_json::Value::as_array) {
+            self.bom_columns =
+                columns.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect();
+        }
+        if let Some(group) =
+            settings.get("bom_group_identical").and_then(serde_json::Value::as_bool)
+        {
+            self.bom_group_identical = group;
+        }
         if let Some(show) = settings.get("highlight_nets").and_then(serde_json::Value::as_bool) {
             self.highlight_nets = show;
         }
@@ -3817,6 +3957,24 @@ impl StudioApp {
                 )
             })
             .collect();
+        let pin_conflicts: serde_json::Map<String, serde_json::Value> = self
+            .erc_pin_conflict_overrides
+            .iter()
+            .map(|(key, severity)| {
+                (
+                    key.clone(),
+                    serde_json::Value::String(
+                        match severity {
+                            None => "ignore",
+                            Some(schematic::ViolationSeverity::Warning) => "warning",
+                            Some(schematic::ViolationSeverity::Error) => "error",
+                            Some(schematic::ViolationSeverity::Critical) => "critical",
+                        }
+                        .to_string(),
+                    ),
+                )
+            })
+            .collect();
         let settings = serde_json::json!({
             "show_grid": self.grid.visible,
             "show_schematic_grid": self.schematic_grid_visible,
@@ -3833,6 +3991,10 @@ impl StudioApp {
             "show_erc_exclusions": self.show_erc_exclusions,
             "erc_exclusions": self.erc_exclusions.iter().cloned().collect::<Vec<_>>(),
             "erc_severities": serde_json::Value::Object(erc_severities),
+            "erc_pin_conflicts": serde_json::Value::Object(pin_conflicts),
+            "net_class_precedence": self.net_class_precedence.clone(),
+            "bom_columns": self.bom_columns.iter().cloned().collect::<Vec<_>>(),
+            "bom_group_identical": self.bom_group_identical,
             "highlight_nets": self.highlight_nets,
             "show_hierarchy": self.show_hierarchy,
             "show_net_navigator": self.show_net_navigator,
@@ -3928,9 +4090,10 @@ impl StudioApp {
         let base = self.project_base_dir();
         let table =
             self.loaded_project.as_ref().and_then(|bundle| bundle.symbol_library_table.as_ref());
-        self.schematic_catalog = SymbolCatalog::load_with_defaults_indexed(
+        self.schematic_catalog = SymbolCatalog::load_with_global_indexed(
             &base,
             table,
+            self.global_symbol_libraries.as_ref(),
             self.default_symbol_libraries.as_ref(),
             self.default_symbol_index.as_ref(),
         );
@@ -5037,18 +5200,23 @@ impl StudioApp {
         }
         let catalog = &self.footprint_catalog;
         let mut resolved: HashMap<String, Option<pcb::footprint::Footprint>> = HashMap::new();
-        let report = self.state.update_from_schematic(&data, |library_id| {
-            resolved
-                .entry(library_id.to_string())
-                .or_insert_with(|| {
-                    catalog.find(library_id).and_then(|choice| {
-                        kicad_parser::load_footprint(&choice.source_path)
-                            .ok()
-                            .map(|import| import.footprint)
+        let net_class_precedence = self.net_class_precedence.clone();
+        let report = self.state.update_from_schematic(
+            &data,
+            |library_id| {
+                resolved
+                    .entry(library_id.to_string())
+                    .or_insert_with(|| {
+                        catalog.find(library_id).and_then(|choice| {
+                            kicad_parser::load_footprint(&choice.source_path)
+                                .ok()
+                                .map(|import| import.footprint)
+                        })
                     })
-                })
-                .clone()
-        });
+                    .clone()
+            },
+            &net_class_precedence,
+        );
         let _ = report;
         self.schematic_notice = self.state.notice().clone();
         if self.launcher_visible {
@@ -5075,16 +5243,36 @@ impl StudioApp {
                 .cmp(&right.reference_designator)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        let mut csv = String::from("Reference,Value,Footprint,Library,Sheet,Do Not Populate\n");
+        const BUILTIN: [&str; 6] =
+            ["Reference", "Value", "Footprint", "Library", "Sheet", "Do Not Populate"];
+        let mut columns: Vec<String> = BUILTIN
+            .iter()
+            .filter(|column| self.bom_columns.contains(**column))
+            .map(|column| (*column).to_string())
+            .collect();
+        let mut custom: Vec<String> = self
+            .bom_columns
+            .iter()
+            .filter(|column| !BUILTIN.contains(&column.as_str()))
+            .cloned()
+            .collect();
+        custom.sort();
+        columns.extend(custom);
+        if columns.is_empty() {
+            columns.push("Reference".to_string());
+        }
+        let field = |component: &core::component::Component, name: &str| -> String {
+            component
+                .properties
+                .iter()
+                .find(|property| property.name == name)
+                .map(|property| property.value.clone())
+                .unwrap_or_default()
+        };
+        let mut body: Vec<Vec<String>> = Vec::new();
+        let mut grouped: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+        let reference_column = columns.iter().position(|column| column == "Reference");
         for component in &rows {
-            let field = |name: &str| {
-                component
-                    .properties
-                    .iter()
-                    .find(|property| property.name == name)
-                    .map(|property| property.value.as_str())
-                    .unwrap_or_default()
-            };
             let sheet = document
                 .sheet_of_component(component.id)
                 .and_then(|sheet_id| data.sheets.iter().find(|sheet| sheet.id == sheet_id))
@@ -5095,15 +5283,45 @@ impl StudioApp {
             } else {
                 "no"
             };
-            csv.push_str(&format!(
-                "{},{},{},{},{},{}\n",
-                csv_escape(&component.reference_designator),
-                csv_escape(field("Value")),
-                csv_escape(field("Footprint")),
-                csv_escape(&component.library_id),
-                csv_escape(sheet),
-                dnp
-            ));
+            let values: Vec<String> = columns
+                .iter()
+                .map(|column| match column.as_str() {
+                    "Reference" => component.reference_designator.clone(),
+                    "Value" => field(component, "Value"),
+                    "Footprint" => field(component, "Footprint"),
+                    "Library" => component.library_id.clone(),
+                    "Sheet" => sheet.to_string(),
+                    "Do Not Populate" => dnp.to_string(),
+                    other => field(component, other),
+                })
+                .collect();
+            if self.bom_group_identical {
+                let key: Vec<String> = columns
+                    .iter()
+                    .zip(&values)
+                    .filter(|(column, _)| column.as_str() != "Reference")
+                    .map(|(_, value)| value.clone())
+                    .collect();
+                if let Some(&index) = grouped.get(&key) {
+                    if let Some(column) = reference_column {
+                        if !body[index][column].is_empty() {
+                            body[index][column].push_str(", ");
+                        }
+                        body[index][column].push_str(&values[column]);
+                    }
+                    continue;
+                }
+                grouped.insert(key, body.len());
+            }
+            body.push(values);
+        }
+        let mut csv = columns.iter().map(|column| csv_escape(column)).collect::<Vec<_>>().join(",");
+        csv.push('\n');
+        for values in &body {
+            csv.push_str(
+                &values.iter().map(|value| csv_escape(value)).collect::<Vec<_>>().join(","),
+            );
+            csv.push('\n');
         }
         match std::fs::write(path, csv) {
             Ok(()) => {
@@ -5977,6 +6195,9 @@ impl StudioApp {
             if self.file_dialog.is_some() {
                 self.file_dialog = None;
                 self.pending_after_save = None;
+            } else if self.field_edit_dialog.take().is_some() {
+                self.schematic_notice = Notice::info("Field edit cancelled.");
+                ctx.request_repaint();
             } else if self.unfold_bus_choice.take().is_some()
                 || self.pending_bus_unfold.take().is_some()
             {
@@ -6161,6 +6382,109 @@ impl StudioApp {
         self.schematic_notice = Notice::info(format!("Edit {label} in Properties."));
     }
 
+    fn open_field_edit_dialog(&mut self, field: &str) {
+        let Some(component) =
+            self.schematic.as_ref().and_then(SchematicDocument::selected_component)
+        else {
+            self.schematic_notice = Notice::error("Select a component to edit its properties.");
+            return;
+        };
+        let target = component.id;
+        let value = component
+            .properties
+            .iter()
+            .find(|property| property.name == field)
+            .map(|property| property.value.clone())
+            .unwrap_or_default();
+        self.symbol_properties_dialog = None;
+        self.field_edit_dialog =
+            Some(FieldEditDialog { target, field: field.to_string(), value, error: None });
+    }
+
+    fn confirm_field_edit_dialog(&mut self) {
+        let Some(dialog) = self.field_edit_dialog.clone() else {
+            return;
+        };
+        let selected = self
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::selected_component)
+            .is_some_and(|component| component.id == dialog.target);
+        if !selected {
+            self.field_edit_dialog = None;
+            self.schematic_notice =
+                Notice::error("The selected symbol changed before the edit was applied.");
+            return;
+        }
+        let edits = [(dialog.field.clone(), dialog.value.clone())];
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.set_selected_component_field_edits(&edits));
+        match result {
+            Some(Ok(changed)) => {
+                self.field_edit_dialog = None;
+                self.schematic_erc = None;
+                self.schematic_property_component = None;
+                self.sync_schematic_property_editor();
+                self.schematic_notice = Notice::info(if changed {
+                    format!("Updated {}.", dialog.field)
+                } else {
+                    "No field changes to apply.".to_string()
+                });
+            }
+            Some(Err(error)) => {
+                if let Some(dialog) = self.field_edit_dialog.as_mut() {
+                    dialog.error = Some(error.to_string());
+                }
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => self.schematic_notice = Notice::error("No schematic is open."),
+        }
+    }
+
+    fn field_edit_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.field_edit_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(format!("Edit {} Field", dialog.field))
+            .id(egui::Id::new("kaicad-field-edit-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("{}:", dialog.field));
+                let response =
+                    ui.add(egui::TextEdit::singleline(&mut dialog.value).desired_width(280.0));
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    apply = true;
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            self.field_edit_dialog = Some(dialog);
+            self.confirm_field_edit_dialog();
+        } else if !open || cancel {
+            self.field_edit_dialog = None;
+        } else {
+            self.field_edit_dialog = Some(dialog);
+        }
+    }
+
     fn open_symbol_properties_dialog(&mut self) {
         let (component, symbol) = match self.schematic.as_ref() {
             Some(document) => match document.selected_component() {
@@ -6180,6 +6504,8 @@ impl StudioApp {
         };
         self.show_properties = true;
         self.focus_property_field = None;
+        self.field_edit_dialog = None;
+        self.simulation_model_dialog = None;
         if self
             .symbol_properties_dialog
             .as_ref()
@@ -6222,25 +6548,27 @@ impl StudioApp {
                 symbol
                     .pins
                     .iter()
-                    .filter(|pin| symbol_pin_applies(pin, &component))
-                    .map(|pin| {
-                        let alternate = if pin.alternates.is_empty() {
-                            String::new()
-                        } else {
-                            component
-                                .pins
-                                .iter()
-                                .find(|placed| {
-                                    placed.number == pin.number && !placed.alternate.is_empty()
-                                })
-                                .map_or_else(|| pin.name.clone(), |placed| placed.alternate.clone())
-                        };
+                    .enumerate()
+                    .filter(|(_, pin)| symbol_pin_applies(pin, &component))
+                    .map(|(pin_index, pin)| {
+                        let alternate = component
+                            .pins
+                            .iter()
+                            .find(|placed| placed.number == pin.number)
+                            .map(|placed| placed.alternate.clone())
+                            .unwrap_or_default();
                         SymbolPropertiesPinRow {
+                            pin_index,
                             number: pin.number.clone(),
                             name: if pin.name == "~" { String::new() } else { pin.name.clone() },
                             alternate,
-                            electrical_type: pin_type_dialog_label(pin.electrical_type).to_string(),
-                            graphic_style: pin_graphic_dialog_label(&pin.graphic).to_string(),
+                            alternates: pin
+                                .alternates
+                                .iter()
+                                .map(|alternate| alternate.name.clone())
+                                .collect(),
+                            electrical_type: pin.electrical_type,
+                            graphic_style: pin.graphic.clone(),
                         }
                     })
                     .collect()
@@ -6354,6 +6682,17 @@ impl StudioApp {
             pin_numbers_visible: dialog.has_symbol.then_some(dialog.show_pin_numbers),
             pin_names_visible: dialog.has_symbol.then_some(dialog.show_pin_names),
             embedded_files: dialog.has_symbol.then(|| dialog.embedded_files.clone()),
+            pins: dialog
+                .pins
+                .iter()
+                .map(|row| SymbolPropertiesPinEdit {
+                    pin_index: row.pin_index,
+                    name: row.name.clone(),
+                    electrical_type: row.electrical_type,
+                    graphic: row.graphic_style.clone(),
+                    alternate: row.alternate.clone(),
+                })
+                .collect(),
         };
         let result = self
             .schematic
@@ -6840,9 +7179,11 @@ impl StudioApp {
         if !target_selected {
             self.symbol_properties_dialog = None;
             self.footprint_chooser = None;
+            self.simulation_model_dialog = None;
             return;
         }
-        let chooser_open = self.footprint_chooser.is_some();
+        let chooser_open =
+            self.footprint_chooser.is_some() || self.simulation_model_dialog.is_some();
         let mut open = true;
         let mut request = SymbolPropertiesRequest::None;
         egui::Window::new("Symbol Properties")
@@ -6891,7 +7232,7 @@ impl StudioApp {
                         SymbolPropertiesTab::PinFunctions => {
                             symbol_properties_pin_functions_page(
                                 ui,
-                                &dialog,
+                                &mut dialog,
                                 egui::vec2(width, content_height),
                             );
                         }
@@ -6917,6 +7258,7 @@ impl StudioApp {
         match request {
             SymbolPropertiesRequest::Ok => {
                 self.symbol_properties_dialog = Some(dialog);
+                self.simulation_model_dialog = None;
                 self.apply_symbol_properties_dialog();
             }
             SymbolPropertiesRequest::UpdateFromLibrary => {
@@ -6935,12 +7277,11 @@ impl StudioApp {
             SymbolPropertiesRequest::EditSymbol | SymbolPropertiesRequest::EditLibrarySymbol => {
                 self.symbol_properties_dialog = None;
                 self.footprint_chooser = None;
+                self.simulation_model_dialog = None;
                 self.open_symbol_editor();
             }
             SymbolPropertiesRequest::SimulationModel => {
-                self.symbol_properties_dialog = Some(dialog);
-                self.schematic_notice =
-                    Notice::info("Simulation Model is not implemented in KaiCad yet.");
+                self.open_simulation_model_dialog(dialog);
             }
             SymbolPropertiesRequest::BrowseFootprint => {
                 self.symbol_properties_dialog = Some(dialog);
@@ -6949,6 +7290,7 @@ impl StudioApp {
             SymbolPropertiesRequest::Cancel => {
                 self.symbol_properties_dialog = None;
                 self.footprint_chooser = None;
+                self.simulation_model_dialog = None;
             }
             SymbolPropertiesRequest::None => {
                 if open {
@@ -6957,6 +7299,166 @@ impl StudioApp {
                     self.symbol_properties_dialog = None;
                 }
             }
+        }
+    }
+
+    fn open_simulation_model_dialog(&mut self, dialog: SymbolPropertiesDialog) {
+        let value = |name: &str| {
+            dialog
+                .fields
+                .iter()
+                .find(|row| row.name == name)
+                .map(|row| row.value.clone())
+                .unwrap_or_default()
+        };
+        let model = SimulationModelDialog {
+            target: dialog.target,
+            device: value("Sim.Device"),
+            model_type: value("Sim.Type"),
+            pins: value("Sim.Pins"),
+            params: value("Sim.Params"),
+            library: value("Sim.Library"),
+            name: value("Sim.Name"),
+            error: None,
+        };
+        self.symbol_properties_dialog = Some(dialog);
+        self.simulation_model_dialog = Some(model);
+    }
+
+    /// Copy the open Simulation Model edits into the pending Symbol Properties
+    /// rows. Returns `false` when no Simulation Model dialog or parent dialog is
+    /// open for the same symbol.
+    fn commit_simulation_model_dialog(&mut self) -> bool {
+        let Some(model) = self.simulation_model_dialog.take() else {
+            return false;
+        };
+        let Some(properties) = self.symbol_properties_dialog.as_mut() else {
+            return false;
+        };
+        if properties.target != model.target {
+            return false;
+        }
+        let values = [
+            ("Sim.Device", model.device),
+            ("Sim.Type", model.model_type),
+            ("Sim.Pins", model.pins),
+            ("Sim.Params", model.params),
+            ("Sim.Library", model.library),
+            ("Sim.Name", model.name),
+        ];
+        for (name, value) in values {
+            let value = value.trim().to_string();
+            if let Some(row) = properties.fields.iter_mut().find(|row| row.name == name) {
+                row.value = value;
+            } else if !value.is_empty() {
+                properties.fields.push(SymbolPropertyFieldRow {
+                    name: name.to_string(),
+                    original_name: None,
+                    value,
+                    visible: false,
+                    show_name: false,
+                    italic: false,
+                    bold: false,
+                    horizontal: FieldHorizontalAlign::Center,
+                    vertical: FieldVerticalAlign::Center,
+                    is_new: true,
+                });
+            }
+        }
+        properties
+            .fields
+            .retain(|row| !row.name.starts_with("Sim.") || !row.value.trim().is_empty());
+        true
+    }
+
+    fn simulation_model_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.simulation_model_dialog.take() else {
+            return;
+        };
+        if !self
+            .symbol_properties_dialog
+            .as_ref()
+            .is_some_and(|properties| properties.target == dialog.target)
+        {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Simulation Model")
+            .id(egui::Id::new("kaicad-simulation-model-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("SPICE model fields stored on the symbol as Sim.* fields.");
+                egui::Grid::new("kaicad-simulation-model-grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Device");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.device)
+                                .hint_text("R, C, L, D, Q, V, I, X...")
+                                .desired_width(320.0),
+                        );
+                        ui.end_row();
+                        ui.label("Type");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.model_type).desired_width(320.0),
+                        );
+                        ui.end_row();
+                        ui.label("Pins");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.pins)
+                                .hint_text("1=A 2=B")
+                                .desired_width(320.0),
+                        );
+                        ui.end_row();
+                        ui.label("Parameters");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.params)
+                                .hint_text("R=1k")
+                                .desired_width(320.0),
+                        );
+                        ui.end_row();
+                        ui.label("Library");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.library).desired_width(320.0),
+                        );
+                        ui.end_row();
+                        ui.label("Model name");
+                        ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(320.0));
+                        ui.end_row();
+                    });
+                if let Some(error) = &dialog.error {
+                    ui.colored_label(ERROR_COLOR, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            self.simulation_model_dialog = Some(dialog);
+            if self.commit_simulation_model_dialog() {
+                self.schematic_notice =
+                    Notice::info("Updated simulation model fields. Choose OK to apply them.");
+            } else {
+                self.schematic_notice = Notice::error(
+                    "The selected symbol changed before the simulation model was applied.",
+                );
+            }
+        } else if !open || cancel {
+            self.simulation_model_dialog = None;
+        } else {
+            self.simulation_model_dialog = Some(dialog);
         }
     }
 
@@ -8300,11 +8802,11 @@ impl StudioApp {
             .and_then(|bundle| bundle.project.as_ref())
             .map(kicad_parser::ProjectFile::netclass_names)
             .unwrap_or_default();
-        let base = if net_classes.is_empty() {
-            schematic::run_connectivity_erc(document.data())
-        } else {
-            schematic::run_connectivity_erc_with_netclasses(document.data(), &net_classes)
-        };
+        let base = schematic::run_connectivity_erc_with_options(
+            document.data(),
+            &net_classes,
+            &self.erc_pin_conflict_overrides,
+        );
         let result = schematic::apply_erc_severity_overrides(base, &self.erc_severity_overrides);
         let errors = result
             .violations
@@ -8757,6 +9259,20 @@ impl StudioApp {
         self.schematic_notice = match result {
             Some(Ok(true)) => Notice::info("Added a 45-degree bend to the selected wire."),
             Some(Ok(false)) => Notice::info("No 45-degree bend was added."),
+            Some(Err(error)) => Notice::error(error.to_string()),
+            None => Notice::error("No schematic is open."),
+        };
+    }
+
+    fn multi_dogleg_schematic_wire_at(&mut self, point: Point, tolerance: f64) {
+        self.schematic_drag = None;
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.dogleg_selected_wire_multi(point, tolerance));
+        self.schematic_notice = match result {
+            Some(Ok(true)) => Notice::info("Added two 45-degree bends to the selected wire."),
+            Some(Ok(false)) => Notice::info("No multi-bend dogleg was added."),
             Some(Err(error)) => Notice::error(error.to_string()),
             None => Notice::error("No schematic is open."),
         };
@@ -10416,10 +10932,10 @@ impl StudioApp {
             SchematicAction::HierarchyNavigator => {
                 self.toggle_schematic_panel(SchematicPanel::HierarchyNavigator)
             }
-            SchematicAction::EditValue => self.focus_property_field(Some("Value")),
+            SchematicAction::EditValue => self.open_field_edit_dialog("Value"),
             SchematicAction::EditProperties => self.open_symbol_properties_dialog(),
-            SchematicAction::EditReference => self.focus_property_field(Some("Reference")),
-            SchematicAction::EditFootprint => self.focus_property_field(Some("Footprint")),
+            SchematicAction::EditReference => self.open_field_edit_dialog("Reference"),
+            SchematicAction::EditFootprint => self.open_field_edit_dialog("Footprint"),
             SchematicAction::AutoplaceFields => self.autoplace_selected_fields(),
             SchematicAction::ToggleUnits => {
                 self.units = self.units.toggled();
@@ -15947,8 +16463,12 @@ impl StudioApp {
             document.path().map(|path| path.with_extension(format.extension())).unwrap_or_else(
                 || std::path::PathBuf::from(format!("schematic.{}", format.extension())),
             );
-        self.schematic_plot_dialog =
-            Some(SchematicPlotDialog { path: path.display().to_string(), format, error: None });
+        self.schematic_plot_dialog = Some(SchematicPlotDialog {
+            path: path.display().to_string(),
+            format,
+            all_sheets: false,
+            error: None,
+        });
     }
 
     fn write_schematic_plot(
@@ -15965,6 +16485,25 @@ impl StudioApp {
         }
         std::fs::write(path, &bytes).map_err(|error| format!("Could not write plot: {error}"))?;
         Ok(bytes.len())
+    }
+
+    fn write_schematic_plot_bundle(
+        &self,
+        format: crate::schematic_plot::PlotFormat,
+        directory: &std::path::Path,
+    ) -> Result<(usize, usize), String> {
+        let document =
+            self.schematic.as_ref().ok_or_else(|| "No schematic is open.".to_string())?;
+        let files = crate::schematic_plot::plot_all_sheets(document, format)?;
+        std::fs::create_dir_all(directory)
+            .map_err(|error| format!("Could not create output folder: {error}"))?;
+        let mut total = 0usize;
+        for (name, bytes) in &files {
+            std::fs::write(directory.join(name), bytes)
+                .map_err(|error| format!("Could not write plot {name}: {error}"))?;
+            total += bytes.len();
+        }
+        Ok((files.len(), total))
     }
 
     fn schematic_plot_window(&mut self, ctx: &egui::Context) {
@@ -15989,14 +16528,19 @@ impl StudioApp {
                         }
                     }
                 });
+                ui.checkbox(&mut dialog.all_sheets, "Plot all sheets to folder");
                 ui.horizontal(|ui| {
-                    ui.label("Output file");
+                    ui.label(if dialog.all_sheets { "Output folder" } else { "Output file" });
                     ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(320.0));
                 });
                 ui.label(
-                    RichText::new("Plots the active sheet as vector outlines and text.")
-                        .weak()
-                        .small(),
+                    RichText::new(if dialog.all_sheets {
+                        "Plots every loaded sheet into the folder, one file per sheet."
+                    } else {
+                        "Plots the active sheet as vector outlines and text."
+                    })
+                    .weak()
+                    .small(),
                 );
                 if let Some(error) = &dialog.error {
                     ui.label(RichText::new(error).color(ERROR_COLOR));
@@ -16018,11 +16562,19 @@ impl StudioApp {
                 return;
             }
             let path = std::path::PathBuf::from(&path);
-            match self.write_schematic_plot(dialog.format, &path) {
-                Ok(bytes) => {
+            let result = if dialog.all_sheets {
+                self.write_schematic_plot_bundle(dialog.format, &path)
+            } else {
+                self.write_schematic_plot(dialog.format, &path).map(|bytes| (1usize, bytes))
+            };
+            match result {
+                Ok((files, bytes)) => {
                     self.schematic_plot_dialog = None;
-                    self.schematic_notice =
-                        Notice::info(format!("Plotted {} bytes to {}.", bytes, path.display()));
+                    self.schematic_notice = Notice::info(if dialog.all_sheets {
+                        format!("Plotted {files} sheet(s), {} bytes, to {}.", bytes, path.display())
+                    } else {
+                        format!("Plotted {} bytes to {}.", bytes, path.display())
+                    });
                 }
                 Err(error) => {
                     dialog.error = Some(error);
@@ -16067,7 +16619,12 @@ impl StudioApp {
                     ui.add(egui::DragValue::new(&mut dialog.height).speed(0.1).suffix(" mm"));
                 });
                 ui.separator();
-                ui.label("Sheet pins");
+                ui.horizontal(|ui| {
+                    ui.label("Sheet pins");
+                    if ui.button("Add Pin").clicked() {
+                        dialog.add_pin();
+                    }
+                });
                 if dialog.pins.is_empty() {
                     ui.label(RichText::new("No sheet pins.").weak().small());
                 } else {
@@ -16075,11 +16632,12 @@ impl StudioApp {
                         .max_height(180.0)
                         .id_salt("kaicad-sheet-pins-list")
                         .show(ui, |ui| {
-                            for pin in &mut dialog.pins {
+                            let mut remove_index = None;
+                            for (index, pin) in dialog.pins.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut pin.name)
-                                            .desired_width(110.0),
+                                            .desired_width(100.0),
                                     );
                                     egui::ComboBox::from_id_salt(("sheet-pin-type", pin.id))
                                         .selected_text(pin_type_dialog_label(pin.electrical_type))
@@ -16105,7 +16663,13 @@ impl StudioApp {
                                             .speed(0.1)
                                             .suffix(" mm"),
                                     );
+                                    if ui.button("Remove").clicked() {
+                                        remove_index = Some(index);
+                                    }
                                 });
+                            }
+                            if let Some(index) = remove_index {
+                                dialog.remove_pin(index);
                             }
                         });
                 }
@@ -18265,6 +18829,11 @@ impl StudioApp {
                                     Some(CanvasContextAction::DoglegWire(point, tolerance));
                                 ui.close();
                             }
+                            if ui.button("Multi-Bend Dogleg Here").clicked() {
+                                context_action =
+                                    Some(CanvasContextAction::MultiDoglegWire(point, tolerance));
+                                ui.close();
+                            }
                             ui.separator();
                         }
                         if let Some((net_id, _)) = &context_net_for_menu {
@@ -18370,6 +18939,9 @@ impl StudioApp {
                     }
                     CanvasContextAction::DoglegWire(point, tolerance) => {
                         self.dogleg_schematic_wire_at(point, tolerance)
+                    }
+                    CanvasContextAction::MultiDoglegWire(point, tolerance) => {
+                        self.multi_dogleg_schematic_wire_at(point, tolerance)
                     }
                     CanvasContextAction::ZoomToFit => self.fit_active(),
                     CanvasContextAction::UnselectAll => {
@@ -19313,7 +19885,7 @@ impl StudioApp {
             .id(egui::Id::new("kaicad-symbol-editor-window"))
             .collapsible(false)
             .resizable(true)
-            .default_size(egui::vec2(1120.0, 800.0))
+            .default_size(egui::vec2(1120.0, 900.0))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -19382,6 +19954,40 @@ impl StudioApp {
                 if let Some(status) = &state.status {
                     ui.label(RichText::new(status).weak());
                 }
+                if state.library.is_some() {
+                    let issues = state.issues();
+                    if issues.is_empty() {
+                        ui.label(RichText::new("Validation: no problems found.").weak().small());
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Validation: {} problem(s)", issues.len()))
+                                .strong()
+                                .small(),
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("kaicad-symbol-editor-issues")
+                            .max_height(54.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for issue in &issues {
+                                    let label = format!(
+                                        "{}: {}",
+                                        issue.symbol.as_deref().unwrap_or("Library"),
+                                        issue.message
+                                    );
+                                    if issue.severity == crate::symbol_editor::IssueSeverity::Error
+                                    {
+                                        ui.colored_label(ERROR_COLOR, RichText::new(label).small());
+                                    } else {
+                                        ui.colored_label(
+                                            Color32::from_rgb(230, 180, 80),
+                                            RichText::new(label).small(),
+                                        );
+                                    }
+                                }
+                            });
+                    }
+                }
                 ui.separator();
                 if state.library.is_none() {
                     ui.label("No symbol library is open.");
@@ -19431,6 +20037,9 @@ impl StudioApp {
                             let mut add_graphic = None;
                             let mut remove_graphic = None;
                             if let Some(symbol) = state.selected_symbol_mut() {
+                                ui.label(RichText::new("Preview").strong());
+                                symbol_editor_preview(ui, &*symbol, egui::vec2(780.0, 150.0));
+                                ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     ui.label("Name");
                                     if ui
@@ -19543,7 +20152,7 @@ impl StudioApp {
                                             .show(ui, |ui| {
                                                 for header in [
                                                     "Number", "Name", "Type", "Angle", "X", "Y",
-                                                    "Length", "Visible", "",
+                                                    "Length", "Unit", "Style", "Visible", "",
                                                 ] {
                                                     ui.label(RichText::new(header).strong());
                                                 }
@@ -19659,6 +20268,26 @@ impl StudioApp {
                                                     {
                                                         dirty = true;
                                                     }
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut pin.unit)
+                                                                .range(0..=999),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut pin.body_style,
+                                                            )
+                                                            .range(0..=999),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
                                                     if ui.checkbox(&mut pin.visible, "").changed() {
                                                         dirty = true;
                                                     }
@@ -19683,6 +20312,9 @@ impl StudioApp {
                                     }
                                     if ui.button("Add Text").clicked() {
                                         add_graphic = Some(3);
+                                    }
+                                    if ui.button("Add Arc").clicked() {
+                                        add_graphic = Some(4);
                                     }
                                 });
                                 egui::ScrollArea::vertical()
@@ -19787,12 +20419,94 @@ impl StudioApp {
                                                         ..
                                                     } => {
                                                         ui.label(format!(
-                                                            "Line ({} points)",
+                                                            "Line ({} pts)",
                                                             points.len()
                                                         ));
+                                                        for (point_index, point) in
+                                                            points.iter_mut().enumerate()
+                                                        {
+                                                            ui.label(format!(
+                                                                "P{}",
+                                                                point_index + 1
+                                                            ));
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut point.x,
+                                                                    )
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                dirty = true;
+                                                            }
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut point.y,
+                                                                    )
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                dirty = true;
+                                                            }
+                                                        }
+                                                        if ui.button("Add Point").clicked() {
+                                                            let last = points
+                                                                .last()
+                                                                .copied()
+                                                                .unwrap_or(Point::new(0.0, 0.0));
+                                                            points.push(Point::new(
+                                                                last.x + 2.54,
+                                                                last.y,
+                                                            ));
+                                                            dirty = true;
+                                                        }
+                                                        if points.len() > 2
+                                                            && ui.button("Remove Point").clicked()
+                                                        {
+                                                            points.pop();
+                                                            dirty = true;
+                                                        }
                                                     }
-                                                    core::symbol::SymbolGraphic::Arc { .. } => {
-                                                        ui.label("Arc (start/mid/end)");
+                                                    core::symbol::SymbolGraphic::Arc {
+                                                        start,
+                                                        mid,
+                                                        end,
+                                                        ..
+                                                    } => {
+                                                        let field = |ui: &mut egui::Ui,
+                                                                     point: &mut Point| {
+                                                            let mut changed = false;
+                                                            changed |= ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut point.x,
+                                                                    )
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed();
+                                                            changed |= ui
+                                                                .add(
+                                                                    egui::DragValue::new(
+                                                                        &mut point.y,
+                                                                    )
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                                )
+                                                                .changed();
+                                                            changed
+                                                        };
+                                                        ui.label("Arc Start");
+                                                        dirty |= field(ui, start);
+                                                        ui.label("Mid");
+                                                        dirty |= field(ui, mid);
+                                                        ui.label("End");
+                                                        dirty |= field(ui, end);
                                                     }
                                                     core::symbol::SymbolGraphic::Text {
                                                         text,
@@ -19859,6 +20573,65 @@ impl StudioApp {
                                                         }
                                                     }
                                                 }
+                                                let style = graphic.style_mut();
+                                                ui.label("Unit");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut style.unit)
+                                                            .range(0..=999),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                                ui.label("Style");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut style.body_style)
+                                                            .range(0..=999),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                                ui.label("Width");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(
+                                                            &mut style.stroke_width,
+                                                        )
+                                                        .speed(0.01)
+                                                        .range(0.0..=10.0)
+                                                        .suffix(" mm"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                                egui::ComboBox::from_id_salt((
+                                                    "kaicad-symbol-editor-graphic-fill",
+                                                    index,
+                                                ))
+                                                .selected_text(format!("{:?}", style.fill))
+                                                .width(88.0)
+                                                .show_ui(ui, |ui| {
+                                                    for fill in [
+                                                        core::symbol::SymbolFill::None,
+                                                        core::symbol::SymbolFill::Outline,
+                                                        core::symbol::SymbolFill::Background,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                style.fill == fill,
+                                                                format!("{fill:?}"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            style.fill = fill;
+                                                            dirty = true;
+                                                        }
+                                                    }
+                                                });
                                                 if ui.button("Delete").clicked() {
                                                     remove_graphic = Some(index);
                                                 }
@@ -19923,7 +20696,7 @@ impl StudioApp {
                                         points: vec![Point::new(-2.54, 0.0), Point::new(2.54, 0.0)],
                                         style,
                                     },
-                                    _ => core::symbol::SymbolGraphic::Text {
+                                    3 => core::symbol::SymbolGraphic::Text {
                                         text: "Text".to_string(),
                                         position: Point::new(0.0, 0.0),
                                         rotation: 0.0,
@@ -19933,6 +20706,12 @@ impl StudioApp {
                                         justify_top: false,
                                         justify_bottom: false,
                                         hidden: false,
+                                        style,
+                                    },
+                                    _ => core::symbol::SymbolGraphic::Arc {
+                                        start: Point::new(-2.54, 0.0),
+                                        mid: Point::new(0.0, 2.54),
+                                        end: Point::new(2.54, 0.0),
                                         style,
                                     },
                                 };
@@ -20079,6 +20858,42 @@ impl StudioApp {
             .collect::<Vec<_>>();
         self.symbol_library_manager = Some(SymbolLibraryManagerState {
             base,
+            global: false,
+            version: table.version,
+            preserved: table.preserved,
+            rows,
+            selected: None,
+            error: None,
+        });
+    }
+
+    fn open_global_symbol_library_manager(&mut self) {
+        let Some(path) = crate::schematic_library::user_global_symbol_table_path() else {
+            self.schematic_notice =
+                Notice::error("Could not find a user config directory for global libraries.");
+            return;
+        };
+        let table =
+            crate::schematic_library::load_user_global_symbol_table().unwrap_or_else(|| {
+                kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol)
+            });
+        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let rows = table
+            .libraries
+            .iter()
+            .map(|entry| SymbolLibraryRow {
+                enabled: !entry.disabled,
+                nickname: entry.name.clone(),
+                library_type: entry.library_type.clone(),
+                uri: entry.uri.clone(),
+                options: entry.options.clone(),
+                description: entry.description.clone(),
+                preserved: entry.preserved.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.symbol_library_manager = Some(SymbolLibraryManagerState {
+            base,
+            global: true,
             version: table.version,
             preserved: table.preserved,
             rows,
@@ -20138,9 +20953,27 @@ impl StudioApp {
             libraries,
             preserved: state.preserved.clone(),
         };
-        let path = state.base.join(kicad_parser::LibraryTableKind::Symbol.file_name());
+        let path = if state.global {
+            let Some(path) = crate::schematic_library::user_global_symbol_table_path() else {
+                self.set_symbol_library_error(
+                    "Could not find a user config directory for global libraries.".to_string(),
+                );
+                return;
+            };
+            path
+        } else {
+            state.base.join(kicad_parser::LibraryTableKind::Symbol.file_name())
+        };
         if let Err(error) = table.save(&path) {
             self.set_symbol_library_error(format!("Could not save {}: {error}", path.display()));
+            return;
+        }
+        if state.global {
+            self.global_symbol_libraries = Some(table);
+            self.refresh_schematic_catalog();
+            self.symbol_library_manager = None;
+            self.schematic_notice =
+                Notice::info(format!("Saved global symbol library table to {}.", path.display()));
             return;
         }
         if let Some(bundle) = self.loaded_project.as_mut() {
@@ -20161,126 +20994,134 @@ impl StudioApp {
             return;
         };
         let base = next.base.clone();
+        let global = next.global;
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        egui::Window::new("Symbol Library Table")
-            .id(egui::Id::new("kaicad-symbol-library-manager"))
-            .collapsible(false)
-            .resizable(true)
-            .default_width(920.0)
-            .default_height(460.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.heading("Project Specific Libraries");
+        let mut switch_global = false;
+        egui::Window::new(if global {
+            "Global Symbol Library Table"
+        } else {
+            "Symbol Library Table"
+        })
+        .id(egui::Id::new("kaicad-symbol-library-manager"))
+        .collapsible(false)
+        .resizable(true)
+        .default_width(920.0)
+        .default_height(460.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if global {
+                ui.heading("Global Libraries");
                 ui.label(format!(
-                    "Editing project symbol library table at {}",
-                    base.join("sym-lib-table").display()
+                    "Editing user global symbol library table at {}",
+                    base.join("global-sym-lib-table").display()
                 ));
-                if self.default_symbol_libraries.is_some() {
-                    ui.label(
-                        RichText::new("KiCad default symbol libraries are included automatically.")
-                            .weak()
-                            .small(),
-                    );
-                }
+            } else {
+                ui.heading("Project Specific Libraries");
                 ui.horizontal(|ui| {
-                    if ui.button("Add Library").clicked() {
-                        next.add_row();
-                    }
-                    let has_selection = next.selected.is_some_and(|index| index < next.rows.len());
-                    if ui.add_enabled(has_selection, egui::Button::new("Move Up")).clicked() {
-                        next.move_up();
-                    }
-                    let can_move_down =
-                        next.selected.is_some_and(|index| index + 1 < next.rows.len());
-                    if ui.add_enabled(can_move_down, egui::Button::new("Move Down")).clicked() {
-                        next.move_down();
-                    }
-                    if ui.add_enabled(has_selection, egui::Button::new("Remove Library")).clicked()
-                    {
-                        next.remove_selected();
+                    ui.label(format!(
+                        "Editing project symbol library table at {}",
+                        base.join("sym-lib-table").display()
+                    ));
+                    if ui.button("Global Libraries...").clicked() {
+                        switch_global = true;
                     }
                 });
-                ui.separator();
-                egui::ScrollArea::both().auto_shrink([false, false]).max_height(260.0).show(
-                    ui,
-                    |ui| {
-                        egui::Grid::new("kaicad-symbol-library-grid")
-                            .striped(true)
-                            .spacing([8.0, 4.0])
-                            .show(ui, |ui| {
-                                for header in [
-                                    "#",
-                                    "Enabled",
-                                    "Nickname",
-                                    "Library Path",
-                                    "Type",
-                                    "Options",
-                                    "Description",
-                                    "Status",
-                                ] {
-                                    ui.label(RichText::new(header).strong());
-                                }
-                                ui.end_row();
-                                let row_count = next.rows.len();
-                                for index in 0..row_count {
-                                    let selected = next.selected == Some(index);
-                                    if ui
-                                        .selectable_label(selected, format!("{}", index + 1))
-                                        .clicked()
-                                    {
-                                        next.selected = Some(index);
-                                    }
-                                    let row = &mut next.rows[index];
-                                    ui.checkbox(&mut row.enabled, "");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.nickname)
-                                            .desired_width(110.0),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.uri)
-                                            .desired_width(230.0),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.library_type)
-                                            .desired_width(70.0),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.options)
-                                            .desired_width(70.0),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.description)
-                                            .desired_width(150.0),
-                                    );
-                                    let status = Self::symbol_library_row_status(row, &base);
-                                    ui.label(status);
-                                    ui.end_row();
-                                }
-                            });
-                    },
+            }
+            if self.default_symbol_libraries.is_some() {
+                ui.label(
+                    RichText::new("KiCad default symbol libraries are included automatically.")
+                        .weak()
+                        .small(),
                 );
-                ui.separator();
-                ui.label(RichText::new("Available path substitutions:").strong());
-                ui.horizontal(|ui| {
-                    ui.label("${KIPRJMOD}");
-                    ui.label(base.display().to_string());
-                });
-                if let Some(error) = &next.error {
-                    ui.label(RichText::new(error).color(ERROR_COLOR));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add Library").clicked() {
+                    next.add_row();
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
-                        save = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+                let has_selection = next.selected.is_some_and(|index| index < next.rows.len());
+                if ui.add_enabled(has_selection, egui::Button::new("Move Up")).clicked() {
+                    next.move_up();
+                }
+                let can_move_down = next.selected.is_some_and(|index| index + 1 < next.rows.len());
+                if ui.add_enabled(can_move_down, egui::Button::new("Move Down")).clicked() {
+                    next.move_down();
+                }
+                if ui.add_enabled(has_selection, egui::Button::new("Remove Library")).clicked() {
+                    next.remove_selected();
+                }
             });
-        if save {
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink([false, false]).max_height(260.0).show(ui, |ui| {
+                egui::Grid::new("kaicad-symbol-library-grid")
+                    .striped(true)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for header in [
+                            "#",
+                            "Enabled",
+                            "Nickname",
+                            "Library Path",
+                            "Type",
+                            "Options",
+                            "Description",
+                            "Status",
+                        ] {
+                            ui.label(RichText::new(header).strong());
+                        }
+                        ui.end_row();
+                        let row_count = next.rows.len();
+                        for index in 0..row_count {
+                            let selected = next.selected == Some(index);
+                            if ui.selectable_label(selected, format!("{}", index + 1)).clicked() {
+                                next.selected = Some(index);
+                            }
+                            let row = &mut next.rows[index];
+                            ui.checkbox(&mut row.enabled, "");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.nickname).desired_width(110.0),
+                            );
+                            ui.add(egui::TextEdit::singleline(&mut row.uri).desired_width(230.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.library_type)
+                                    .desired_width(70.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.options).desired_width(70.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.description)
+                                    .desired_width(150.0),
+                            );
+                            let status = Self::symbol_library_row_status(row, &base);
+                            ui.label(status);
+                            ui.end_row();
+                        }
+                    });
+            });
+            ui.separator();
+            ui.label(RichText::new("Available path substitutions:").strong());
+            ui.horizontal(|ui| {
+                ui.label("${KIPRJMOD}");
+                ui.label(base.display().to_string());
+            });
+            if let Some(error) = &next.error {
+                ui.label(RichText::new(error).color(ERROR_COLOR));
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if switch_global {
+            self.open_global_symbol_library_manager();
+        } else if save {
             next.error = None;
             self.symbol_library_manager = Some(next);
             self.save_symbol_library_manager();
@@ -21226,6 +22067,177 @@ impl StudioApp {
                 }
             }
         });
+        ui.separator();
+        ui.label(RichText::new("Net class precedence").strong());
+        ui.label(
+            RichText::new("The first listed class wins when a schematic net has several classes.")
+                .weak()
+                .small(),
+        );
+        let mut move_precedence: Option<(usize, isize)> = None;
+        let mut remove_precedence: Option<usize> = None;
+        for (index, name) in self.net_class_precedence.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.monospace(name.as_str());
+                if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() {
+                    move_precedence = Some((index, -1));
+                }
+                let can_move_down = index + 1 < self.net_class_precedence.len();
+                if ui.add_enabled(can_move_down, egui::Button::new("Down")).clicked() {
+                    move_precedence = Some((index, 1));
+                }
+                if ui.button("Remove").clicked() {
+                    remove_precedence = Some(index);
+                }
+            });
+        }
+        if let Some((index, offset)) = move_precedence {
+            let target = (index as isize + offset) as usize;
+            if target < self.net_class_precedence.len() {
+                self.net_class_precedence.swap(index, target);
+                changed = true;
+            }
+        }
+        if let Some(index) = remove_precedence {
+            if index < self.net_class_precedence.len() {
+                self.net_class_precedence.remove(index);
+                changed = true;
+            }
+        }
+        let known_classes: Vec<String> = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project.as_ref())
+            .map(kicad_parser::ProjectFile::netclass_names)
+            .unwrap_or_default();
+        let mut add_class: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            for name in known_classes {
+                if self.net_class_precedence.contains(&name) {
+                    continue;
+                }
+                if ui.button(format!("Add {name}")).clicked() {
+                    add_class = Some(name);
+                }
+            }
+        });
+        if let Some(name) = add_class {
+            self.net_class_precedence.push(name);
+            changed = true;
+        }
+        ui.separator();
+        ui.label(RichText::new("Pin conflict matrix overrides").strong());
+        let mut remove_key: Option<String> = None;
+        for (key, severity) in self.erc_pin_conflict_overrides.iter_mut() {
+            ui.horizontal(|ui| {
+                ui.monospace(key.as_str());
+                let mut selection = *severity;
+                egui::ComboBox::from_id_salt(format!("pin-conflict-{key}"))
+                    .selected_text(erc_severity_text(selection))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut selection,
+                            Some(schematic::ViolationSeverity::Warning),
+                            "Warning",
+                        );
+                        ui.selectable_value(
+                            &mut selection,
+                            Some(schematic::ViolationSeverity::Error),
+                            "Error",
+                        );
+                        ui.selectable_value(
+                            &mut selection,
+                            Some(schematic::ViolationSeverity::Critical),
+                            "Critical",
+                        );
+                        ui.selectable_value(&mut selection, None, "Ignore");
+                    });
+                if selection != *severity {
+                    *severity = selection;
+                    changed = true;
+                }
+                if ui.button("Remove").clicked() {
+                    remove_key = Some(key.clone());
+                }
+            });
+        }
+        if let Some(key) = remove_key {
+            self.erc_pin_conflict_overrides.remove(&key);
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Add override for");
+            egui::ComboBox::from_id_salt("pin-conflict-add-a")
+                .selected_text(schematic::pin_type_kicad_name(self.erc_pin_conflict_a))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for pin_type in SHEET_PIN_TYPES {
+                        ui.selectable_value(
+                            &mut self.erc_pin_conflict_a,
+                            pin_type,
+                            schematic::pin_type_kicad_name(pin_type),
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("pin-conflict-add-b")
+                .selected_text(schematic::pin_type_kicad_name(self.erc_pin_conflict_b))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for pin_type in SHEET_PIN_TYPES {
+                        ui.selectable_value(
+                            &mut self.erc_pin_conflict_b,
+                            pin_type,
+                            schematic::pin_type_kicad_name(pin_type),
+                        );
+                    }
+                });
+            if ui.button("Add").clicked() {
+                let key =
+                    schematic::pin_conflict_key(self.erc_pin_conflict_a, self.erc_pin_conflict_b);
+                self.erc_pin_conflict_overrides
+                    .entry(key)
+                    .or_insert(Some(schematic::ViolationSeverity::Error));
+                changed = true;
+            }
+        });
+        ui.separator();
+        ui.label(RichText::new("Bill of Materials columns").strong());
+        let mut custom_bom_fields: BTreeSet<String> = BTreeSet::new();
+        if let Some(document) = self.schematic.as_ref() {
+            for component in &document.data().components {
+                for property in &component.properties {
+                    if !["Reference", "Value", "Footprint", "Library", "Sheet", "Do Not Populate"]
+                        .contains(&property.name.as_str())
+                    {
+                        custom_bom_fields.insert(property.name.clone());
+                    }
+                }
+            }
+        }
+        for column in ["Reference", "Value", "Footprint", "Library", "Sheet", "Do Not Populate"] {
+            let mut included = self.bom_columns.contains(column);
+            if ui.checkbox(&mut included, column).changed() {
+                if included {
+                    self.bom_columns.insert(column.to_string());
+                } else {
+                    self.bom_columns.remove(column);
+                }
+                changed = true;
+            }
+        }
+        for field in custom_bom_fields {
+            let mut included = self.bom_columns.contains(&field);
+            if ui.checkbox(&mut included, format!("Field: {field}")).changed() {
+                if included {
+                    self.bom_columns.insert(field);
+                } else {
+                    self.bom_columns.remove(&field);
+                }
+                changed = true;
+            }
+        }
+        changed |= ui.checkbox(&mut self.bom_group_identical, "Group identical rows").changed();
         if changed {
             self.persist_project_display_settings();
         }
@@ -21484,10 +22496,12 @@ impl eframe::App for StudioApp {
         self.bulk_edit_links_window(ctx);
         self.annotate_window(ctx);
         self.sheet_properties_window(ctx);
+        self.field_edit_window(ctx);
         self.sheet_page_number_window(ctx);
         self.schematic_array_window(ctx);
         self.schematic_plot_window(ctx);
         self.symbol_properties_window(ctx);
+        self.simulation_model_window(ctx);
         self.footprint_chooser_window(ctx);
         self.sheet_rename_window(ctx);
         self.sheet_delete_window(ctx);
@@ -23587,6 +24601,18 @@ const SHEET_PIN_TYPES: [PinType; 12] = [
     PinType::NoConnect,
 ];
 
+const PIN_GRAPHIC_STYLES: [core::symbol::PinGraphic; 9] = [
+    core::symbol::PinGraphic::Line,
+    core::symbol::PinGraphic::Inverted,
+    core::symbol::PinGraphic::Clock,
+    core::symbol::PinGraphic::InvertedClock,
+    core::symbol::PinGraphic::InputLow,
+    core::symbol::PinGraphic::ClockLow,
+    core::symbol::PinGraphic::OutputLow,
+    core::symbol::PinGraphic::EdgeClockHigh,
+    core::symbol::PinGraphic::NonLogic,
+];
+
 fn pin_type_dialog_label(pin_type: PinType) -> &'static str {
     match pin_type {
         PinType::Unspecified => "Unspecified",
@@ -24967,7 +25993,7 @@ fn symbol_properties_lower_row(
 
 fn symbol_properties_pin_functions_page(
     ui: &mut egui::Ui,
-    dialog: &SymbolPropertiesDialog,
+    dialog: &mut SymbolPropertiesDialog,
     size: egui::Vec2,
 ) {
     let (page_rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -25036,23 +26062,19 @@ fn symbol_properties_pin_functions_page(
                 ui.painter().rect_filled(blank_rect, 0.0, cell_fill);
                 return;
             }
-            for pin in &dialog.pins {
+            for (index, pin) in dialog.pins.iter_mut().enumerate() {
                 let (row_rect, _) = ui.allocate_exact_size(
                     egui::vec2(body_rect.width(), row_height),
                     egui::Sense::hover(),
                 );
-                let values = [
-                    &pin.number,
-                    &pin.name,
-                    &pin.alternate,
-                    &pin.electrical_type,
-                    &pin.graphic_style,
-                ];
+                let zero = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
+                let mut cells = [zero; 5];
                 for column in 0..5 {
                     let cell_rect = egui::Rect::from_min_max(
                         egui::Pos2::new(edges[column], row_rect.top()),
                         egui::Pos2::new(edges[column + 1].min(row_rect.right()), row_rect.bottom()),
                     );
+                    cells[column] = cell_rect;
                     ui.painter().rect_filled(cell_rect, 0.0, cell_fill);
                     ui.painter().rect_stroke(
                         cell_rect,
@@ -25060,16 +26082,201 @@ fn symbol_properties_pin_functions_page(
                         egui::Stroke::new(1.0_f32, grid_line),
                         egui::StrokeKind::Inside,
                     );
-                    ui.painter().with_clip_rect(cell_rect.shrink2(egui::vec2(4.0, 0.0))).text(
-                        egui::Pos2::new(cell_rect.left() + 6.0, cell_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        values[column],
-                        egui::FontId::proportional(12.0),
-                        theme::TEXT,
-                    );
                 }
+                ui.painter().with_clip_rect(cells[0].shrink2(egui::vec2(4.0, 0.0))).text(
+                    egui::Pos2::new(cells[0].left() + 6.0, cells[0].center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &pin.number,
+                    egui::FontId::proportional(12.0),
+                    theme::TEXT,
+                );
+                let name_rect = cells[1].shrink2(egui::vec2(4.0, 2.0));
+                ui.put(
+                    name_rect,
+                    egui::TextEdit::singleline(&mut pin.name)
+                        .frame(false)
+                        .desired_width(name_rect.width()),
+                );
+                let alternate_rect = cells[2].shrink2(egui::vec2(4.0, 2.0));
+                let mut alternate_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(alternate_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                let alternates = pin.alternates.clone();
+                let alternate_label = if pin.alternate.is_empty() {
+                    "(base)".to_string()
+                } else {
+                    pin.alternate.clone()
+                };
+                egui::ComboBox::from_id_salt(("kaicad-pin-function-alternate", index))
+                    .selected_text(alternate_label)
+                    .width((alternate_rect.width() - 8.0).max(60.0))
+                    .show_ui(&mut alternate_ui, |ui| {
+                        if ui.selectable_label(pin.alternate.is_empty(), "(base)").clicked() {
+                            pin.alternate.clear();
+                        }
+                        for name in &alternates {
+                            if ui.selectable_label(pin.alternate == *name, name).clicked() {
+                                pin.alternate = name.clone();
+                            }
+                        }
+                    });
+                let type_rect = cells[3].shrink2(egui::vec2(4.0, 2.0));
+                let mut type_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(type_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                egui::ComboBox::from_id_salt(("kaicad-pin-function-type", index))
+                    .selected_text(pin_type_dialog_label(pin.electrical_type))
+                    .width((type_rect.width() - 8.0).max(60.0))
+                    .show_ui(&mut type_ui, |ui| {
+                        for electrical_type in SHEET_PIN_TYPES {
+                            if ui
+                                .selectable_label(
+                                    pin.electrical_type == electrical_type,
+                                    pin_type_dialog_label(electrical_type),
+                                )
+                                .clicked()
+                            {
+                                pin.electrical_type = electrical_type;
+                            }
+                        }
+                    });
+                let style_rect = cells[4].shrink2(egui::vec2(4.0, 2.0));
+                let mut style_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(style_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                egui::ComboBox::from_id_salt(("kaicad-pin-function-style", index))
+                    .selected_text(pin_graphic_dialog_label(&pin.graphic_style))
+                    .width((style_rect.width() - 8.0).max(60.0))
+                    .show_ui(&mut style_ui, |ui| {
+                        for graphic in PIN_GRAPHIC_STYLES {
+                            if ui
+                                .selectable_label(
+                                    pin.graphic_style == graphic,
+                                    pin_graphic_dialog_label(&graphic),
+                                )
+                                .clicked()
+                            {
+                                pin.graphic_style = graphic.clone();
+                            }
+                        }
+                    });
             }
         });
+}
+
+/// Draw the selected library symbol in the Symbol Editor preview box.
+fn symbol_editor_preview(ui: &mut egui::Ui, symbol: &core::Symbol, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(24, 24, 24));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let Some(bounds) = crate::symbol_editor::symbol_preview_bounds(symbol) else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No symbol graphics.",
+            egui::FontId::proportional(12.0),
+            theme::TEXT_MUTED,
+        );
+        return;
+    };
+    let inner = rect.shrink(12.0);
+    let [min_x, min_y, max_x, max_y] = bounds;
+    let width = (max_x - min_x).max(0.01);
+    let height = (max_y - min_y).max(0.01);
+    let scale =
+        (inner.width() as f64 / width).min(inner.height() as f64 / height).clamp(0.05, 40.0) as f32;
+    let center = rect.center();
+    let mid_x = (min_x + max_x) / 2.0;
+    let mid_y = (min_y + max_y) / 2.0;
+    let map = |x: f64, y: f64| {
+        egui::pos2(center.x + (x - mid_x) as f32 * scale, center.y - (y - mid_y) as f32 * scale)
+    };
+    let stroke = egui::Stroke::new(1.5_f32, theme::TEXT);
+    for graphic in &symbol.graphics {
+        match graphic {
+            core::symbol::SymbolGraphic::Rectangle { start, end, .. } => {
+                let corners = vec![
+                    map(start.x, start.y),
+                    map(end.x, start.y),
+                    map(end.x, end.y),
+                    map(start.x, end.y),
+                ];
+                painter.add(egui::Shape::closed_line(corners, stroke));
+            }
+            core::symbol::SymbolGraphic::Polyline { points, .. } => {
+                let points: Vec<egui::Pos2> =
+                    points.iter().map(|point| map(point.x, point.y)).collect();
+                if points.len() >= 2 {
+                    painter.add(egui::Shape::line(points, stroke));
+                }
+            }
+            core::symbol::SymbolGraphic::Circle { center, radius, .. } => {
+                painter.circle_stroke(
+                    map(center.x, center.y),
+                    (*radius as f32 * scale).max(1.0),
+                    stroke,
+                );
+            }
+            core::symbol::SymbolGraphic::Arc { start, mid, end, .. } => {
+                let points: Vec<egui::Pos2> =
+                    crate::symbol_editor::arc_preview_points(*start, *mid, *end)
+                        .iter()
+                        .map(|point| map(point.x, point.y))
+                        .collect();
+                if points.len() >= 2 {
+                    painter.add(egui::Shape::line(points, stroke));
+                }
+            }
+            core::symbol::SymbolGraphic::Text { text, position, font_size, .. } => {
+                painter.text(
+                    map(position.x, position.y),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    egui::FontId::proportional((*font_size as f32 * scale).clamp(8.0, 28.0)),
+                    theme::TEXT,
+                );
+            }
+        }
+    }
+    for pin in &symbol.pins {
+        if !pin.visible {
+            continue;
+        }
+        let root = pin.root_in_library();
+        let connection = map(pin.position.x, pin.position.y);
+        let body = map(root.x, root.y);
+        painter.line_segment([connection, body], stroke);
+        if symbol.pin_numbers_visible {
+            painter.text(
+                connection.lerp(body, 0.5),
+                egui::Align2::CENTER_CENTER,
+                &pin.number,
+                egui::FontId::proportional(10.0),
+                theme::TEXT_MUTED,
+            );
+        }
+        if symbol.pin_names_visible && pin.name != "~" {
+            painter.text(
+                body,
+                egui::Align2::CENTER_CENTER,
+                &pin.name,
+                egui::FontId::proportional(10.0),
+                theme::TEXT,
+            );
+        }
+    }
 }
 
 fn symbol_properties_embedded_files_page(
@@ -29841,11 +31048,31 @@ mod tests {
         assert!(app.symbol_properties_dialog.is_some());
         assert_eq!(app.focus_property_field, None);
         press_key(&context, &mut app, egui::Key::U, egui::Modifiers::NONE);
-        assert_eq!(app.focus_property_field, Some("Reference"));
+        assert_eq!(
+            app.field_edit_dialog.as_ref().map(|dialog| dialog.field.as_str()),
+            Some("Reference")
+        );
+        assert!(app.symbol_properties_dialog.is_none());
+        app.field_edit_dialog.as_mut().expect("reference dialog").value = "R42".to_string();
+        app.confirm_field_edit_dialog();
+        assert!(app.field_edit_dialog.is_none());
+        assert_eq!(
+            app.schematic.as_ref().expect("schematic").data().components[0].reference_designator,
+            "R42"
+        );
         press_key(&context, &mut app, egui::Key::V, egui::Modifiers::NONE);
-        assert_eq!(app.focus_property_field, Some("Value"));
+        assert_eq!(
+            app.field_edit_dialog.as_ref().map(|dialog| dialog.field.as_str()),
+            Some("Value")
+        );
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.field_edit_dialog.is_none());
         press_key(&context, &mut app, egui::Key::F, egui::Modifiers::NONE);
-        assert_eq!(app.focus_property_field, Some("Footprint"));
+        assert_eq!(
+            app.field_edit_dialog.as_ref().map(|dialog| dialog.field.as_str()),
+            Some("Footprint")
+        );
+        press_key(&context, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
 
         let moved = app
             .schematic
@@ -30213,6 +31440,191 @@ mod tests {
         assert_eq!(root.wires[0].points.len(), 2);
         assert_eq!(root.wires[1].points.len(), 3);
         assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), 3);
+    }
+
+    #[test]
+    fn multi_dogleg_action_updates_selected_wire_and_notice() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(10.16, 10.16), true).expect("wire start");
+        document.wire_click(Point::new(20.32, 15.24), true).expect("wire end");
+        document.finish_wire().expect("finish wire");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        assert_eq!(
+            document.select_at(Point::new(15.24, 12.7), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        app.schematic = Some(document);
+        app.multi_dogleg_schematic_wire_at(Point::new(15.24, 12.7), 0.5);
+        assert!(app.schematic_notice.text.contains("two 45-degree bends"));
+        let wire = &app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0];
+        assert_eq!(wire.points.len(), 4);
+        assert!(app.schematic.as_mut().expect("schematic").undo());
+        let wire = &app.schematic.as_ref().expect("schematic").root_sheet().expect("root").wires[0];
+        assert_eq!(wire.points.len(), 2);
+    }
+
+    #[test]
+    fn pin_functions_tab_edits_pin_fields_and_alternate_with_undo() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(&fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.open_symbol_properties_dialog();
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        let pin_number;
+        let original;
+        {
+            let dialog = app.symbol_properties_dialog.as_mut().expect("dialog");
+            dialog.tab = SymbolPropertiesTab::PinFunctions;
+            let row = &mut dialog.pins[0];
+            pin_number = row.number.clone();
+            original = (row.name.clone(), row.electrical_type, row.graphic_style.clone());
+            row.name = "A".to_string();
+            row.alternates = vec!["ALT".to_string()];
+            row.alternate = "ALT".to_string();
+            row.electrical_type = PinType::Input;
+            row.graphic_style = core::symbol::PinGraphic::Inverted;
+        }
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.symbol_properties_window(ctx));
+        let output = context.run(input(), |ctx| app.symbol_properties_window(ctx));
+        let texts = rendered_text(&output);
+        for label in
+            ["(base)", "Input", "Inverted", "Base Name", "Electrical Type", "Graphic Style"]
+        {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing pin functions label {label:?} in {texts:?}"
+            );
+        }
+        assert!(app.apply_symbol_properties_dialog());
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before + 1);
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let component = &document.data().components[0];
+            let symbol = crate::schematic::resolve_schematic_symbol(document.data(), component)
+                .expect("symbol");
+            let pin = symbol.pins.iter().find(|pin| pin.number == pin_number).expect("pin");
+            assert_eq!(pin.name, "A");
+            assert_eq!(pin.electrical_type, PinType::Input);
+            assert_eq!(pin.graphic, core::symbol::PinGraphic::Inverted);
+            assert!(
+                component.pins.iter().any(|pin| pin.number == pin_number && pin.alternate == "ALT")
+            );
+        }
+        assert!(app.schematic.as_mut().expect("schematic").undo());
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let component = &document.data().components[0];
+            let symbol = crate::schematic::resolve_schematic_symbol(document.data(), component)
+                .expect("symbol");
+            let pin = symbol.pins.iter().find(|pin| pin.number == pin_number).expect("pin");
+            let expected_name = if original.0.is_empty() { "~" } else { original.0.as_str() };
+            assert_eq!(pin.name, expected_name);
+            assert_eq!(pin.electrical_type, original.1);
+            assert_eq!(pin.graphic, original.2);
+            assert!(
+                !component
+                    .pins
+                    .iter()
+                    .any(|pin| pin.number == pin_number && !pin.alternate.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn simulation_model_dialog_stores_spice_fields_with_undo() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(&fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.open_symbol_properties_dialog();
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        let dialog = app.symbol_properties_dialog.take().expect("dialog");
+        app.open_simulation_model_dialog(dialog);
+        {
+            let model = app.simulation_model_dialog.as_mut().expect("model dialog");
+            model.device = "R".to_string();
+            model.model_type = "resistor".to_string();
+            model.params = "R=1k".to_string();
+        }
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.simulation_model_window(ctx));
+        let output = context.run(input(), |ctx| app.simulation_model_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Simulation Model",
+            "Device",
+            "Type",
+            "Pins",
+            "Parameters",
+            "Library",
+            "Model name",
+            "OK",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing simulation model label {label:?} in {texts:?}"
+            );
+        }
+        assert!(app.commit_simulation_model_dialog());
+        assert!(app.simulation_model_dialog.is_none());
+        {
+            let properties = app.symbol_properties_dialog.as_ref().expect("properties");
+            let value = |name: &str| {
+                properties.fields.iter().find(|row| row.name == name).map(|row| row.value.as_str())
+            };
+            assert_eq!(value("Sim.Device"), Some("R"));
+            assert_eq!(value("Sim.Type"), Some("resistor"));
+            assert_eq!(value("Sim.Params"), Some("R=1k"));
+            assert_eq!(value("Sim.Pins"), None);
+        }
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before);
+        assert!(app.apply_symbol_properties_dialog());
+        assert_eq!(app.schematic.as_ref().expect("schematic").undo_len(), undo_before + 1);
+        {
+            let document = app.schematic.as_ref().expect("schematic");
+            let component = &document.data().components[0];
+            assert!(
+                component
+                    .properties
+                    .iter()
+                    .any(|property| property.name == "Sim.Device" && property.value == "R")
+            );
+            assert!(
+                component
+                    .properties
+                    .iter()
+                    .any(|property| property.name == "Sim.Params" && property.value == "R=1k")
+            );
+        }
+        assert!(app.schematic.as_mut().expect("schematic").undo());
     }
 
     #[test]
@@ -30623,6 +32035,7 @@ mod tests {
             "Sheet file:",
             "Position X",
             "Size W",
+            "Add Pin",
             "OK",
             "Cancel",
         ] {
@@ -30631,6 +32044,21 @@ mod tests {
                 "missing sheet properties label {label:?} in {texts:?}"
             );
         }
+        let pin_count = app.sheet_properties_dialog.as_ref().expect("dialog").pins.len();
+        app.sheet_properties_dialog.as_mut().expect("dialog").add_pin();
+        let added = app
+            .sheet_properties_dialog
+            .as_ref()
+            .expect("dialog")
+            .pins
+            .last()
+            .cloned()
+            .expect("added pin");
+        assert_eq!(app.sheet_properties_dialog.as_ref().expect("dialog").pins.len(), pin_count + 1);
+        assert!(added.name.starts_with("PIN"), "{}", added.name);
+        assert_ne!(added.id, Uuid::nil());
+        app.sheet_properties_dialog.as_mut().expect("dialog").remove_pin(pin_count);
+        assert_eq!(app.sheet_properties_dialog.as_ref().expect("dialog").pins.len(), pin_count);
         app.confirm_sheet_properties();
         assert!(app.sheet_properties_dialog.is_none());
         assert_eq!(app.schematic_notice.text, "Updated sheet properties.");
@@ -31348,8 +32776,8 @@ mod tests {
             let dialog = app.symbol_properties_dialog.as_ref().expect("dialog");
             assert_eq!(dialog.pins.len(), 2);
             assert_eq!(dialog.pins[0].number, "1");
-            assert_eq!(dialog.pins[0].electrical_type, "Passive");
-            assert_eq!(dialog.pins[0].graphic_style, "Line");
+            assert_eq!(dialog.pins[0].electrical_type, PinType::Passive);
+            assert_eq!(dialog.pins[0].graphic_style, core::symbol::PinGraphic::Line);
             assert_eq!(dialog.unit_count, 1);
             assert_eq!(dialog.body_style_count, 1);
         }
@@ -31626,15 +33054,29 @@ mod tests {
             "Delete Symbol",
             "Save Library",
             "Close",
+            "Preview",
             "Fields",
             "Pins",
             "Graphics",
             "Add Pin",
             "Add Rectangle",
+            "Add Arc",
         ] {
             assert!(
                 texts.iter().any(|text| text == label),
                 "missing symbol editor label {label:?} in {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text == "Validation: no problems found."),
+            "missing validation summary in {texts:?}"
+        );
+        {
+            let state = app.symbol_editor.as_ref().expect("state");
+            assert!(
+                state.issues().is_empty(),
+                "complete fixture symbol should have no issues: {:?}",
+                state.issues()
             );
         }
         {
@@ -33083,5 +34525,38 @@ mod tests {
             image.pixels.iter().any(|pixel| pixel.b() as i32 > pixel.r() as i32 + 40),
             "visible B.Cu should still draw blue copper in the 3D view"
         );
+    }
+
+    #[test]
+    fn bom_columns_and_grouping_export_selected_fields() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let mut data = crate::document::load_schematic(fixture).expect("fixture loads").data;
+        let template = data.components[0].clone();
+        let mut second = template.clone();
+        second.id = Uuid::new_v5(&template.id, b"bom-second");
+        second.reference_designator = "R2".to_string();
+        for property in &mut second.properties {
+            if property.name == "Reference" {
+                property.value = "R2".to_string();
+            }
+        }
+        data.components.push(second);
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.bom_columns = ["Reference".to_string(), "Value".to_string()].into_iter().collect();
+        app.bom_group_identical = true;
+        let directory = std::env::temp_dir().join(format!("kaicad-bom-options-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("bom.csv");
+        app.export_schematic_bom(&path);
+        let csv = std::fs::read_to_string(&path).expect("BOM file");
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "Reference,Value");
+        assert_eq!(lines.len(), 2, "rows should be grouped in {csv}");
+        assert!(lines[1].contains("R1, R2"), "grouped references in {csv}");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

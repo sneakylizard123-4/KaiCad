@@ -893,16 +893,31 @@ fn write_symbol_pin(output: &mut String, pin: &core::Pin) {
         core::symbol::PinGraphic::NonLogic => "non_logic",
         core::symbol::PinGraphic::Unsupported(_) => "line",
     };
+    let mut alternates = String::new();
+    for alternate in &pin.alternates {
+        let name = alternate.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            alternates,
+            " (alternate {} {} {})",
+            quote(name),
+            pin_type_keyword(alternate.electrical_type),
+            graphic
+        );
+    }
     let _ = writeln!(
         output,
-        "    (pin {electrical} {graphic} (at {} {} {}) (length {}){} (name {}) (number {}))",
+        "    (pin {electrical} {graphic} (at {} {} {}) (length {}){} (name {}) (number {}){})",
         number(pin.position.x),
         number(pin.position.y),
         number(pin.position.angle),
         number(pin.length),
         if pin.visible { "" } else { " hide" },
         quote(&pin.name),
-        quote(&pin.number)
+        quote(&pin.number),
+        alternates
     );
 }
 

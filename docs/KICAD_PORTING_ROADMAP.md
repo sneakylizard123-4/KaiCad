@@ -153,7 +153,7 @@ Scope:
   junctions, no-connects, labels, net chains, directive labels, rule areas,
   text, text boxes, tables, images, shapes, arcs, Beziers and groups.
 - Complete the editing tools: selection modes, drag and connected drag,
-  collision handling, T-interior reshaping, multi-bend routing, arrays,
+  collision handling, arrays,
   align/distribute, lock/override, clipboard, attributes and bulk edit dialogs.
 - Complete hierarchy and sheet workflows: reuse, instances, pages, sheet pins,
   annotation, title blocks and navigation.
@@ -161,10 +161,18 @@ Scope:
   the editable pin-conflict matrix, exclusions, severity settings and marker
   navigation.
 - Build the Symbol Editor and full symbol library manager: create/edit
-  symbols, pins, units, body styles, fields, derived symbols, validation,
-  rescue/remap, library tables and library synchronization.
+  symbols, pins, units, body styles, fields, derived symbols, rescue/remap,
+  library tables, library browser and library synchronization.
 - Complete schematic outputs that feed the board workflow: netlist, BOM data
   and schematic-to-board transfer. Plot and print exports belong to Phase 6.
+
+**UI-41 status:** sheet-pin add/remove, modal U/V/F dialogs, BOM column
+selection/grouping, editable pin-conflict overrides, net-class precedence and
+schematic-to-PCB net-class membership transfer, PostScript/HPGL and all-sheet
+bundle plotting, user global symbol-library table editing, and Symbol Editor
+unit/body-style and polyline/arc/stroke/fill editing are implemented. Derived
+symbols, installed system table editing, track/clearance transfer, Print and
+full library synchronization remain open.
 
 Gate:
 

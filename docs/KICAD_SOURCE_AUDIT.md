@@ -35,8 +35,8 @@ KaiCad?** It is a source-inventory companion to the
 | KiCad area | Source snapshot (`d38a98fc41`) | KaiCad status | Largest unported areas |
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic/board opening, dirty prompts, native file dialogs, launcher title/status fields, launcher hotkeys and project symbol library editor, schematic autosave/backup, per-project display settings, template selector/copy, parts-only EAGLE schematic import, `.kicad_jobset` editor with `.kicad_prl` open-jobset persistence, git-backed `.history` snapshots/tags/restore (shells out to `git`) | Jobset runner/CLI, other third-party importers, update manager, PCM, general project settings, project archiver/downgrade, diff/merge and version-control UI |
-| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, lasso selection, class-assignment inspector, SVG/PDF plot, schematic compare, menus/panels | Full library manager/editor, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and KiCad 11 ellipses, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
-| Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Partial** for `.kicad_sym` editing (UI-39); no preview canvas or validation | Preview canvas, graphical body/unit editing and validation, library manager/browser/sync, rescue/remap, database and remote libraries |
+| Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with editable pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, lasso selection, class-assignment inspector, net-class precedence and schematic-to-PCB net-class transfer, SVG/PDF/PostScript/HPGL and all-sheet bundle plot, schematic compare, menus/panels | Full library manager/editor, derived symbols, schematic-to-PCB track/clearance rule transfer, class-driven colors/DRC, complete rule-area semantics, remaining graphic tools and KiCad 11 ellipses, remaining ERC providers, simulation, Print, output/import workflows, variants/design blocks |
+| Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Partial** for `.kicad_sym` editing (UI-39/UI-40/UI-41): dialog editor with preview canvas, validation list, pin/graphic unit and body style, polyline/arc geometry, stroke width and fill, plus user global symbol-library table editing | Derived symbols, installed system-table editing, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
 | CvPcb footprint assignment | `cvpcb/` (20 cpp) | **Partial:** in-editor Footprint Chooser from the Symbol Properties General tab backed by project/user/installed KiCad footprint tables (search, pin-count and `ki_fp_filters` filters, metadata/multi-layer preview, atomic field assignment) | Standalone CvPcb application, batch Assign Footprints workflow, auto-association/equ files and footprint library editor |
@@ -109,7 +109,7 @@ The rest of this document lists what is still absent.
 
 ### 1.1 Capture, editing and item types
 
-KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, directive labels and rule areas with class resolution, geometry-derived connectivity, Net Navigator and an interactive ERC window with KiCad-keyed rule IDs, pin-conflict matrix, severity overrides and persistent exclusions, but still lacks many KiCad item types and commands (KiCad 11 ellipses, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining ERC providers/conflict-matrix editing, full output workflows). Source evidence includes `sch_edit_frame.cpp`,
+KaiCad's schematic editor has active-sheet editing, hierarchy files, project-library placement, right-click context menus, field style controls, find/replace, Symbol Fields Table, directive labels and rule areas with class resolution, geometry-derived connectivity, Net Navigator and an interactive ERC window with KiCad-keyed rule IDs, editable pin-conflict matrix, severity overrides and persistent exclusions, plus net-class precedence and schematic-to-PCB net-class membership transfer, but still lacks many KiCad item types and commands (KiCad 11 ellipses, schematic-to-PCB track/clearance rule transfer, class-driven colors/DRC, complete rule-area semantics, remaining ERC providers, Print and remaining output workflows). Source evidence includes `sch_edit_frame.cpp`,
 `sch_screen.cpp`, `sch_symbol.cpp`, `sch_sheet.cpp`, `sch_sheet_pin.cpp`,
 `sch_label.cpp`, `sch_field.cpp`, `sch_shape.cpp`, `sch_text.cpp`,
 `sch_textbox.cpp`, `sch_table.cpp`, `sch_tablecell.cpp`, `sch_bitmap.cpp`,
@@ -131,8 +131,8 @@ Unported workflows include:
   Properties General-tab Footprint row also opens an in-editor Footprint
   Chooser backed by project/user/installed KiCad footprint tables (see the
   CvPcb row above). Unported:
-  global/system library discovery, library manager UI, symbol sync/update/
-  change/rescue/remap, validation and the standalone batch footprint-association
+  installed system table editing, a full library manager/browser, symbol
+  change/rescue/remap and the standalone batch footprint-association
   workflows
   (`picksymbol.cpp`, `symbol_chooser_frame.cpp`,
   `symbol_library_manager.cpp`, `symbol_checker.cpp`, `project_rescue.cpp`,
@@ -172,8 +172,11 @@ Unported workflows include:
   cross-sheet labels with Find Next/Previous; Page Settings edits paper size
   and title-block title/date/revision/company; sheet lines, polylines,
   rectangles, circles, arcs, text, text boxes, tables, Bezier curves and PNG
-  images exist, and explicit child-sheet page numbers edit and persist. Unported:
-  pin-function assignment editing, the Simulation Model action, KiCad 11 ellipses,
+  images exist, and explicit child-sheet page numbers edit and persist. Pin
+  Functions rows edit base name, alternate assignment, electrical type and
+  graphic style, and the Simulation Model dialog edits hidden `Sim.*` SPICE
+  fields; both commit with the Symbol Properties dialog in one undo step.
+  Unported: KiCad 11 ellipses,
   lock/override, general wire/label/shape property dialogs, general
   text/graphics bulk editing, field autoplacement, multi-object property
   editing and per-symbol field selection (`sch_find_replace_tool.cpp`,
@@ -188,12 +191,13 @@ Unported workflows include:
   attached wire ends and markers, selected wire vertices drag with live preview
   and move attached endpoints, markers and junctions on commit, wire start/end
   points edit in Properties, Split Wire Here creates two same-style pieces,
-  45° Dogleg Here adds a 45-degree plus orthogonal elbow, and automatic
-  junctions normalize after edits, and whole wire segments drag with live
-  preview while moving attached wire ends and markers. New automatic and manual
-  junctions split crossed wires into same-style pieces, like KiCad's
-  `BreakSegments`. Unported: multi-bend dogleg routing, drag-net collision
-  handling, full KiCad net-name priority and sheet-pin/global-label
+  45° Dogleg Here adds a 45-degree plus orthogonal elbow, Multi-Bend Dogleg
+  Here adds a symmetric two-bend 45-degree route, moving a wire vertex or
+  segment reshapes T connections by breaking the through-wire at the old
+  point, and automatic junctions normalize after edits; whole wire segments
+  drag with live preview while moving attached wire ends and markers. New
+  automatic and manual junctions split crossed wires into same-style pieces,
+  like KiCad's `BreakSegments`. Unported: drag-net collision handling, full KiCad net-name priority and sheet-pin/global-label
   connectivity beyond the modeled subset.
 - **Reusable design:** schematic design blocks (`sch_design_block_utils.cpp`),
   design variants, library-table configuration/import, and Managed Design
@@ -279,7 +283,7 @@ KaiCad parses `.kicad_sym` into `core::SymbolLibrary`, loads project
 and exposes a dialog-based Symbol Editor (UI-39) that lists project libraries,
 creates, renames and deletes symbols, edits fields, pins, simple graphics and
 embedded files, and saves with source preservation and a backup. There is no
-preview canvas, unit/body-style editing, derived-symbol authoring, library
+unit/body-style editing, derived-symbol authoring, library
 manager/browser or synchronization workflow. Unported
 upstream: `eeschema/symbol_editor/` (18 files covering edit frame, tabs,
 settings, undo, import/export, plotter, library manager, menubar/toolbars),

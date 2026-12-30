@@ -248,6 +248,20 @@ pub(crate) struct SymbolPropertiesDialogEdits {
     pub pin_numbers_visible: Option<bool>,
     pub pin_names_visible: Option<bool>,
     pub embedded_files: Option<Vec<core::symbol::SymbolEmbeddedFile>>,
+    pub pins: Vec<SymbolPropertiesPinEdit>,
+}
+
+/// One editable row of the Pin Functions tab.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SymbolPropertiesPinEdit {
+    /// Index of the pin in the resolved library symbol.
+    pub pin_index: usize,
+    /// Base pin name; empty becomes `~`.
+    pub name: String,
+    pub electrical_type: core::PinType,
+    pub graphic: core::symbol::PinGraphic,
+    /// Chosen alternate pin-function name; empty selects the base function.
+    pub alternate: String,
 }
 
 /// Active pointer tool in the schematic canvas.
@@ -3056,6 +3070,7 @@ impl SchematicDocument {
         };
         let delta = Point::new(target.x - old.x, target.y - old.y);
         let sheet = &mut candidate.sheets[root];
+        break_wires_at_point(sheet, old);
         translate_wire_attachments(sheet, id, &[old], delta)?;
         normalize_auto_junctions(sheet, &[]);
         self.commit_candidate(candidate);
@@ -3106,6 +3121,8 @@ impl SchematicDocument {
             [start, end]
         };
         let sheet = &mut candidate.sheets[root];
+        break_wires_at_point(sheet, old_start);
+        break_wires_at_point(sheet, old_end);
         translate_wire_attachments(sheet, id, &[old_start, old_end], delta)?;
         normalize_auto_junctions(sheet, &[]);
         self.commit_candidate(candidate);
@@ -3244,6 +3261,62 @@ impl SchematicDocument {
         };
         let mut points = wire.points.clone();
         points.insert(segment_index + 1, elbow);
+        if points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-9) {
+            return Ok(false);
+        }
+        let sheet = &mut candidate.sheets[root];
+        sheet.wires[wire_index].points = points;
+        normalize_auto_junctions(sheet, &[]);
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Insert a symmetric two-bend 45-degree elbow in the selected wire segment.
+    ///
+    /// The nearest segment must lie within `tolerance` millimetres and must
+    /// not already be horizontal, vertical or exactly 45 degrees. Both
+    /// endpoints stay fixed. The shorter axis splits in half, so the route has
+    /// two equal 45-degree bends with a straight middle leg. Automatic
+    /// junctions normalize after the edit. A no-op returns `false`.
+    pub fn dogleg_selected_wire_multi(
+        &mut self,
+        point: Point,
+        tolerance: f64,
+    ) -> Result<bool, SchematicEditError> {
+        if !point.x.is_finite() || !point.y.is_finite() || !tolerance.is_finite() || tolerance < 0.0
+        {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        let Some(SchematicSelection::Wire(id)) = self.selection() else {
+            return Err(SchematicEditError::NoSelection);
+        };
+        let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
+        let mut candidate = self.data.clone();
+        let (wire_index, wire) = {
+            let sheet = &candidate.sheets[root];
+            let Some(index) = sheet.wires.iter().position(|wire| wire.id == id) else {
+                return Err(SchematicEditError::MissingWire);
+            };
+            (index, sheet.wires[index].clone())
+        };
+        if wire.points.len() < 2 {
+            return Err(SchematicEditError::MissingWire);
+        }
+        let Some((segment_index, _, distance)) = nearest_segment_projection(&wire.points, point)
+        else {
+            return Err(SchematicEditError::MissingWire);
+        };
+        if distance > tolerance + 1e-9 {
+            return Ok(false);
+        }
+        let start = wire.points[segment_index];
+        let end = wire.points[segment_index + 1];
+        let Some((first_bend, second_bend)) = multi_dogleg_bends(start, end) else {
+            return Ok(false);
+        };
+        let mut points = wire.points.clone();
+        points.insert(segment_index + 1, first_bend);
+        points.insert(segment_index + 2, second_bend);
         if points.windows(2).any(|segment| segment[0].distance_to(&segment[1]) <= 1e-9) {
             return Ok(false);
         }
@@ -7589,9 +7662,46 @@ impl SchematicDocument {
                 updated.embedded_files = files.clone();
                 symbol_changed = true;
             }
+            let mut alternates: Vec<(String, String)> = Vec::new();
+            for edit in &edits.pins {
+                let Some(pin) = updated.pins.get_mut(edit.pin_index) else {
+                    continue;
+                };
+                let trimmed = edit.name.trim();
+                let name = if trimmed.is_empty() { "~" } else { trimmed };
+                if pin.name != name {
+                    pin.name = name.to_string();
+                    symbol_changed = true;
+                }
+                if pin.electrical_type != edit.electrical_type {
+                    pin.electrical_type = edit.electrical_type;
+                    symbol_changed = true;
+                }
+                if pin.graphic != edit.graphic {
+                    pin.graphic = edit.graphic.clone();
+                    symbol_changed = true;
+                }
+                alternates.push((pin.number.clone(), edit.alternate.trim().to_string()));
+            }
             if symbol_changed {
                 kicad_parser::set_embedded_symbol(&mut candidate, &updated);
                 changed = true;
+            }
+            for (number, alternate) in alternates {
+                let component = &mut candidate.components[index];
+                if let Some(placed) = component.pins.iter_mut().find(|pin| pin.number == number) {
+                    if placed.alternate != alternate {
+                        placed.alternate = alternate;
+                        changed = true;
+                    }
+                } else if !alternate.is_empty() {
+                    component.pins.push(core::component::ComponentPin {
+                        number,
+                        uuid: None,
+                        alternate,
+                    });
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -8728,6 +8838,27 @@ fn dogleg_elbow(start: Point, end: Point) -> Option<Point> {
         Point::new(end.x, start.y + dy.signum() * ax)
     };
     Some(elbow)
+}
+
+/// Two symmetric 45-degree bends that replace one non-octilinear segment.
+///
+/// The shorter axis splits in half, so both bends are 45 degrees and the
+/// middle segment follows the longer axis. Horizontal, vertical and exact
+/// 45-degree segments return `None`.
+fn multi_dogleg_bends(start: Point, end: Point) -> Option<(Point, Point)> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let ax = dx.abs();
+    let ay = dy.abs();
+    if ax <= 1e-9 || ay <= 1e-9 || (ax - ay).abs() <= 1e-9 {
+        return None;
+    }
+    let leg = ax.min(ay) / 2.0;
+    let sx = dx.signum();
+    let sy = dy.signum();
+    let first = Point::new(start.x + sx * leg, start.y + sy * leg);
+    let second = Point::new(end.x - sx * leg, end.y - sy * leg);
+    Some((first, second))
 }
 
 fn nearest_point_on_polyline(points: &[Point], target: Point) -> Option<(f64, Point)> {
@@ -10907,6 +11038,83 @@ mod tests {
             !horizontal
                 .dogleg_selected_wire(Point::new(15.24, 10.16), 0.5)
                 .expect("orthogonal no-op")
+        );
+    }
+
+    #[test]
+    fn multi_bend_dogleg_inserts_two_symmetric_45_degree_bends() {
+        let mut document = SchematicDocument::empty();
+        let start = Point::new(10.16, 10.16);
+        let end = Point::new(20.32, 15.24);
+        document.wire_click(start, true).expect("start");
+        document.wire_click(end, true).expect("end");
+        document.finish_wire().expect("finish");
+        let wire_id = document.root_sheet().expect("root").wires[0].id;
+        assert_eq!(
+            document.select_at(Point::new(15.24, 12.7), 0.01),
+            Some(SchematicSelection::Wire(wire_id))
+        );
+        let undo_len = document.undo_len();
+        assert!(!document.dogleg_selected_wire_multi(Point::new(45.72, 35.56), 0.5).expect("far"));
+        assert!(document.dogleg_selected_wire_multi(Point::new(15.24, 12.7), 0.5).expect("route"));
+        let points = &document.root_sheet().expect("root").wires[0].points;
+        assert_eq!(points.len(), 4);
+        assert_eq!(points[0], start);
+        assert_eq!(points[3], end);
+        assert_eq!(points[1], Point::new(12.7, 12.7));
+        assert_eq!(points[2], Point::new(17.78, 12.7));
+        assert_eq!(document.undo_len(), undo_len + 1);
+        assert!(document.undo());
+        assert_eq!(document.root_sheet().expect("root").wires[0].points, vec![start, end]);
+
+        let mut horizontal = SchematicDocument::empty();
+        horizontal.wire_click(Point::new(10.16, 10.16), true).expect("h start");
+        horizontal.wire_click(Point::new(20.32, 10.16), true).expect("h end");
+        horizontal.finish_wire().expect("h finish");
+        horizontal.select_at(Point::new(15.24, 10.16), 0.01);
+        assert!(
+            !horizontal
+                .dogleg_selected_wire_multi(Point::new(15.24, 10.16), 0.5)
+                .expect("orthogonal no-op")
+        );
+    }
+
+    #[test]
+    fn moving_a_t_vertex_reshapes_the_through_wire_interior() {
+        let mut document = SchematicDocument::empty();
+        document.wire_click(Point::new(0.0, 0.0), false).expect("through start");
+        document.wire_click(Point::new(20.0, 0.0), false).expect("through end");
+        document.finish_wire().expect("through finish");
+        document.wire_click(Point::new(10.0, 0.0), false).expect("stem start");
+        document.wire_click(Point::new(10.0, 10.0), false).expect("stem end");
+        document.finish_wire().expect("stem finish");
+        assert_eq!(
+            document.select_at(Point::new(10.0, 5.0), 0.01),
+            Some(SchematicSelection::Wire(document.root_sheet().expect("root").wires[1].id))
+        );
+        let target = Point::new(12.0, 2.0);
+        assert!(document.move_selected_wire_vertex(Point::new(10.0, 0.0), target).expect("move"));
+        let sheet = document.root_sheet().expect("root");
+        let wires_at = sheet
+            .wires
+            .iter()
+            .filter(|wire| {
+                wire.points.first().is_some_and(|point| point.distance_to(&target) <= 1e-6)
+                    || wire.points.last().is_some_and(|point| point.distance_to(&target) <= 1e-6)
+            })
+            .count();
+        assert_eq!(wires_at, 3, "three wire ends meet at the moved T point");
+        assert_eq!(sheet.wires.len(), 3, "the through wire breaks at the T point");
+        assert!(
+            sheet.junctions.iter().any(|junction| junction.position.distance_to(&target) <= 1e-6),
+            "a junction marks the reshaped T point"
+        );
+        assert!(
+            !sheet
+                .junctions
+                .iter()
+                .any(|junction| { junction.position.distance_to(&Point::new(10.0, 0.0)) <= 1e-6 }),
+            "the stale junction is removed"
         );
     }
 

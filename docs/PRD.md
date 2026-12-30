@@ -198,7 +198,12 @@ chooser) and field visibility/style/position controls, selects schematic color
 themes (KiCad Default/Classic, read-only installed KiCad themes and editable
 KaiCad themes persisted per project), and places wires, junctions,
 no-connects, local/global/hierarchical labels, directive labels, rule areas,
-library symbols and power symbols through shared undo/redo; directive/rule-area
+library symbols and power symbols through shared undo/redo; modal `U`/`V`/`F`
+field dialogs, BOM column selection/grouping, editable pin-conflict overrides,
+net-class precedence and schematic-to-PCB net-class membership transfer,
+PostScript/HPGL and all-sheet bundle plotting, a user global symbol-library
+table, and Symbol Editor unit/body-style, polyline/arc and stroke/fill editing
+round out the workflow; directive/rule-area
 class assignments resolve into net and component classes for ERC. Continuous wire chains commit as one edit, Backspace
 removes preview vertices, Shift bypasses the grid for wire entry and dragging,
 and the No-Connect tool toggles markers. The schematic menu bar exposes
@@ -207,15 +212,17 @@ Schematic Hierarchy pane (Ctrl+H, active-sheet editing, Back/Up/Forward, child
 creation and sheet-pin sync), Net Navigator, Symbol Fields Table, Electrical
 Rules Checker window/markers and automatic Selection Filter cover editing,
 bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
-context menus expose common actions, including wire split and 45-degree dogleg.
-Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit, and connected drag previews attached wires and labels live. Field text drags directly on the canvas with grid snap, live preview and undo.
+context menus expose common actions, including wire split and single-bend or two-bend 45-degree dogleg.
+Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit, T connections reshape when their shared point moves, and connected drag previews attached wires and labels live. Field text drags directly on the canvas with grid snap, live preview and undo. Symbol Properties edits Pin Functions rows and opens a Simulation Model dialog for `Sim.*` SPICE fields. The Symbol Editor shows a preview canvas and validation list.
 Standalone Assign Footprints/CvPcb-style batch footprint assignment, theme
-import/export and non-schematic theme colors, full library
-management/editing, pin selection, the Simulation Model action, T-interior connection handling, explicit class precedence/override
-editing and schematic-to-PCB rule transfer, remaining graphic tools and
-text boxes/tables/images, remaining rule-area semantics and pin-conflict ERC
-configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
-Simulator, Message), cross-probing, manufacturing outputs and full KiCad
+import/export and non-schematic theme colors, derived symbols and installed
+system symbol-library table editing, pin selection, a SPICE simulation engine,
+drag-net collision handling, schematic-to-PCB track/clearance rule transfer,
+class-driven colors/DRC, remaining graphic tools and
+text boxes/tables/images, remaining rule-area semantics, remaining ERC
+providers, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
+Simulator, Message), back annotation, cross-probing, unified project loading,
+manufacturing outputs and full KiCad
 project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper
 arcs, graphics, standard pad shapes and project DRC rules, reads and writes

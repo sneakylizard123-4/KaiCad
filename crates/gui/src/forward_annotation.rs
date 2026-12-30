@@ -19,7 +19,7 @@
 //! New footprint and net ids are derived deterministically from the schematic
 //! ids, so a second run does not duplicate footprints or nets.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use core::component::Component;
 use core::project::SchematicData;
@@ -107,6 +107,72 @@ pub fn update_pcb_from_schematic(
 ) -> ForwardAnnotationReport {
     let netlist = schematic::derive_netlist(data);
     apply_netlist_to_board(&netlist, data, design, resolve_footprint)
+}
+
+/// Transfer schematic net-class assignments to the board.
+///
+/// Each derived net that has at least one schematic net class is moved into
+/// its highest-precedence matching board net class. `precedence` lists class
+/// names in order; names not listed follow in sorted order. A missing board
+/// class is created without limits. Nets with no schematic class keep their
+/// existing board membership. Returns the number of board nets whose class
+/// membership changed.
+pub fn apply_schematic_net_classes(
+    data: &SchematicData,
+    design: &mut PcbDesign,
+    precedence: &[String],
+) -> usize {
+    let connectivity = schematic::derive_connectivity(data);
+    let assignments = schematic::derive_class_assignments(data);
+    let mut chosen: BTreeMap<String, String> = BTreeMap::new();
+    for net in &connectivity.nets {
+        let classes = assignments.for_net(net.id);
+        if classes.is_empty() {
+            continue;
+        }
+        let mut ordered: Vec<&String> = classes.iter().collect();
+        ordered.sort_by_key(|class| {
+            precedence.iter().position(|name| name == *class).unwrap_or(usize::MAX)
+        });
+        if let Some(class) = ordered.first() {
+            let class = class.trim();
+            if !class.is_empty() && !class.chars().any(char::is_control) {
+                chosen.insert(net.name.clone(), class.to_string());
+            }
+        }
+    }
+    let mut changed = 0usize;
+    for (net_name, class_name) in chosen {
+        let Some(board_net) = design.nets.iter().find(|net| net.name == net_name) else {
+            continue;
+        };
+        let net_name = board_net.name.clone();
+        let mut membership_changed = false;
+        for class in &mut design.net_classes {
+            if class.name != class_name && class.members.iter().any(|name| name == &net_name) {
+                class.members.retain(|name| name != &net_name);
+                membership_changed = true;
+            }
+        }
+        if let Some(class) = design.net_classes.iter_mut().find(|class| class.name == class_name) {
+            if !class.members.iter().any(|name| name == &net_name) {
+                class.members.push(net_name.clone());
+                class.members.sort();
+                membership_changed = true;
+            }
+        } else {
+            design.net_classes.push(pcb::constraints::NetClass {
+                name: class_name,
+                members: vec![net_name.clone()],
+                ..Default::default()
+            });
+            membership_changed = true;
+        }
+        if membership_changed {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// Update `design` from an already derived netlist and its schematic data.
@@ -360,6 +426,7 @@ fn new_footprint_position(index: usize) -> core::Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::Point;
     use core::component::ComponentProperty;
     use core::symbol::Pin;
 
@@ -618,6 +685,77 @@ mod tests {
         assert_eq!(report.created_footprints, 0);
         assert_eq!(report.pad_nets_changed, 0);
         assert_eq!(design, before);
+    }
+
+    #[test]
+    fn transfers_schematic_net_classes_with_precedence() {
+        use core::sheet::{
+            DirectiveField, DirectiveLabel, Label, LabelPosition, LabelType, Sheet, Wire,
+        };
+        let components = vec![component("R1", "Resistor_SMD:R_0402", "10k")];
+        let mut data = schematic_data(components);
+        data.sheets = vec![Sheet {
+            id: Uuid::new_v4(),
+            name: "Root".to_string(),
+            wires: vec![Wire {
+                id: Uuid::new_v4(),
+                points: vec![Point::new(0.0, 0.0), Point::new(10.16, 0.0)],
+                ..Wire::default()
+            }],
+            labels: vec![Label {
+                id: Uuid::new_v4(),
+                name: "SIG".to_string(),
+                label_type: LabelType::Global,
+                position: LabelPosition { x: 10.16, y: 0.0, rotation: 0.0 },
+                ..Label::default()
+            }],
+            directive_labels: vec![
+                DirectiveLabel {
+                    id: Uuid::new_v4(),
+                    position: Point::new(2.54, 0.0),
+                    fields: vec![DirectiveField {
+                        name: "Net Class".to_string(),
+                        value: "Power".to_string(),
+                        ..DirectiveField::default()
+                    }],
+                    ..DirectiveLabel::default()
+                },
+                DirectiveLabel {
+                    id: Uuid::new_v4(),
+                    position: Point::new(5.08, 0.0),
+                    fields: vec![DirectiveField {
+                        name: "Net Class".to_string(),
+                        value: "Fast".to_string(),
+                        ..DirectiveField::default()
+                    }],
+                    ..DirectiveLabel::default()
+                },
+            ],
+            ..Sheet::default()
+        }];
+        let mut design = PcbDesign::default();
+        design.nets.push(PcbNet { id: Uuid::new_v4(), name: "SIG".to_string() });
+        design.net_classes.push(pcb::constraints::NetClass {
+            name: "Power".to_string(),
+            members: Vec::new(),
+            clearance: Some(0.5),
+            ..Default::default()
+        });
+
+        let changed = apply_schematic_net_classes(&data, &mut design, &["Fast".to_string()]);
+        assert_eq!(changed, 1);
+        let fast = design.net_classes.iter().find(|class| class.name == "Fast").expect("Fast");
+        assert_eq!(fast.members, vec!["SIG".to_string()]);
+        let power = design.net_classes.iter().find(|class| class.name == "Power").expect("Power");
+        assert!(power.members.is_empty());
+        assert_eq!(power.clearance, Some(0.5));
+
+        let changed = apply_schematic_net_classes(&data, &mut design, &["Power".to_string()]);
+        assert_eq!(changed, 1);
+        let fast = design.net_classes.iter().find(|class| class.name == "Fast").expect("Fast");
+        assert!(fast.members.is_empty());
+        let power = design.net_classes.iter().find(|class| class.name == "Power").expect("Power");
+        assert_eq!(power.members, vec!["SIG".to_string()]);
     }
 
     #[test]

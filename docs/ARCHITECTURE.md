@@ -25,9 +25,11 @@
 > arcs/text and pin decorations, body/pin-aware selection, component pointer
 > drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint/custom-field editing
 > with per-field Show checkboxes and the KiCad-style E Symbol Properties dialog
-> (General, Pin Functions and Embedded Files tabs), the library Symbol Editor,
-> embedded-file management, direct field-text dragging and live connected-drag
-> preview, source-aligned
+> (General, Pin Functions and Embedded Files tabs), editable Pin Functions and
+> Simulation Model dialogs, the library Symbol Editor with preview and
+> validation, embedded-file management, direct field-text dragging and live
+> connected-drag preview, multi-bend dogleg and T-interior wire reshaping,
+> source-aligned
 > KiCad schematic menus with Properties/Search/Schematic Hierarchy/Net Navigator/
 > automatic Selection Filter panes, connected drag with automatic junction
 > normalization, editable wire endpoints, wire vertex and whole-segment drag with live preview,
@@ -36,7 +38,7 @@
 > sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
 > persisted severities and exclusions, label orientation editing, find/replace,
 > Symbol Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 702 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 819 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -144,8 +146,8 @@ inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
 schematic editor with parsed symbol graphics and hit testing, project-library
 symbol/power placement, recursive child-sheet editing, component transforms and
 deletion, field editing with Show checkboxes, the KiCad-style E Symbol Properties
-dialog (General, Pin Functions and Embedded Files tabs) with Show Name/Italic/Bold style flags, custom-field renaming and embedded files, the library Symbol Editor window, direct field-text dragging and live connected-drag preview, editable label text and
-orientation, child-sheet properties and sheet pin editing/rename/delete/sibling reorder, Symbol Fields Table, SVG/PDF File → Plot, Compare Schematic with File and Local History,
+dialog (General, Pin Functions and Embedded Files tabs) with Show Name/Italic/Bold style flags, custom-field renaming and embedded files, the library Symbol Editor window with preview canvas and validation list, editable Pin Functions rows and the Simulation Model dialog for `Sim.*` SPICE fields, direct field-text dragging and live connected-drag preview, editable label text and
+orientation, child-sheet properties and sheet pin editing/rename/delete/add/remove/sibling reorder, Symbol Fields Table, modal U/V/F field dialogs, BOM column selection and grouping, SVG/PDF/PostScript/HPGL File → Plot with all-sheet bundle plotting, user global symbol-library table editing, Compare Schematic with File and Local History,
 find/replace, right-click context menus,
 geometry-derived connectivity with Net Navigator and ERC markers with
 persisted rule severities and exclusions, the eight KiCad schematic menus and
@@ -159,10 +161,11 @@ net/component class resolution and `undefined_netclass` ERC, and reused
 child-sheet instances with deterministic cloned object ids, plus Tools → Update
 PCB from Schematic... (`F8`), which transfers footprints, values, nets and pad
 nets from the derived netlist to the project board by reference designator.
-Footprint/pad editing, explicit class precedence/override editing and
-schematic-to-PCB rule transfer, complete rule-area semantics, remaining graphic
-tool dialogs and text boxes/tables/images, pin selection, a full symbol library
-manager/editor, back annotation and cross-probing remain unimplemented.
+Footprint/pad editing, schematic-to-PCB track/clearance rule transfer,
+class-driven colors/DRC, complete rule-area semantics, remaining graphic
+tool dialogs and text boxes/tables/images, pin selection, derived symbols and
+a full symbol library manager/editor, back annotation and cross-probing remain
+unimplemented.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -738,7 +741,7 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   `common/eda_base_frame.cpp`. Entries map to shared `schematic_ui` actions,
   menu-only commands, session-local Open Recent and panel toggles with explicit
   support flags so unsupported commands render disabled.
-- `schematic_plot` — renders the current schematic sheet to a vector scene and writes SVG or PDF (frame, title block, child sheets, components, sheet graphics, labels, buses, wires, junctions and no-connects; SVG embeds PNG images and PDF uses a placeholder box).
+- `schematic_plot` — renders any loaded schematic sheet to a vector scene and writes SVG, PDF, PostScript or HPGL, or plots all loaded sheets as a bundle into a folder (frame, title block, child sheets, components, sheet graphics, labels, buses, wires, junctions and no-connects; SVG embeds PNG images, PDF/PostScript use a placeholder box, and HPGL omits text styling).
 - `schematic_compare` — compares two `SchematicData` values by symbol reference, changed fields and object counts for the Compare Schematic window.
 - `local_history` — lists Git snapshots for the project and reads a snapshot file with `git show` for Compare Schematic with Local History.
 - `footprint_catalog` — resolves project, user global and installed KiCad
@@ -774,8 +777,9 @@ Shift bypasses snapping. Dragging the selected schematic object moves it with
 1.27 mm grid snap (Shift bypasses), live preview, Esc cancel and one undoable
 commit; a selected wire vertex or whole wire segment drags with live preview,
 attached wires, labels, junctions and markers preview live during connected
-drag, field text drags directly with grid snap, and the wire context menu
-splits it or adds a 45-degree dogleg. Dragging elsewhere pans. Double-click in another placement tool returns to
+drag, T connections reshape when their shared point moves, field text drags
+directly with grid snap, and the wire context menu splits it or adds a
+single-bend or two-bend 45-degree dogleg. Dragging elsewhere pans. Double-click in another placement tool returns to
 Select. `Delete` removes a selected component or active-sheet wire, junction,
 no-connect or label. In the schematic, arrow keys nudge the selection by one
 1.27 mm grid step, `R`/`Shift+R` rotate a selected component and `X`/`Y` mirror
@@ -793,12 +797,19 @@ labels/rule areas with class assignments, connected pointer/`G` drag that keeps
 attached wire ends and markers, Properties wire start/end editing, wire vertex
 drag with split and 45-degree dogleg context actions, and automatic junction
 normalization, whole-segment drag with live preview and junction maintenance,
-live connected-drag preview, direct field dragging, embedded files, and the
-library Symbol Editor (UI-39).
-Footprint/pad/via placement and T-interior connection handling, explicit class precedence/override editing and
-schematic-to-PCB rule transfer, complete rule-area semantics, full graphic tool
-dialogs, a full library manager/editor, general
-preferences, back annotation and cross-probing remain unimplemented. Forward
+live connected-drag preview, direct field dragging, embedded files, the
+library Symbol Editor with preview and validation, editable Pin Functions and
+Simulation Model dialogs, multi-bend dogleg routing and T-interior reshaping
+(UI-39/UI-40), plus sheet-pin add/remove, modal U/V/F field dialogs, BOM
+columns/grouping, editable pin-conflict overrides, net-class precedence and
+schematic-to-PCB net-class membership transfer, PostScript/HPGL and all-sheet
+bundle plotting, user global symbol-library table editing, and Symbol Editor
+unit/body-style and polyline/arc/style editing (UI-41).
+Footprint/pad/via placement, drag-net collision handling, schematic-to-PCB
+track/clearance rule transfer, class-driven colors/DRC, complete rule-area
+semantics, full graphic tool dialogs, derived symbols and a full library
+manager/editor, general preferences, back annotation and cross-probing remain
+unimplemented. Forward
 annotation (`UpdatePcbFromSchematic`) updates the board through
 `forward_annotation::update_pcb_from_schematic` and `StudioState::update_from_schematic`. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
@@ -907,7 +918,7 @@ from wires, pins, labels, child-sheet pins, junctions and no-connect markers.
 `apply_erc_severity_overrides` ignores or rewrites findings without changing
 deterministic order. Rules cover missing pin connections and drivers
 (`pin_not_connected`, `pin_not_driven`, `power_pin_not_driven`), the KiCad
-12×12 pin conflict matrix (`pin_to_pin`), no-connect conflicts and dangling
+12×12 pin conflict matrix (`pin_to_pin`, with user-editable pair overrides), no-connect conflicts and dangling
 markers, dangling or multiple-wire labels, isolated/multiple/similar/same-name
 labels and power labels, wire endpoints, unannotated and duplicate references,
 duplicate sheet names, empty label/power values, field-name whitespace, wired
@@ -1055,7 +1066,7 @@ semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
 bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading
 with per-path reference/page tables and opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
-coverage job), and documentation. The workspace has **702 passing tests**.
+coverage job), and documentation. The workspace has **819 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 
