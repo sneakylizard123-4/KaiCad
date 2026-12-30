@@ -710,7 +710,7 @@ fn rewrite_source_lib_symbol(source: &mut Option<SourceDocument>, symbol: &Symbo
     node.source = SExpr::List(items).to_source();
 }
 
-fn symbol_expression(symbol: &Symbol) -> SExpr {
+pub(crate) fn symbol_expression(symbol: &Symbol) -> SExpr {
     let mut output = String::new();
     if write_symbol_definition_body(&mut output, symbol, 0).is_ok()
         && let Ok(expression) = parse_document(&output)
@@ -766,6 +766,16 @@ fn write_symbol_definition_body(
             quote(&property.name),
             quote(&property.value)
         );
+    }
+    if !symbol.embedded_files.is_empty() {
+        output.push_str("  (embedded_files\n");
+        for file in &symbol.embedded_files {
+            let _ = writeln!(output, "    (file {}", quote(&file.name));
+            let _ = writeln!(output, "      (type {})", quote(&file.file_type));
+            let _ = writeln!(output, "      (data {})", quote(&file.data));
+            output.push_str("    )\n");
+        }
+        output.push_str("  )\n");
     }
     let mut groups = BTreeMap::<(u32, u32), Vec<&core::symbol::SymbolGraphic>>::new();
     for graphic in &symbol.graphics {

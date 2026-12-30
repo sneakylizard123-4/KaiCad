@@ -35,7 +35,7 @@ pin selection, remaining ERC providers and output workflows and a bounded
 standalone PCB slice remain open. Reused-sheet per-path reference/page tables
 landed after UI-34; later slices added field style flags and custom-field
 renaming (UI-35), SVG/PDF plot (UI-36), schematic compare with file/local
-history (UI-37) and sheet pin editing (UI-38).
+history (UI-37), sheet pin editing (UI-38) and a library Symbol Editor, Embedded Files management, direct field dragging and live connected-drag preview (UI-39).
 This plan does not claim KiCad feature parity. For the broader source-tree
 inventory of unported KiCad applications, engines, job/API infrastructure and
 shared systems, see the [KiCad source coverage audit](KICAD_SOURCE_AUDIT.md).
@@ -702,7 +702,7 @@ Setup/hidden pins, plus component attribute and annotation undo tests.
   lets each group's new link be edited, validates every changed link against
   the catalog and then applies link changes plus embedded catalog definitions
   in one undoable edit without partial changes.
-- Symbol Editor, Rescue Symbols and Remap Legacy Library Symbols stay visible
+- Rescue Symbols and Remap Legacy Library Symbols stay visible
   and disabled.
 - Default library follow-up: KiCad's installed default `sym-lib-table` is
   discovered automatically from standard Linux prefixes and KiCad path
@@ -1014,10 +1014,10 @@ tests: 636 (historical at UI-27).
 - `SchematicDocument::dogleg_selected_wire` inserts one 45-degree plus
   orthogonal elbow in the selected segment nearest the cursor; the wire
   context menu offers 45° Dogleg Here.
-- **Still open:** whole wire segment dragging, T-interior junction reshaping,
-  attached-wire and label live preview during drag, multi-bend dogleg routing,
+- **Still open:** T-interior junction reshaping, multi-bend dogleg routing,
   drag-net collision handling, bus/shape connectivity and hierarchy junction
-  maintenance.
+  maintenance (whole wire segment dragging landed in UI-30; attached-wire and
+  label live preview landed in UI-39).
 
 **Verified evidence:** schematic tests cover attached wire/marker/junction
   vertex moves, split style preservation/deterministic IDs/no-ops, dogleg
@@ -1067,8 +1067,8 @@ tests: 674.
   enabled, then render with the hidden-field color.
 - **Still open after UI-31 (dialog add/remove, H/V alignment and general/attribute
   controls landed in UI-32):** Show Name/Italic/Bold style flags, renaming
-  existing custom fields, direct field dragging, modal U/V/F dialogs and a full
-  field autoplace dialog.
+  existing custom fields, modal U/V/F dialogs and a full field autoplace
+  dialog; direct field dragging landed in UI-39.
 
 **Verified evidence:** schematic tests cover atomic value/visibility edits,
 Reference validation, missing-field rejection, no-op handling and undo; app
@@ -1093,10 +1093,10 @@ Total workspace tests: 676.
   controls, five exclusion attributes, Pin Functions table, read-only Library
   link, action buttons and Cancel/OK; errors show inline and selection changes
   close the dialog.
-- **Still open:** Edit Symbol/Edit Library Symbol/Simulation Model show
-  not-implemented notices, Embedded Files is a placeholder, and direct field
-  dragging, modal U/V/F dialogs and full field autoplace remain open. Show
-  Name/Italic/Bold flags and custom-field renaming landed in UI-35.
+- **Still open:** Simulation Model shows a not-implemented notice, and modal
+  U/V/F dialogs and full field autoplace remain open. Show Name/Italic/Bold
+  flags, custom-field renaming, Embedded Files management, the Symbol Editor
+  and direct field dragging landed in UI-35/UI-39.
 
 **Verified evidence:** schematic tests cover dialog field add/reorder/remove,
 H/V alignment, unit/body style, validation, no-op handling and undo; app

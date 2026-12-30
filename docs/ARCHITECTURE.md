@@ -25,7 +25,9 @@
 > arcs/text and pin decorations, body/pin-aware selection, component pointer
 > drag-to-move, nudge/rotate/mirror/delete, Reference/Value/Footprint/custom-field editing
 > with per-field Show checkboxes and the KiCad-style E Symbol Properties dialog
-> (General, Pin Functions and Embedded Files tabs), source-aligned
+> (General, Pin Functions and Embedded Files tabs), the library Symbol Editor,
+> embedded-file management, direct field-text dragging and live connected-drag
+> preview, source-aligned
 > KiCad schematic menus with Properties/Search/Schematic Hierarchy/Net Navigator/
 > automatic Selection Filter panes, connected drag with automatic junction
 > normalization, editable wire endpoints, wire vertex and whole-segment drag with live preview,
@@ -142,7 +144,7 @@ inspection, layer/grid controls, DRC, 2D track routing and a light-worksheet
 schematic editor with parsed symbol graphics and hit testing, project-library
 symbol/power placement, recursive child-sheet editing, component transforms and
 deletion, field editing with Show checkboxes, the KiCad-style E Symbol Properties
-dialog (General, Pin Functions and Embedded Files tabs) with Show Name/Italic/Bold style flags and custom-field renaming, editable label text and
+dialog (General, Pin Functions and Embedded Files tabs) with Show Name/Italic/Bold style flags, custom-field renaming and embedded files, the library Symbol Editor window, direct field-text dragging and live connected-drag preview, editable label text and
 orientation, child-sheet properties and sheet pin editing/rename/delete/sibling reorder, Symbol Fields Table, SVG/PDF File → Plot, Compare Schematic with File and Local History,
 find/replace, right-click context menus,
 geometry-derived connectivity with Net Navigator and ERC markers with
@@ -771,7 +773,9 @@ double-click/Enter/End finishes the chain, Backspace removes a fixed vertex and
 Shift bypasses snapping. Dragging the selected schematic object moves it with
 1.27 mm grid snap (Shift bypasses), live preview, Esc cancel and one undoable
 commit; a selected wire vertex or whole wire segment drags with live preview,
-and the wire context menu splits it or adds a 45-degree dogleg. Dragging elsewhere pans. Double-click in another placement tool returns to
+attached wires, labels, junctions and markers preview live during connected
+drag, field text drags directly with grid snap, and the wire context menu
+splits it or adds a 45-degree dogleg. Dragging elsewhere pans. Double-click in another placement tool returns to
 Select. `Delete` removes a selected component or active-sheet wire, junction,
 no-connect or label. In the schematic, arrow keys nudge the selection by one
 1.27 mm grid step, `R`/`Shift+R` rotate a selected component and `X`/`Y` mirror
@@ -788,7 +792,9 @@ unfolding from `C`/the context menu, bus-net member synthesis, directive
 labels/rule areas with class assignments, connected pointer/`G` drag that keeps
 attached wire ends and markers, Properties wire start/end editing, wire vertex
 drag with split and 45-degree dogleg context actions, and automatic junction
-normalization, and whole-segment drag with live preview and junction maintenance.
+normalization, whole-segment drag with live preview and junction maintenance,
+live connected-drag preview, direct field dragging, embedded files, and the
+library Symbol Editor (UI-39).
 Footprint/pad/via placement and T-interior connection handling, explicit class precedence/override editing and
 schematic-to-PCB rule transfer, complete rule-area semantics, full graphic tool
 dialogs, a full library manager/editor, general

@@ -36,7 +36,7 @@ KaiCad?** It is a source-inventory companion to the
 |---|---|---|---|
 | Project Manager / launcher | `kicad/` (105 cpp), `common/project`, `settings`, `jobs`, `git` | **Partial:** launcher shell, Project Files tree, recents, connected schematic/board opening, dirty prompts, native file dialogs, launcher title/status fields, launcher hotkeys and project symbol library editor, schematic autosave/backup, per-project display settings, template selector/copy, parts-only EAGLE schematic import, `.kicad_jobset` editor with `.kicad_prl` open-jobset persistence, git-backed `.history` snapshots/tags/restore (shells out to `git`) | Jobset runner/CLI, other third-party importers, update manager, PCM, general project settings, project archiver/downgrade, diff/merge and version-control UI |
 | Schematic editor (`eeschema`) | 491 cpp / 485 h | **Partial:** capture/editing subset, symbol rendering, property placement/style, project-library symbol/power chooser, hierarchy editing with reused child-file instances, typed bus/bus-entry/sheet-graphic rendering, bus aliases, bus unfolding and bus-net synthesis, interactive bus/line/rectangle/circle/arc/bus-entry tools, bus/graphic selection/editing/clipboard, fields table, find/replace, directive labels and rule areas with class resolution, geometry-derived nets with alias-aware bus-label member expansion, 30 KiCad-keyed ERC rules with pin-conflict matrix and persisted severities/exclusions, footprint chooser, schematic color themes, lasso selection, class-assignment inspector, SVG/PDF plot, schematic compare, menus/panels | Full library manager/editor, explicit class precedence/override editing and schematic-to-PCB transfer, complete rule-area semantics, remaining graphic tools and KiCad 11 ellipses, remaining ERC providers and conflict-matrix editing, simulation, output/import workflows, variants/design blocks |
-| Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Missing editor; parser only** for `.kicad_sym` | Graphical symbol editing/validation, library manager/browser/sync, rescue/remap, database and remote libraries |
+| Symbol editor / library manager | `eeschema/symbol_editor`, `libraries`, symbol chooser/widgets, remote symbol code | **Partial** for `.kicad_sym` editing (UI-39); no preview canvas or validation | Preview canvas, graphical body/unit editing and validation, library manager/browser/sync, rescue/remap, database and remote libraries |
 | PCB editor (`pcbnew`) | 765 cpp / 765 h | **Partial standalone:** viewer/editor, A* click-to-route, basic selection/transforms/DRC | Unified project link, footprint library placement, full interactive router, zones/pouring, stackup, full DRC/custom rules, outputs, 3D models, importers, API/scripting |
 | Footprint editor / viewer / wizards | `pcbnew` footprint editor/frame/wizard files | **Missing editor; `.kicad_mod` subset I/O only** | Pad stacks/custom pads, footprint graphics/fields/3D models, validation, wizards, library browser/checker |
 | CvPcb footprint assignment | `cvpcb/` (20 cpp) | **Partial:** in-editor Footprint Chooser from the Symbol Properties General tab backed by project/user/installed KiCad footprint tables (search, pin-count and `ki_fp_filters` filters, metadata/multi-layer preview, atomic field assignment) | Standalone CvPcb application, batch Assign Footprints workflow, auto-association/equ files and footprint library editor |
@@ -163,8 +163,9 @@ Unported workflows include:
   custom-field add/reorder/remove, unit/body style, angle, mirror,
   pin-number/name visibility and exclusion attributes in the KiCad-style E
   Symbol Properties dialog with General, Pin Functions and Embedded Files tabs,
-  including Show Name/Italic/Bold font-style flags and existing custom-field
-  renaming; it also edits font size/angle/X/Y position, Symbol Fields Table Value,
+  including Show Name/Italic/Bold font-style flags, existing custom-field
+  renaming and base64 embedded-file add/remove, and drags field text directly
+  on the canvas; it also edits font size/angle/X/Y position, Symbol Fields Table Value,
   Footprint and custom-field values with sortable columns and CSV export,
   selected label names, and literal replace-all over all-sheet labels; search
   supports match case, whole words, wildcards, regular expressions and
@@ -172,8 +173,7 @@ Unported workflows include:
   and title-block title/date/revision/company; sheet lines, polylines,
   rectangles, circles, arcs, text, text boxes, tables, Bezier curves and PNG
   images exist, and explicit child-sheet page numbers edit and persist. Unported:
-  pin-function assignment editing, embedded-file management,
-  Edit Symbol/Edit Library Symbol/Simulation Model actions, KiCad 11 ellipses,
+  pin-function assignment editing, the Simulation Model action, KiCad 11 ellipses,
   lock/override, general wire/label/shape property dialogs, general
   text/graphics bulk editing, field autoplacement, multi-object property
   editing and per-symbol field selection (`sch_find_replace_tool.cpp`,
@@ -274,10 +274,13 @@ KaiCad supports only the `.kicad_sch` subset. Unported source areas:
 
 ### 1.5 Symbol editor and libraries
 
-KaiCad parses `.kicad_sym` into `core::SymbolLibrary` and loads project
+KaiCad parses `.kicad_sym` into `core::SymbolLibrary`, loads project
 `sym-lib-table` or local `.kicad_sym` files into a searchable placement chooser,
-but there is no graphical symbol editor, library manager/browser or
-synchronization workflow. Unported
+and exposes a dialog-based Symbol Editor (UI-39) that lists project libraries,
+creates, renames and deletes symbols, edits fields, pins, simple graphics and
+embedded files, and saves with source preservation and a backup. There is no
+preview canvas, unit/body-style editing, derived-symbol authoring, library
+manager/browser or synchronization workflow. Unported
 upstream: `eeschema/symbol_editor/` (18 files covering edit frame, tabs,
 settings, undo, import/export, plotter, library manager, menubar/toolbars),
 symbol body/pin/field/unit/body-style/derived-symbol editing, each symbol

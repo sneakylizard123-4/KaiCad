@@ -37,6 +37,7 @@ mod schematic_library;
 mod schematic_menu;
 mod schematic_plot;
 mod schematic_ui;
+mod symbol_editor;
 pub mod theme;
 pub mod workspace;
 

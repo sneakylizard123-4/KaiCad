@@ -246,7 +246,7 @@ define_schematic_actions! {
     MirrorHorizontally => ("Mirror Horizontally", Some("Flips selected item(s) from left to right"), Some("X"), MirrorHorizontal, true),
     GroupItems => ("Group Items", Some("Group the selected items so that they are treated as a single item"), None, Group, true),
     UngroupItems => ("Ungroup Items", Some("Ungroup any selected groups"), None, Ungroup, true),
-    SymbolEditor => ("Symbol Editor", Some("Create, delete and edit schematic symbols"), None, SymbolEditor, false),
+    SymbolEditor => ("Symbol Editor", Some("Create, delete and edit schematic symbols"), None, SymbolEditor, true),
     SymbolLibraryBrowser => ("Symbol Library Browser", None, None, LibraryBrowser, true),
     FootprintEditor => ("Footprint Editor", Some("Create, delete and edit board footprints"), None, FootprintEditor, false),
     AnnotateSchematic => ("Annotate Schematic...", Some("Fill in schematic symbol reference designators"), None, Annotate, true),

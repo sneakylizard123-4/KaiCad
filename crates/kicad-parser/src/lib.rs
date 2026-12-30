@@ -18,9 +18,11 @@ pub mod schematic;
 use std::fmt;
 use std::path::Path;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use core::symbol::{Pin, PinAlternate, PinDirection, PinPosition, PinType, Symbol};
+use core::symbol::{
+    Pin, PinAlternate, PinDirection, PinPosition, PinType, Symbol, SymbolEmbeddedFile,
+};
 use core::symbol_library::{SymbolLibrary, SymbolLibrarySource};
 pub use library_table::{
     LibraryEntry, LibraryTable, LibraryTableKind, load_library_table, parse_library_table,
@@ -132,6 +134,120 @@ fn library_name(path: &Path) -> String {
         .to_string()
 }
 
+/// Render a `.kicad_sym` document from a typed library.
+///
+/// Every symbol in `library` is written with KaiCad's serializer. The header
+/// uses KiCad's current library version and a KaiCad generator name.
+pub fn write_symbol_library(library: &SymbolLibrary) -> Result<String, ParseError> {
+    let mut output = String::from("(kicad_symbol_lib (version 20231120) (generator kaicad)\n");
+    for symbol in &library.symbols {
+        output.push_str("  ");
+        output.push_str(&schematic::symbol_expression(symbol).to_source());
+        output.push('\n');
+    }
+    output.push_str(")\n");
+    Ok(output)
+}
+
+/// Render a `.kicad_sym` document that keeps unchanged source constructs.
+///
+/// `source` is the previous file text. Root nodes and symbol nodes that are
+/// not listed in `changed` or `removed` stay as they were. Symbols named in
+/// `changed` are rewritten from `library`, and symbols named in `removed` are
+/// dropped. A changed name that is not in the source is added at the end.
+pub fn write_symbol_library_with_source(
+    library: &SymbolLibrary,
+    source: &str,
+    changed: &[String],
+    removed: &[String],
+) -> Result<String, ParseError> {
+    let root = parse_document(source)?;
+    let items =
+        root.items().ok_or_else(|| ParseError::Syntax("expected a top-level list".to_string()))?;
+    match items.first().and_then(SExpr::atom) {
+        Some("kicad_symbol_lib") => {}
+        Some(other) => {
+            return Err(ParseError::Unsupported(format!(
+                "expected a kicad_symbol_lib document, found '{other}'"
+            )));
+        }
+        None => return Err(ParseError::Syntax("empty top-level list".to_string())),
+    }
+    let changed_names: BTreeSet<&str> = changed.iter().map(String::as_str).collect();
+    let removed_names: BTreeSet<&str> = removed.iter().map(String::as_str).collect();
+    let mut children: Vec<SExpr> = Vec::new();
+    let mut written: BTreeSet<String> = BTreeSet::new();
+    for item in items.iter().skip(1) {
+        if item.head() == Some("symbol") {
+            let name = item
+                .items()
+                .and_then(|values| values.get(1))
+                .and_then(SExpr::atom)
+                .unwrap_or_default()
+                .to_string();
+            if removed_names.contains(name.as_str()) {
+                continue;
+            }
+            if changed_names.contains(name.as_str()) {
+                if let Some(symbol) = library.symbols.iter().find(|item| item.name == name) {
+                    children.push(schematic::symbol_expression(symbol));
+                    written.insert(name);
+                }
+                continue;
+            }
+            written.insert(name);
+            children.push(item.clone());
+        } else {
+            children.push(item.clone());
+        }
+    }
+    for name in &changed_names {
+        if written.contains(*name) {
+            continue;
+        }
+        if let Some(symbol) = library.symbols.iter().find(|item| item.name == *name) {
+            children.push(schematic::symbol_expression(symbol));
+        }
+    }
+    let mut output = String::from("(kicad_symbol_lib");
+    for child in &children {
+        output.push_str("\n  ");
+        output.push_str(&child.to_source());
+    }
+    output.push_str("\n)\n");
+    Ok(output)
+}
+
+/// Save a symbol library to a `.kicad_sym` path.
+///
+/// An existing file is read first so unchanged constructs stay in place and a
+/// sibling `.bak` copy is written before the new file replaces it. When the
+/// file does not exist, every symbol is written fresh.
+pub fn save_symbol_library(
+    path: impl AsRef<Path>,
+    library: &SymbolLibrary,
+    changed: &[String],
+    removed: &[String],
+) -> Result<(), ParseError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let existing = std::fs::read_to_string(path).ok();
+    let text = match existing.as_deref() {
+        Some(source) => write_symbol_library_with_source(library, source, changed, removed)?,
+        None => write_symbol_library(library)?,
+    };
+    if let Some(source) = existing {
+        let backup = path.with_extension("kicad_sym.bak");
+        std::fs::write(&backup, source)?;
+    }
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
 /// Derive the library id from its name and the symbol ids it contains.
 fn library_id(name: &str, symbols: &[Symbol]) -> Uuid {
     let mut seed = format!("kicad-library|{name}");
@@ -227,6 +343,11 @@ fn inherit_symbol(base: &Symbol, child: Symbol, node: &SExpr) -> Symbol {
         properties,
         power: if has_power { child.power } else { base.power },
         power_global: if has_power { child.power_global } else { base.power_global },
+        embedded_files: if child.embedded_files.is_empty() {
+            base.embedded_files.clone()
+        } else {
+            child.embedded_files
+        },
     }
 }
 
@@ -250,6 +371,7 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
     let mut properties = Vec::new();
     let mut power = false;
     let mut power_global = false;
+    let mut embedded_files = Vec::new();
     for item in items.iter().skip(2) {
         match item.head() {
             Some("property") => {
@@ -268,6 +390,35 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
                 power_global = item.items().is_some_and(|values| {
                     values.iter().skip(1).any(|v| v.atom() == Some("global"))
                 });
+            }
+            Some("embedded_files") => {
+                for file in item.items().unwrap_or_default().iter().skip(1) {
+                    if file.head() != Some("file") {
+                        continue;
+                    }
+                    let Some(name) =
+                        file.items().and_then(|values| values.get(1)).and_then(SExpr::atom)
+                    else {
+                        continue;
+                    };
+                    let file_type = file
+                        .child("type")
+                        .and_then(|values| values.get(1))
+                        .and_then(SExpr::atom)
+                        .unwrap_or_default()
+                        .to_string();
+                    let data = file
+                        .child("data")
+                        .and_then(|values| values.get(1))
+                        .and_then(SExpr::atom)
+                        .unwrap_or_default()
+                        .to_string();
+                    embedded_files.push(SymbolEmbeddedFile {
+                        name: name.to_string(),
+                        file_type,
+                        data,
+                    });
+                }
             }
             Some("_" | "extends") => {}
             _ => {}
@@ -296,6 +447,7 @@ pub(crate) fn parse_symbol(node: &SExpr, library: &str) -> Result<Symbol, ParseE
         properties,
         power,
         power_global,
+        embedded_files,
     })
 }
 
@@ -1256,5 +1408,163 @@ mod tests {
             symbol.pins[0].alternates,
             vec![PinAlternate { name: "ALT".to_string(), electrical_type: PinType::Input }]
         );
+    }
+
+    #[test]
+    fn write_symbol_library_round_trips_edited_fields_and_pins() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source_path = directory.path().join("Device.kicad_sym");
+        std::fs::write(
+            &source_path,
+            fixture(
+                r#"(symbol "R" (property "Reference" "R") (property "Value" "10k")
+                     (symbol "R_1_1" (pin passive line (at -3 0 0) (length 2) (name "~") (number "1"))))"#,
+            ),
+        )
+        .expect("write fixture");
+        let mut library = parse_symbol_library(&source_path).expect("parse fixture");
+        let symbol = &mut library.symbols[0];
+        symbol.properties.iter_mut().find(|item| item.name == "Value").expect("Value").value =
+            "22k".to_string();
+        symbol.pins[0].position.x = -5.08;
+        symbol.pin_numbers_visible = false;
+        let mut second = symbol.clone();
+        second.id = uuid::Uuid::new_v4();
+        second.name = "R2".to_string();
+        second.pins.clear();
+        second.pins.push(core::symbol::Pin {
+            id: uuid::Uuid::new_v4(),
+            number: "2".to_string(),
+            name: "B".to_string(),
+            ..core::symbol::Pin::default()
+        });
+        library.symbols.push(second);
+
+        let target = directory.path().join("Saved.kicad_sym");
+        super::save_symbol_library(&target, &library, &["R".to_string(), "R2".to_string()], &[])
+            .expect("save library");
+        let saved = parse_symbol_library(&target).expect("parse saved library");
+        let saved_r = saved.symbols.iter().find(|item| item.name == "R").expect("R");
+        assert!(!saved_r.pin_numbers_visible);
+        assert_eq!(
+            saved_r
+                .properties
+                .iter()
+                .find(|item| item.name == "Value")
+                .map(|item| item.value.as_str()),
+            Some("22k")
+        );
+        assert_eq!(saved_r.pins.len(), 1);
+        assert_eq!(saved_r.pins[0].position.x, -5.08);
+        let saved_r2 = saved.symbols.iter().find(|item| item.name == "R2").expect("R2");
+        assert_eq!(saved_r2.pins.len(), 1);
+        assert_eq!(saved_r2.pins[0].number, "2");
+    }
+
+    #[test]
+    fn write_symbol_library_with_source_preserves_unchanged_nodes() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source_path = directory.path().join("Device.kicad_sym");
+        let source = r#"(kicad_symbol_lib (version 20231120) (generator kicad_symbol_editor)
+          (future_node (value 1))
+          (symbol "A" (property "Value" "1k") (custom_flag yes)
+            (symbol "A_1_1" (pin passive line (at 0 0 0) (length 2) (name "~") (number "1"))))
+          (symbol "B" (property "Value" "2k")
+            (embedded_fonts yes)
+            (symbol "B_1_1" (pin passive line (at 0 0 0) (length 2) (name "~") (number "1"))))
+          (symbol "C" (property "Value" "3k"))
+          )"#;
+        std::fs::write(&source_path, source).expect("write fixture");
+        let mut library = parse_symbol_library(&source_path).expect("parse fixture");
+        library
+            .symbols
+            .iter_mut()
+            .find(|item| item.name == "A")
+            .expect("A")
+            .properties
+            .iter_mut()
+            .find(|item| item.name == "Value")
+            .expect("Value")
+            .value = "4k7".to_string();
+        library.symbols.retain(|item| item.name != "C");
+
+        let text = super::write_symbol_library_with_source(
+            &library,
+            source,
+            &["A".to_string(), "New".to_string()],
+            &["C".to_string()],
+        )
+        .expect("write source");
+        assert!(text.contains("(future_node (value 1))"));
+        assert!(text.contains("(embedded_fonts yes)"), "{text}");
+        assert!(text.contains("\"4k7\""), "{text}");
+        assert!(!text.contains("(custom_flag yes)"), "{text}");
+        assert!(!text.contains("(symbol \"C\""), "{text}");
+        assert!(!text.contains("\"3k\""), "{text}");
+    }
+
+    #[test]
+    fn save_symbol_library_writes_backup_and_drops_removed_symbols() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("Device.kicad_sym");
+        let source = fixture(
+            r#"(symbol "Keep" (property "Value" "1k")) (symbol "Drop" (property "Value" "2k"))"#,
+        );
+        std::fs::write(&path, &source).expect("write fixture");
+        let mut library = parse_symbol_library(&path).expect("parse fixture");
+        library.symbols.retain(|item| item.name != "Drop");
+        super::save_symbol_library(&path, &library, &[], &["Drop".to_string()])
+            .expect("save library");
+
+        let backup = directory.path().join("Device.kicad_sym.bak");
+        assert_eq!(std::fs::read_to_string(backup).expect("backup"), source);
+        let saved = parse_symbol_library(&path).expect("parse saved");
+        assert_eq!(saved.symbols.len(), 1);
+        assert_eq!(saved.symbols[0].name, "Keep");
+    }
+
+    #[test]
+    fn embedded_symbol_files_parse_write_and_survive_source_rewrite() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("Device.kicad_sym");
+        std::fs::write(
+            &path,
+            fixture(
+                r#"(symbol "Sensor" (property "Reference" "U") (property "Value" "Sensor")
+                     (embedded_files (file "model.lib" (type "text/plain") (data "Km1kZWwK")))
+                     (symbol "Sensor_1_1" (pin passive line (at 0 0 0) (length 2) (name "~") (number "1"))))"#,
+            ),
+        )
+        .expect("write fixture");
+        let mut library = parse_symbol_library(&path).expect("parse");
+        let symbol = &mut library.symbols[0];
+        assert_eq!(
+            symbol.embedded_files,
+            vec![core::symbol::SymbolEmbeddedFile {
+                name: "model.lib".to_string(),
+                file_type: "text/plain".to_string(),
+                data: "Km1kZWwK".to_string(),
+            }]
+        );
+        symbol.embedded_files.push(core::symbol::SymbolEmbeddedFile {
+            name: "chart.png".to_string(),
+            file_type: "image/png".to_string(),
+            data: "iVBORw0KGgo=".to_string(),
+        });
+        let source = std::fs::read_to_string(&path).expect("read fixture");
+        let text = super::write_symbol_library_with_source(
+            &library,
+            &source,
+            &["Sensor".to_string()],
+            &[],
+        )
+        .expect("write source");
+        assert!(text.contains("(embedded_files"), "{text}");
+        assert!(text.contains(r#"(file "chart.png" (type "image/png")"#), "{text}");
+        std::fs::write(&path, &text).expect("write saved");
+        let reparsed = parse_symbol_library(&path).expect("reparse");
+        assert_eq!(reparsed.symbols[0].embedded_files.len(), 2);
+        assert_eq!(reparsed.symbols[0].embedded_files[1].name, "chart.png");
+        assert_eq!(reparsed.symbols[0].embedded_files[1].data, "iVBORw0KGgo=");
     }
 }

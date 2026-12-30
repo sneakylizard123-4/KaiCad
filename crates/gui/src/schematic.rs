@@ -247,6 +247,7 @@ pub(crate) struct SymbolPropertiesDialogEdits {
     pub body_style: Option<u32>,
     pub pin_numbers_visible: Option<bool>,
     pub pin_names_visible: Option<bool>,
+    pub embedded_files: Option<Vec<core::symbol::SymbolEmbeddedFile>>,
 }
 
 /// Active pointer tool in the schematic canvas.
@@ -3263,6 +3264,50 @@ impl SchematicDocument {
         if delta.x == 0.0 && delta.y == 0.0 {
             return Ok(false);
         }
+        let Some(candidate) = self.translated_candidate(delta, drag)? else {
+            return Ok(false);
+        };
+        self.commit_candidate(candidate);
+        Ok(true)
+    }
+
+    /// Build a temporary document for live rendering of a connected drag.
+    ///
+    /// Returns `None` when there is no selection, when `delta` is zero or
+    /// invalid, or when the active sheet is missing. The original document and
+    /// its undo history stay unchanged.
+    pub fn drag_preview(&self, delta: Point) -> Option<SchematicDocument> {
+        let data = self.translated_candidate(delta, true).ok()??;
+        let mut preview = SchematicDocument::from_data(data);
+        preview.view = self.view.clone();
+        preview.tool = self.tool;
+        preview.selections = self.selections.clone();
+        preview.selection_mode = self.selection_mode;
+        preview.filter = self.filter;
+        preview.select_graphics = self.select_graphics;
+        preview.select_text = self.select_text;
+        preview.select_pins = self.select_pins;
+        preview.select_rule_areas = self.select_rule_areas;
+        preview.show_directive_labels = self.show_directive_labels;
+        preview.active_sheet = self.active_sheet;
+        preview.grid_mm = self.grid_mm;
+        Some(preview)
+    }
+
+    fn translated_candidate(
+        &self,
+        delta: Point,
+        drag: bool,
+    ) -> Result<Option<SchematicData>, SchematicEditError> {
+        if self.selections.is_empty() {
+            return Err(SchematicEditError::NoSelection);
+        }
+        if !delta.x.is_finite() || !delta.y.is_finite() {
+            return Err(SchematicEditError::InvalidPoint);
+        }
+        if delta.x == 0.0 && delta.y == 0.0 {
+            return Ok(None);
+        }
         let root = self.active_sheet_index().ok_or(SchematicEditError::NoRootSheet)?;
         let selections = self.selections.clone();
         let anchors = if drag { self.drag_anchor_points(root, &selections) } else { Vec::new() };
@@ -3363,8 +3408,7 @@ impl SchematicDocument {
         {
             normalize_auto_junctions(&mut candidate.sheets[root], &[]);
         }
-        self.commit_candidate(candidate);
-        Ok(true)
+        Ok(Some(candidate))
     }
 
     fn translate_object(
@@ -7539,6 +7583,12 @@ impl SchematicDocument {
                 updated.pin_names_visible = visible;
                 symbol_changed = true;
             }
+            if let Some(files) = &edits.embedded_files
+                && updated.embedded_files != *files
+            {
+                updated.embedded_files = files.clone();
+                symbol_changed = true;
+            }
             if symbol_changed {
                 kicad_parser::set_embedded_symbol(&mut candidate, &updated);
                 changed = true;
@@ -7897,6 +7947,30 @@ impl SchematicDocument {
         anchors
     }
 
+    /// Return the component and field whose placed text covers `point`.
+    ///
+    /// Hidden fields take part only when `include_hidden` is true. The text
+    /// box approximates KiCad's drawn field extent from the stored font size,
+    /// rotation and justification.
+    pub fn field_at(
+        &self,
+        point: Point,
+        tolerance: f64,
+        include_hidden: bool,
+    ) -> Option<(Uuid, String)> {
+        let active_id = self.active_sheet_id();
+        for component in self.data.components.iter().rev() {
+            if self.sheet_of_component(component.id) != active_id {
+                continue;
+            }
+            if let Some(name) = field_hit_at_component(component, point, tolerance, include_hidden)
+            {
+                return Some((component.id, name));
+            }
+        }
+        None
+    }
+
     fn hit_test(&self, point: Point, tolerance: f64) -> Option<SchematicSelection> {
         let active_id = self.active_sheet_id();
         if self.filter.components {
@@ -7915,6 +7989,9 @@ impl SchematicDocument {
                     {
                         return Some(SchematicSelection::Pin(component.id, index));
                     }
+                    return Some(SchematicSelection::Component(component.id));
+                }
+                if field_hit_at_component(component, point, tolerance, false).is_some() {
                     return Some(SchematicSelection::Component(component.id));
                 }
             }
@@ -9515,6 +9592,81 @@ pub(crate) fn arc_polyline(start: Point, mid: Point, end: Point) -> Vec<Point> {
 ///
 /// Components with a resolved symbol use the real geometry; unresolved symbols
 /// and symbols with no drawable geometry fall back to the placeholder bounds.
+/// Bounds of a placed field's drawn text in schematic millimetres.
+fn field_text_bounds(
+    component: &Component,
+    placement: &ComponentPropertyPlacement,
+    text: &str,
+) -> [f64; 4] {
+    let characters = text.chars().count().max(1) as f64;
+    let font = placement.font_size.max(0.1);
+    let width = characters * font * 0.8;
+    let height = font * 1.4;
+    let mut angle = placement.rotation.rem_euclid(180.0);
+    if component.placement.swaps_field_orientation() {
+        angle = if angle < 45.0 { 90.0 } else { 0.0 };
+    }
+    let (width, height) = if angle >= 45.0 { (height, width) } else { (width, height) };
+    let offset_x = if placement.justify_left {
+        width / 2.0
+    } else if placement.justify_right {
+        -width / 2.0
+    } else {
+        0.0
+    };
+    let center_x = placement.position.x + offset_x;
+    let center_y = placement.position.y;
+    [
+        center_x - width / 2.0,
+        center_y - height / 2.0,
+        center_x + width / 2.0,
+        center_y + height / 2.0,
+    ]
+}
+
+/// Name of the field whose drawn text covers `point`, if any.
+fn field_hit_at_component(
+    component: &Component,
+    point: Point,
+    tolerance: f64,
+    include_hidden: bool,
+) -> Option<String> {
+    for placement in component.property_placements.iter().rev() {
+        if !placement.visible && !include_hidden {
+            continue;
+        }
+        let value = component
+            .properties
+            .iter()
+            .find(|property| property.name == placement.name)
+            .map(|property| property.value.as_str())
+            .unwrap_or_else(|| {
+                if placement.name == "Reference" {
+                    component.reference_designator.as_str()
+                } else {
+                    ""
+                }
+            });
+        if value.is_empty() && !placement.show_name {
+            continue;
+        }
+        let text = if placement.show_name {
+            format!("{}: {value}", placement.name)
+        } else {
+            value.to_string()
+        };
+        let [min_x, min_y, max_x, max_y] = field_text_bounds(component, placement, &text);
+        if point.x >= min_x - tolerance
+            && point.x <= max_x + tolerance
+            && point.y >= min_y - tolerance
+            && point.y <= max_y + tolerance
+        {
+            return Some(placement.name.clone());
+        }
+    }
+    None
+}
+
 pub(crate) fn component_hit_test(
     component: &Component,
     symbol: Option<&core::Symbol>,
@@ -10344,6 +10496,47 @@ mod tests {
         let root = document.root_sheet().expect("root");
         let wire = root.wires.iter().find(|wire| wire.id == wire_id).expect("wire");
         assert!(wire.points[0].distance_to(&pin) < 1e-6);
+    }
+
+    #[test]
+    fn drag_preview_moves_attached_wires_without_changing_document() {
+        let mut data = fixture();
+        let component_id = data.components[0].id;
+        let pin = Point::new(50.0, 46.19);
+        let far = Point::new(60.0, 46.19);
+        let wire_id = Uuid::from_u128(0xABC3);
+        data.sheets[0].wires.push(Wire {
+            id: wire_id,
+            points: vec![pin, far],
+            preserved: Vec::new(),
+        });
+        let mut document = SchematicDocument::from_data(data);
+        assert!(document.select_component(component_id));
+        let undo_before = document.undo_len();
+        assert!(document.drag_preview(Point::new(0.0, 0.0)).is_none());
+        let preview = document.drag_preview(Point::new(1.27, -1.27)).expect("preview");
+        let wire = preview
+            .root_sheet()
+            .expect("root")
+            .wires
+            .iter()
+            .find(|wire| wire.id == wire_id)
+            .expect("wire");
+        assert!(wire.points[0].distance_to(&Point::new(51.27, 44.92)) < 1e-6);
+        assert!(wire.points[1].distance_to(&far) < 1e-6);
+        let component = preview
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+            .expect("component");
+        assert_eq!(component.placement.position, Point::new(51.27, 48.73));
+        assert_eq!(preview.selections(), document.selections());
+        let original = document.root_sheet().expect("root");
+        let wire = original.wires.iter().find(|wire| wire.id == wire_id).expect("wire");
+        assert!(wire.points[0].distance_to(&pin) < 1e-6);
+        assert_eq!(document.undo_len(), undo_before);
+        assert_eq!(document.data().components[0].placement.position, Point::new(50.0, 50.0));
     }
 
     #[test]

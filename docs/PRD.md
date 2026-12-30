@@ -192,7 +192,7 @@ with one undo step, edits wire start/end points in Properties, normalizes
 automatic junctions after edits, nudges/rotates/mirrors/deletes components while preserving
 instance records, edits Reference/Value/Footprint/custom fields atomically with
 per-field Show checkboxes, the KiCad-style E Symbol Properties dialog (General,
-Pin Functions and Embedded Files tabs; fields grid, unit/body style, angle,
+Pin Functions and Embedded Files tabs (embedded files add/remove from disk); fields grid, unit/body style, angle,
 mirror, pin visibility and exclusion attributes; Footprint book-button library
 chooser) and field visibility/style/position controls, selects schematic color
 themes (KiCad Default/Classic, read-only installed KiCad themes and editable
@@ -208,10 +208,10 @@ creation and sheet-pin sync), Net Navigator, Symbol Fields Table, Electrical
 Rules Checker window/markers and automatic Selection Filter cover editing,
 bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
 context menus expose common actions, including wire split and 45-degree dogleg.
-Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit.
+Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit, and connected drag previews attached wires and labels live. Field text drags directly on the canvas with grid snap, live preview and undo.
 Standalone Assign Footprints/CvPcb-style batch footprint assignment, theme
 import/export and non-schematic theme colors, full library
-management/editing, pin selection, dialog font-style flags (Show Name/Italic/Bold), Edit Symbol/Edit Library Symbol/Simulation Model actions and Embedded Files management, T-interior connection handling, explicit class precedence/override
+management/editing, pin selection, the Simulation Model action, T-interior connection handling, explicit class precedence/override
 editing and schematic-to-PCB rule transfer, remaining graphic tools and
 text boxes/tables/images, remaining rule-area semantics and pin-conflict ERC
 configuration, remaining dock panels (Version Control, Design Blocks, Remote Symbols,

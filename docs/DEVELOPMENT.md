@@ -151,15 +151,15 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **795 tests**, all passing:
+`cargo test --workspace` currently runs **806 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 305 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 82 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `symbol_editor.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 312 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 86 |
 | `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs`, `ratsnest.rs` and modules) | 131 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs`, `stroke_font.rs` and modules) | 35 |
@@ -344,7 +344,7 @@ and rule areas resolve net/component classes, and project net settings drive
 `undefined_netclass` ERC. Connected drag keeps attached wire ends and markers,
 wire start/end points edit in Properties, selected wire vertices drag with live
 preview, split and 45° dogleg context actions edit wire geometry, and automatic
-junctions normalize after edits, and whole wire segments drag with live preview and junction maintenance. Lasso selection selects fully enclosed objects with a freehand polygon; the Net Navigator lists derived class assignments. Pin selection
+junctions normalize after edits, whole wire segments drag with live preview and junction maintenance, connected drag previews attached wires and labels live, and field text drags directly with grid snap. Lasso selection selects fully enclosed objects with a freehand polygon; the Net Navigator lists derived class assignments. Pin selection
 and T-interior connection handling, explicit class precedence/override editing and schematic-to-PCB rule
 transfer, complete rule-area semantics, remaining graphic tool dialogs and
 text boxes/tables/images, a full symbol library manager/editor, back annotation

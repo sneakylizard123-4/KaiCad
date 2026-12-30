@@ -104,7 +104,7 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 
 **UI-31 note:** Properties field rows have a Show checkbox; `E` or the symbol context Properties... action opens a Symbol Properties window with Name/Value/Show columns; value and visibility edits commit atomically; hidden fields stay hidden unless Show Hidden Fields is on; visible custom fields render with the field color. Dialog add/remove/style controls, direct field dragging, modal U/V/F dialogs and a full autoplace dialog remain open.
 
-**UI-32 note:** the E Symbol Properties dialog now mirrors KiCad 10's tabbed layout: General (fields grid with Name/Value/Show/Show Name/H Align/V Align/Italic/Bold, add/up/down/delete custom rows, Unit/Body style/Angle/Mirror, Show pin numbers/Show pin names, five exclusion attributes), Pin Functions (Number/Base Name/Alternate Assignment/Electrical Type/Graphic Style) and Embedded Files (empty placeholder), plus Library link and action buttons. All dialog edits commit atomically; UI-35 enables Show Name/Italic/Bold and edits custom-field names. Edit Symbol/Edit Library Symbol/Simulation Model show not-implemented notices, and Embedded Files management, field dragging, modal U/V/F dialogs and full autoplace remain open.
+**UI-32 note:** the E Symbol Properties dialog now mirrors KiCad 10's tabbed layout: General (fields grid with Name/Value/Show/Show Name/H Align/V Align/Italic/Bold, add/up/down/delete custom rows, Unit/Body style/Angle/Mirror, Show pin numbers/Show pin names, five exclusion attributes), Pin Functions (Number/Base Name/Alternate Assignment/Electrical Type/Graphic Style) and Embedded Files (file list; add/remove landed in UI-39), plus Library link and action buttons. All dialog edits commit atomically; UI-35 enables Show Name/Italic/Bold and edits custom-field names. Simulation Model shows a not-implemented notice; modal U/V/F dialogs and full autoplace remain open (UI-39 added the Symbol Editor, Embedded Files management and field dragging).
 
 **UI-33 note:** the Symbol Properties General-tab Footprint row shows a library book button when selected; it opens a Footprint Chooser backed by project `fp-lib-table`, user global and installed KiCad footprint tables (including `Table` includes and variable expansion, project shadowing, lazy metadata/multi-layer preview, KiCad numbered-pad pin count and symbol `ki_fp_filters`). Search supports wildcards and substrings, pin-count and footprint-filter checkboxes filter the list, and choosing a footprint writes only the Footprint field for atomic dialog OK/undo. Preferences/Schematic Setup add a live Color theme section: KiCad Default/Classic, discovered installed KiCad themes (read-only) and editable KaiCad themes under the user config `colors` folder, with auto-saving color pickers, New Theme... and `kaicad.schematic_theme` project persistence; all schematic canvas painting uses the active palette. A standalone Assign Footprints/CvPcb-style batch tool, auto-association/equ files, footprint library editor, theme import/export and non-schematic color editing remain open.
 
@@ -115,6 +115,8 @@ This is **not** a PCB-editor roadmap and **not** a claim of full KiCad eeschema 
 **UI-37 note:** File → Compare Schematic with File and with Local History compare the current schematic against another `.kicad_sch` or a selected Git snapshot and show added/removed symbols, changed fields and object counts in a window. A graphical side-by-side diff and netlist/SDF comparison remain open.
 
 **UI-38 note:** Sheet Properties lists child-sheet pins and edits each pin's name, electrical type and X/Y position in one undoable sheet edit; pins round-trip through save/reopen. Adding/removing pins and KiCad's per-pin dialog remain open.
+
+**UI-39 note:** Tools → Symbol Editor and the Symbol Properties Edit Symbol/Edit Library Symbol buttons open a library Symbol Editor that lists project-table and project-folder `.kicad_sym` files, creates, renames and deletes symbols, edits fields, pins, basic graphics and embedded files, and saves with source preservation and a `.kicad_sym.bak` backup. Symbol Properties adds and removes base64-embedded files in the same undo step as other dialog edits. Field text drags directly on the canvas with grid snap, live preview and undo, and connected pointer drag previews attached wires, labels, junctions and markers live. A preview canvas, unit/body-style editing, full graphic geometry, derived symbols, symbol validation, multi-bend routing and T-interior reshaping remain open.
 
 **Goal:** Daily schematic edits beyond placement.
 
@@ -129,7 +131,7 @@ multi-object move/delete, Cut/Copy/Paste/Duplicate with fresh deterministic
 UUIDs and general/custom field add/edit/remove, plus field style/position/
 visibility controls, selected-label renaming and orientation editing (UI-14,
 UI-21) and undoable child-sheet rename/delete/reorder (UI-22). **Remaining:**
-general property dialogs beyond Symbol Properties, Edit Symbol/Edit Library Symbol/Simulation Model and Embedded Files actions, modal U/V/F dialogs and T-interior connection handling.
+general property dialogs beyond Symbol Properties, the Simulation Model action, modal U/V/F dialogs and T-interior connection handling (UI-39 added the Symbol Editor, Embedded Files management and field dragging).
 
 **Scope**
 - Move/drag selected component(s) with undo/redo (grid snap, no-connectivity magic yet).
@@ -182,7 +184,7 @@ general property dialogs beyond Symbol Properties, Edit Symbol/Edit Library Symb
 
 **Goal:** Place and manage symbols like a schematic editor.
 
-**Status note:** UI-14 landed a project `sym-lib-table`/local `.kicad_sym` catalog and chooser with search, power filtering, unit/body-style selection, deterministic free references, embedded missing `lib_symbols`, power-symbol placement and undoable repeat placement. UI-19 added the project library table editor, update/compare/bulk-link editing and read-only automatic inclusion of KiCad's installed default symbol library table with lazy indexing. A full library editor/browser, global/system library table editing, user/third-party global libraries, symbol editor and library synchronization remain open.
+**Status note:** UI-14 landed a project `sym-lib-table`/local `.kicad_sym` catalog and chooser with search, power filtering, unit/body-style selection, deterministic free references, embedded missing `lib_symbols`, power-symbol placement and undoable repeat placement. UI-19 added the project library table editor, update/compare/bulk-link editing and read-only automatic inclusion of KiCad's installed default symbol library table with lazy indexing. Global/system library table editing, user/third-party global libraries, the remaining symbol editor features (preview canvas, unit/body styles, derived symbols, validation) and library synchronization remain open (UI-39 added a dialog-based library symbol editor).
 
 **Scope**
 - Symbol chooser/browser (project/global libs) and place-symbol tool.

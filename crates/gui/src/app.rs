@@ -2689,6 +2689,15 @@ struct SchematicWireSegmentDrag {
     segment: usize,
 }
 
+/// Field text dragged independently of its symbol.
+#[derive(Debug, Clone, PartialEq)]
+struct SchematicFieldDrag {
+    component: Uuid,
+    name: String,
+    /// Field position when the drag started, in schematic millimetres.
+    position: Point,
+}
+
 /// Preview state for dragging the current schematic selection.
 #[derive(Debug, Clone, PartialEq)]
 struct SchematicDrag {
@@ -2697,6 +2706,7 @@ struct SchematicDrag {
     delta: Point,
     wire_vertex: Option<SchematicWireVertexDrag>,
     wire_segment: Option<SchematicWireSegmentDrag>,
+    field: Option<SchematicFieldDrag>,
 }
 
 /// A symbol selected from the catalog and waiting for canvas clicks.
@@ -2826,6 +2836,8 @@ struct SymbolPropertiesDialog {
     angle_index: usize,
     mirror: Option<ComponentMirror>,
     pins: Vec<SymbolPropertiesPinRow>,
+    embedded_files: Vec<core::symbol::SymbolEmbeddedFile>,
+    embedded_path: String,
     /// Screen rectangle of the Footprint field's library button, when drawn.
     footprint_browse_rect: Option<egui::Rect>,
 }
@@ -3243,6 +3255,7 @@ pub struct StudioApp {
     rule_pair_rows: Vec<DiffPairRow>,
     board_zone_name_input: String,
     board_graphic_text_input: String,
+    symbol_editor: Option<crate::symbol_editor::SymbolEditorState>,
 }
 
 impl StudioApp {
@@ -3443,6 +3456,7 @@ impl StudioApp {
             find_replace_open: false,
             replace_input: String::new(),
             symbol_library_manager: None,
+            symbol_editor: None,
             show_update_symbols: false,
             update_symbols_selected_only: false,
             update_symbols_value: true,
@@ -5413,6 +5427,7 @@ impl StudioApp {
             || self.bus_alias_editor.is_some()
             || self.show_increment_annotations
             || self.symbol_library_manager.is_some()
+            || self.symbol_editor.is_some()
             || self.show_update_symbols
             || self.symbol_compare.is_some()
             || self.bulk_links.is_some()
@@ -6258,6 +6273,11 @@ impl StudioApp {
             angle_index: rotation_to_angle_index(component.placement.rotation),
             mirror: component.placement.mirror,
             pins,
+            embedded_files: symbol
+                .as_ref()
+                .map(|symbol| symbol.embedded_files.clone())
+                .unwrap_or_default(),
+            embedded_path: String::new(),
             footprint_browse_rect: None,
         });
         self.schematic_notice = Notice::info(format!(
@@ -6333,6 +6353,7 @@ impl StudioApp {
             body_style: (dialog.body_style_count > 1).then_some(dialog.body_style),
             pin_numbers_visible: dialog.has_symbol.then_some(dialog.show_pin_numbers),
             pin_names_visible: dialog.has_symbol.then_some(dialog.show_pin_names),
+            embedded_files: dialog.has_symbol.then(|| dialog.embedded_files.clone()),
         };
         let result = self
             .schematic
@@ -6877,6 +6898,7 @@ impl StudioApp {
                         SymbolPropertiesTab::EmbeddedFiles => {
                             symbol_properties_embedded_files_page(
                                 ui,
+                                &mut dialog,
                                 egui::vec2(width, content_height),
                             );
                         }
@@ -6911,9 +6933,9 @@ impl StudioApp {
                 }
             }
             SymbolPropertiesRequest::EditSymbol | SymbolPropertiesRequest::EditLibrarySymbol => {
-                self.symbol_properties_dialog = Some(dialog);
-                self.schematic_notice =
-                    Notice::info("Symbol Editor is not implemented in KaiCad yet.");
+                self.symbol_properties_dialog = None;
+                self.footprint_chooser = None;
+                self.open_symbol_editor();
             }
             SymbolPropertiesRequest::SimulationModel => {
                 self.symbol_properties_dialog = Some(dialog);
@@ -8515,6 +8537,42 @@ impl StudioApp {
         pointer: egui::Pos2,
         rect: egui::Rect,
     ) -> bool {
+        let field_hit = {
+            let Some(document) = self.schematic.as_ref() else {
+                return false;
+            };
+            if document.tool() != SchematicTool::Select {
+                return false;
+            }
+            let local = pointer - rect.min;
+            let [x, y] = transform.screen_to_schematic(local.x as f64, local.y as f64);
+            let start = Point::new(x, y);
+            let tolerance = 6.0 / transform.scale();
+            document.field_at(start, tolerance, false).and_then(|(component_id, name)| {
+                let component =
+                    document.data().components.iter().find(|item| item.id == component_id)?;
+                let placement = component
+                    .property_placements
+                    .iter()
+                    .find(|placement| placement.name == name)?;
+                Some((component_id, name, placement.position, start))
+            })
+        };
+        if let Some((component_id, name, position, start)) = field_hit {
+            if let Some(document) = self.schematic.as_mut() {
+                document.select_component(component_id);
+            }
+            self.sync_schematic_property_editor();
+            self.schematic_drag = Some(SchematicDrag {
+                selections: Vec::new(),
+                start,
+                delta: Point::new(0.0, 0.0),
+                wire_vertex: None,
+                wire_segment: None,
+                field: Some(SchematicFieldDrag { component: component_id, name, position }),
+            });
+            return true;
+        }
         let drag = {
             let Some(document) = self.schematic.as_ref() else {
                 return false;
@@ -8565,6 +8623,7 @@ impl StudioApp {
                 delta: Point::new(0.0, 0.0),
                 wire_vertex,
                 wire_segment,
+                field: None,
             }
         };
         self.schematic_drag = Some(drag);
@@ -8616,6 +8675,33 @@ impl StudioApp {
 
     fn commit_schematic_drag(&mut self, drag: SchematicDrag) {
         self.schematic_drag = None;
+        if let Some(field) = drag.field {
+            let target =
+                Point::new(field.position.x + drag.delta.x, field.position.y + drag.delta.y);
+            let result = self.schematic.as_mut().map(|document| {
+                document.set_selected_component_field_style(
+                    &field.name,
+                    None,
+                    Some(target),
+                    None,
+                    None,
+                )
+            });
+            self.schematic_notice = match result {
+                Some(Ok(true)) => {
+                    self.schematic_erc = None;
+                    self.sync_schematic_property_editor();
+                    Notice::info(format!(
+                        "Moved field {} to {:.2}, {:.2} mm.",
+                        field.name, target.x, target.y
+                    ))
+                }
+                Some(Ok(false)) => Notice::info("The field did not move."),
+                Some(Err(error)) => Notice::error(error.to_string()),
+                None => Notice::error("No schematic is open."),
+            };
+            return;
+        }
         if let Some(vertex) = drag.wire_vertex {
             let target = Point::new(vertex.vertex.x + drag.delta.x, vertex.vertex.y + drag.delta.y);
             let result = self
@@ -10194,6 +10280,7 @@ impl StudioApp {
                     self.after_sheet_navigation();
                 }
             }
+            SchematicAction::SymbolEditor => self.open_symbol_editor(),
             SchematicAction::SymbolLibraryBrowser => self.open_symbol_chooser(false),
             SchematicAction::PlaceSymbols => self.open_symbol_chooser(false),
             SchematicAction::PlacePowerSymbols => self.open_symbol_chooser(true),
@@ -18317,6 +18404,18 @@ impl StudioApp {
             }
 
             let drag_preview = self.schematic_drag.as_ref();
+            let preview_document = drag_preview.and_then(|drag| {
+                if drag.field.is_some()
+                    || drag.wire_vertex.is_some()
+                    || drag.wire_segment.is_some()
+                    || drag.selections.is_empty()
+                {
+                    return None;
+                }
+                self.schematic.as_ref()?.drag_preview(drag.delta)
+            });
+            let render_document = preview_document.as_ref().or(self.schematic.as_ref());
+            let draw_preview = drag_preview.filter(|_| preview_document.is_none());
             let highlighted_net = self
                 .selected_net
                 .filter(|_| self.highlight_nets);
@@ -18331,7 +18430,7 @@ impl StudioApp {
                         .collect(),
                 }
             });
-            match (&self.schematic, transform) {
+            match (render_document, transform) {
                 (Some(document), Some(transform)) => {
                     draw_schematic(
                         ui,
@@ -18339,7 +18438,7 @@ impl StudioApp {
                         transform,
                         document,
                         self.schematic_grid_visible,
-                        drag_preview,
+                        draw_preview,
                         self.show_hidden_fields,
                         self.show_hidden_pins,
                         highlighted_net,
@@ -19155,6 +19254,788 @@ impl StudioApp {
             path = path.join(format!("{nickname}.kicad_sym"));
         }
         if path.is_file() { "OK".to_string() } else { format!("Not found: {}", path.display()) }
+    }
+
+    fn open_symbol_editor(&mut self) {
+        let base = self.project_base_dir();
+        let table = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.symbol_library_table.clone())
+            .or_else(|| {
+                let path = base.join(kicad_parser::LibraryTableKind::Symbol.file_name());
+                if path.is_file() { kicad_parser::LibraryTable::load(&path).ok() } else { None }
+            });
+        let libraries = crate::symbol_editor::discover_libraries(&base, table.as_ref());
+        let target = self.schematic.as_ref().and_then(|document| {
+            let component = document.selected_component()?;
+            let key = crate::schematic::component_library_key(component);
+            let (library, symbol) = key.split_once(':')?;
+            let symbol = symbol.rsplit_once(':').map_or(symbol, |(_, name)| name);
+            Some((library.to_string(), symbol.to_string()))
+        });
+        let mut state = crate::symbol_editor::SymbolEditorState::new(base, libraries);
+        let mut opened = false;
+        if let Some((library, symbol)) = target.as_ref()
+            && let Some(index) = state.libraries.iter().position(|entry| &entry.nickname == library)
+        {
+            match state.open(index) {
+                Ok(()) => {
+                    state.select_symbol(symbol);
+                    opened = true;
+                }
+                Err(error) => state.error = Some(error),
+            }
+        }
+        if !opened && !state.libraries.is_empty() {
+            if let Err(error) = state.open(0) {
+                state.error = Some(error);
+            }
+        }
+        if state.libraries.is_empty() {
+            state.error = Some(
+                "No symbol libraries found. Add one with Preferences > Manage Symbol Libraries..."
+                    .to_string(),
+            );
+        }
+        self.symbol_editor = Some(state);
+        self.schematic_notice = Notice::info("Opened the Symbol Editor.");
+    }
+
+    fn symbol_editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.symbol_editor.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut save = false;
+        egui::Window::new("Symbol Editor")
+            .id(egui::Id::new("kaicad-symbol-editor-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::vec2(1120.0, 800.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Library");
+                    let current_label = state
+                        .library_index
+                        .and_then(|index| state.libraries.get(index))
+                        .map(|entry| entry.nickname.clone())
+                        .unwrap_or_else(|| "Select a library...".to_string());
+                    egui::ComboBox::from_id_salt("kaicad-symbol-editor-library")
+                        .selected_text(current_label)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for index in 0..state.libraries.len() {
+                                let label = format!(
+                                    "{} - {}",
+                                    state.libraries[index].nickname,
+                                    state.libraries[index].path.display()
+                                );
+                                if ui
+                                    .selectable_label(state.library_index == Some(index), label)
+                                    .clicked()
+                                    && let Err(error) = state.open(index)
+                                {
+                                    state.error = Some(error);
+                                }
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .hint_text("Search symbols")
+                            .desired_width(150.0),
+                    );
+                    if ui.button("New Symbol").clicked()
+                        && let Err(error) = state.new_symbol()
+                    {
+                        state.error = Some(error);
+                    }
+                    if ui
+                        .add_enabled(state.selected.is_some(), egui::Button::new("Delete Symbol"))
+                        .clicked()
+                    {
+                        state.delete_selected();
+                    }
+                    if ui
+                        .add_enabled(state.library.is_some(), egui::Button::new("Save Library"))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(path) = state.library_path.as_ref() {
+                    ui.label(RichText::new(format!("Editing {}", path.display())).weak().small());
+                }
+                ui.label(
+                    RichText::new(format!("Project folder: {}", state.base.display()))
+                        .weak()
+                        .small(),
+                );
+                if let Some(error) = &state.error {
+                    ui.colored_label(ERROR_COLOR, error);
+                }
+                if let Some(status) = &state.status {
+                    ui.label(RichText::new(status).weak());
+                }
+                ui.separator();
+                if state.library.is_none() {
+                    ui.label("No symbol library is open.");
+                } else {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(egui::vec2(230.0, 540.0), |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("kaicad-symbol-editor-list")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let query = state.query.trim().to_lowercase();
+                                    let Some(library) = state.library.as_ref() else {
+                                        return;
+                                    };
+                                    let names: Vec<(usize, String)> = library
+                                        .symbols
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, symbol)| {
+                                            query.is_empty()
+                                                || symbol.name.to_lowercase().contains(&query)
+                                        })
+                                        .map(|(index, symbol)| (index, symbol.name.clone()))
+                                        .collect();
+                                    if names.is_empty() {
+                                        ui.label("No symbols match the search.");
+                                    }
+                                    for (index, name) in names {
+                                        if ui
+                                            .selectable_label(state.selected == Some(index), name)
+                                            .clicked()
+                                        {
+                                            state.selected = Some(index);
+                                            state.error = None;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.separator();
+                        ui.vertical(|ui| {
+                            ui.set_min_width(780.0);
+                            let mut dirty = false;
+                            let mut add_pin = false;
+                            let mut remove_pin = None;
+                            let mut add_property = false;
+                            let mut remove_property = None;
+                            let mut add_graphic = None;
+                            let mut remove_graphic = None;
+                            if let Some(symbol) = state.selected_symbol_mut() {
+                                ui.horizontal(|ui| {
+                                    ui.label("Name");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut symbol.name)
+                                                .desired_width(200.0),
+                                        )
+                                        .changed()
+                                    {
+                                        dirty = true;
+                                    }
+                                    if ui.checkbox(&mut symbol.power, "Power symbol").changed() {
+                                        dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut symbol.pin_names_visible, "Show pin names")
+                                        .changed()
+                                    {
+                                        dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut symbol.pin_numbers_visible,
+                                            "Show pin numbers",
+                                        )
+                                        .changed()
+                                    {
+                                        dirty = true;
+                                    }
+                                    ui.label("Pin name offset");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut symbol.pin_name_offset)
+                                                .speed(0.01)
+                                                .range(0.0..=5.0)
+                                                .suffix(" mm"),
+                                        )
+                                        .changed()
+                                    {
+                                        dirty = true;
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Fields").strong());
+                                    if ui.button("Add Field").clicked() {
+                                        add_property = true;
+                                    }
+                                });
+                                egui::ScrollArea::vertical()
+                                    .id_salt("kaicad-symbol-editor-fields")
+                                    .max_height(120.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("kaicad-symbol-editor-fields-grid")
+                                            .striped(true)
+                                            .spacing([8.0, 4.0])
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("Name").strong());
+                                                ui.label(RichText::new("Value").strong());
+                                                ui.label("");
+                                                ui.end_row();
+                                                for (index, property) in
+                                                    symbol.properties.iter_mut().enumerate()
+                                                {
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut property.name,
+                                                            )
+                                                            .desired_width(130.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut property.value,
+                                                            )
+                                                            .desired_width(260.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui.button("Delete").clicked() {
+                                                        remove_property = Some(index);
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Pins").strong());
+                                    if ui.button("Add Pin").clicked() {
+                                        add_pin = true;
+                                    }
+                                });
+                                egui::ScrollArea::vertical()
+                                    .id_salt("kaicad-symbol-editor-pins")
+                                    .max_height(190.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("kaicad-symbol-editor-pins-grid")
+                                            .striped(true)
+                                            .spacing([6.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for header in [
+                                                    "Number", "Name", "Type", "Angle", "X", "Y",
+                                                    "Length", "Visible", "",
+                                                ] {
+                                                    ui.label(RichText::new(header).strong());
+                                                }
+                                                ui.end_row();
+                                                for (index, pin) in
+                                                    symbol.pins.iter_mut().enumerate()
+                                                {
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut pin.number,
+                                                            )
+                                                            .desired_width(46.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut pin.name,
+                                                            )
+                                                            .desired_width(76.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    egui::ComboBox::from_id_salt((
+                                                        "kaicad-symbol-editor-pin-type",
+                                                        index,
+                                                    ))
+                                                    .selected_text(pin_type_dialog_label(
+                                                        pin.electrical_type,
+                                                    ))
+                                                    .width(108.0)
+                                                    .show_ui(ui, |ui| {
+                                                        for electrical_type in SHEET_PIN_TYPES {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    pin.electrical_type
+                                                                        == electrical_type,
+                                                                    pin_type_dialog_label(
+                                                                        electrical_type,
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                pin.electrical_type =
+                                                                    electrical_type;
+                                                                dirty = true;
+                                                            }
+                                                        }
+                                                    });
+                                                    egui::ComboBox::from_id_salt((
+                                                        "kaicad-symbol-editor-pin-angle",
+                                                        index,
+                                                    ))
+                                                    .selected_text(format!(
+                                                        "{}",
+                                                        pin.position.angle as i32
+                                                    ))
+                                                    .width(52.0)
+                                                    .show_ui(ui, |ui| {
+                                                        for angle in [0.0_f64, 90.0, 180.0, 270.0] {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    (pin.position.angle - angle)
+                                                                        .abs()
+                                                                        < 1e-6,
+                                                                    format!("{} ", angle as i32),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                pin.position.angle = angle;
+                                                                dirty = true;
+                                                            }
+                                                        }
+                                                    });
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut pin.position.x,
+                                                            )
+                                                            .speed(0.1)
+                                                            .suffix(" mm"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(
+                                                                &mut pin.position.y,
+                                                            )
+                                                            .speed(0.1)
+                                                            .suffix(" mm"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut pin.length)
+                                                                .speed(0.1)
+                                                                .range(0.01..=50.0)
+                                                                .suffix(" mm"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                    if ui.checkbox(&mut pin.visible, "").changed() {
+                                                        dirty = true;
+                                                    }
+                                                    if ui.button("Delete").clicked() {
+                                                        remove_pin = Some(index);
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Graphics").strong());
+                                    if ui.button("Add Rectangle").clicked() {
+                                        add_graphic = Some(0);
+                                    }
+                                    if ui.button("Add Circle").clicked() {
+                                        add_graphic = Some(1);
+                                    }
+                                    if ui.button("Add Line").clicked() {
+                                        add_graphic = Some(2);
+                                    }
+                                    if ui.button("Add Text").clicked() {
+                                        add_graphic = Some(3);
+                                    }
+                                });
+                                egui::ScrollArea::vertical()
+                                    .id_salt("kaicad-symbol-editor-graphics")
+                                    .max_height(100.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for (index, graphic) in
+                                            symbol.graphics.iter_mut().enumerate()
+                                        {
+                                            ui.horizontal(|ui| {
+                                                match graphic {
+                                                    core::symbol::SymbolGraphic::Rectangle {
+                                                        start,
+                                                        end,
+                                                        ..
+                                                    } => {
+                                                        ui.label("Rectangle Start");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut start.x)
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut start.y)
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        ui.label("End");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut end.x)
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut end.y)
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                    }
+                                                    core::symbol::SymbolGraphic::Circle {
+                                                        center,
+                                                        radius,
+                                                        ..
+                                                    } => {
+                                                        ui.label("Circle Center");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut center.x)
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut center.y)
+                                                                    .speed(0.1)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        ui.label("Radius");
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(radius)
+                                                                    .speed(0.1)
+                                                                    .range(0.01..=50.0)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                    }
+                                                    core::symbol::SymbolGraphic::Polyline {
+                                                        points,
+                                                        ..
+                                                    } => {
+                                                        ui.label(format!(
+                                                            "Line ({} points)",
+                                                            points.len()
+                                                        ));
+                                                    }
+                                                    core::symbol::SymbolGraphic::Arc { .. } => {
+                                                        ui.label("Arc (start/mid/end)");
+                                                    }
+                                                    core::symbol::SymbolGraphic::Text {
+                                                        text,
+                                                        position,
+                                                        rotation,
+                                                        font_size,
+                                                        ..
+                                                    } => {
+                                                        ui.label("Text");
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(text)
+                                                                    .desired_width(120.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut position.x,
+                                                                )
+                                                                .speed(0.1)
+                                                                .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut position.y,
+                                                                )
+                                                                .speed(0.1)
+                                                                .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(rotation)
+                                                                    .speed(1.0)
+                                                                    .range(0.0..=360.0)
+                                                                    .suffix(" deg"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(font_size)
+                                                                    .speed(0.01)
+                                                                    .range(0.1..=20.0)
+                                                                    .suffix(" mm"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                        }
+                                                    }
+                                                }
+                                                if ui.button("Delete").clicked() {
+                                                    remove_graphic = Some(index);
+                                                }
+                                            });
+                                        }
+                                    });
+                            } else {
+                                ui.label("Select a symbol to edit it.");
+                            }
+                            if dirty {
+                                state.mark_selected_dirty();
+                            }
+                            if add_property && let Some(symbol) = state.selected_symbol_mut() {
+                                let mut index = symbol.properties.len() + 1;
+                                let name = loop {
+                                    let candidate = format!("Field{index}");
+                                    if !symbol
+                                        .properties
+                                        .iter()
+                                        .any(|property| property.name == candidate)
+                                    {
+                                        break candidate;
+                                    }
+                                    index += 1;
+                                };
+                                symbol.properties.push(core::component::ComponentProperty {
+                                    name,
+                                    value: String::new(),
+                                });
+                                state.mark_selected_dirty();
+                            }
+                            if let Some(index) = remove_property {
+                                if let Some(symbol) = state.selected_symbol_mut()
+                                    && index < symbol.properties.len()
+                                {
+                                    symbol.properties.remove(index);
+                                    state.mark_selected_dirty();
+                                }
+                            }
+                            if add_pin && let Err(error) = state.add_pin() {
+                                state.error = Some(error);
+                            }
+                            if let Some(index) = remove_pin {
+                                state.remove_pin(index);
+                            }
+                            if let Some(kind) = add_graphic
+                                && let Some(symbol) = state.selected_symbol_mut()
+                            {
+                                let style = core::symbol::SymbolGraphicStyle::default();
+                                let graphic = match kind {
+                                    0 => core::symbol::SymbolGraphic::Rectangle {
+                                        start: Point::new(-2.54, 2.54),
+                                        end: Point::new(2.54, -2.54),
+                                        style,
+                                    },
+                                    1 => core::symbol::SymbolGraphic::Circle {
+                                        center: Point::new(0.0, 0.0),
+                                        radius: 1.27,
+                                        style,
+                                    },
+                                    2 => core::symbol::SymbolGraphic::Polyline {
+                                        points: vec![Point::new(-2.54, 0.0), Point::new(2.54, 0.0)],
+                                        style,
+                                    },
+                                    _ => core::symbol::SymbolGraphic::Text {
+                                        text: "Text".to_string(),
+                                        position: Point::new(0.0, 0.0),
+                                        rotation: 0.0,
+                                        font_size: 1.27,
+                                        justify_left: false,
+                                        justify_right: false,
+                                        justify_top: false,
+                                        justify_bottom: false,
+                                        hidden: false,
+                                        style,
+                                    },
+                                };
+                                symbol.graphics.push(graphic);
+                                state.mark_selected_dirty();
+                            }
+                            if let Some(index) = remove_graphic
+                                && let Some(symbol) = state.selected_symbol_mut()
+                                && index < symbol.graphics.len()
+                            {
+                                symbol.graphics.remove(index);
+                                state.mark_selected_dirty();
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Embedded Files").strong());
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.embed_path)
+                                        .hint_text("Path to a file to embed")
+                                        .desired_width(360.0),
+                                );
+                                if ui.button("Add File").clicked() {
+                                    let path = state.embed_path.trim().to_string();
+                                    if path.is_empty() {
+                                        state.error =
+                                            Some("Enter a file path to embed.".to_string());
+                                    } else {
+                                        match crate::symbol_editor::read_embedded_file(Path::new(
+                                            &path,
+                                        )) {
+                                            Ok(file) => {
+                                                let duplicate =
+                                                    state.selected_symbol().is_some_and(|symbol| {
+                                                        symbol
+                                                            .embedded_files
+                                                            .iter()
+                                                            .any(|item| item.name == file.name)
+                                                    });
+                                                if duplicate {
+                                                    state.error = Some(format!(
+                                                        "A file named {} is already embedded.",
+                                                        file.name
+                                                    ));
+                                                } else {
+                                                    if let Some(symbol) =
+                                                        state.selected_symbol_mut()
+                                                    {
+                                                        symbol.embedded_files.push(file);
+                                                    }
+                                                    state.embed_path.clear();
+                                                    state.error = None;
+                                                    state.mark_selected_dirty();
+                                                }
+                                            }
+                                            Err(error) => state.error = Some(error),
+                                        }
+                                    }
+                                }
+                            });
+                            {
+                                let mut remove = None;
+                                if let Some(symbol) = state.selected_symbol() {
+                                    if symbol.embedded_files.is_empty() {
+                                        ui.label(RichText::new("No embedded files.").weak());
+                                    }
+                                    for (index, file) in symbol.embedded_files.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(&file.name);
+                                            ui.label(RichText::new(&file.file_type).weak());
+                                            let bytes = crate::schematic::base64_decode(&file.data)
+                                                .map_or(0, |bytes| bytes.len());
+                                            ui.label(format!("{bytes} B"));
+                                            if ui.button("Delete").clicked() {
+                                                remove = Some(index);
+                                            }
+                                        });
+                                    }
+                                }
+                                if let Some(index) = remove {
+                                    if let Some(symbol) = state.selected_symbol_mut()
+                                        && index < symbol.embedded_files.len()
+                                    {
+                                        symbol.embedded_files.remove(index);
+                                    }
+                                    state.mark_selected_dirty();
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        if save {
+            if let Err(error) = state.save() {
+                state.error = Some(error);
+            } else {
+                self.refresh_schematic_catalog();
+            }
+        }
+        if !open || close {
+            self.symbol_editor = None;
+        } else {
+            self.symbol_editor = Some(state);
+        }
     }
 
     fn open_symbol_library_manager(&mut self) {
@@ -20559,6 +21440,7 @@ impl eframe::App for StudioApp {
                 self.jobset_window(ctx);
                 self.local_history_window(ctx);
                 self.symbol_library_manager_window(ctx);
+                self.symbol_editor_window(ctx);
                 return;
             }
         }
@@ -20595,6 +21477,7 @@ impl eframe::App for StudioApp {
         self.bus_alias_editor_window(ctx);
         self.increment_annotations_window(ctx);
         self.symbol_library_manager_window(ctx);
+        self.symbol_editor_window(ctx);
         self.update_symbols_window(ctx);
         self.symbol_compare_window(ctx);
         self.schematic_compare_window(ctx);
@@ -21598,6 +22481,7 @@ fn draw_symbol_component(
     show_hidden_fields: bool,
     show_hidden_pins: bool,
     selected_pin: Option<usize>,
+    field_preview: Option<(&str, Point)>,
     palette: &theme::SchematicColors,
 ) {
     let map = |p: Point| {
@@ -21876,9 +22760,15 @@ fn draw_symbol_component(
         let align = egui::Align2([horizontal, vertical]);
         let font = crate::schematic_canvas::text_size(transform, placement.font_size);
         let angle = -draw_rotation.to_radians() as f32;
+        let position = field_preview
+            .filter(|(name, _)| *name == placement.name)
+            .map(|(_, delta)| {
+                Point::new(placement.position.x + delta.x, placement.position.y + delta.y)
+            })
+            .unwrap_or(placement.position);
         draw_anchored_styled_text(
             painter,
-            map(placement.position),
+            map(position),
             align,
             angle,
             &text,
@@ -22081,6 +22971,12 @@ fn draw_schematic(
             _ => None,
         });
         let offset = preview_offset(SchematicSelection::Component(component.id));
+        let field_preview = preview.and_then(|drag| {
+            drag.field
+                .as_ref()
+                .filter(|field| field.component == component.id)
+                .map(|field| (field.name.as_str(), drag.delta))
+        });
         let symbol = resolve_schematic_symbol(data, component);
         if let Some(symbol) = symbol {
             draw_symbol_component(
@@ -22094,6 +22990,7 @@ fn draw_schematic(
                 show_hidden_fields,
                 show_hidden_pins,
                 selected_pin,
+                field_preview,
                 palette,
             );
         } else {
@@ -24175,23 +25072,79 @@ fn symbol_properties_pin_functions_page(
         });
 }
 
-fn symbol_properties_embedded_files_page(ui: &mut egui::Ui, size: egui::Vec2) {
-    let (page_rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let list_rect = page_rect.shrink2(egui::vec2(8.0, 8.0));
-    ui.painter().rect_filled(list_rect, 0.0, Color32::from_rgb(40, 40, 40));
-    ui.painter().rect_stroke(
-        list_rect,
-        0.0,
-        egui::Stroke::new(1.0_f32, theme::BORDER),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        list_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "No embedded files.",
-        egui::FontId::proportional(12.0),
-        theme::TEXT_MUTED,
-    );
+fn symbol_properties_embedded_files_page(
+    ui: &mut egui::Ui,
+    dialog: &mut SymbolPropertiesDialog,
+    size: egui::Vec2,
+) {
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.label("Files embedded in this symbol:");
+        ui.horizontal(|ui| {
+            ui.label("File");
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.embedded_path)
+                    .hint_text("Path to a file to embed")
+                    .desired_width(360.0),
+            );
+            if ui.button("Add File...").clicked() {
+                let path = dialog.embedded_path.trim().to_string();
+                if path.is_empty() {
+                    dialog.error = Some("Enter a file path to embed.".to_string());
+                } else {
+                    match crate::symbol_editor::read_embedded_file(Path::new(&path)) {
+                        Ok(file) => {
+                            if dialog.embedded_files.iter().any(|item| item.name == file.name) {
+                                dialog.error = Some(format!(
+                                    "A file named {} is already embedded.",
+                                    file.name
+                                ));
+                            } else {
+                                dialog.embedded_files.push(file);
+                                dialog.embedded_path.clear();
+                                dialog.error = None;
+                            }
+                        }
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("kaicad-symbol-properties-embedded-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if dialog.embedded_files.is_empty() {
+                    ui.label(RichText::new("No embedded files.").weak());
+                    return;
+                }
+                let mut remove = None;
+                egui::Grid::new("kaicad-symbol-properties-embedded-grid")
+                    .striped(true)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").strong());
+                        ui.label(RichText::new("Type").strong());
+                        ui.label(RichText::new("Size").strong());
+                        ui.label("");
+                        ui.end_row();
+                        for (index, file) in dialog.embedded_files.iter().enumerate() {
+                            ui.label(&file.name);
+                            ui.label(&file.file_type);
+                            let bytes = crate::schematic::base64_decode(&file.data)
+                                .map_or(0, |bytes| bytes.len());
+                            ui.label(format!("{bytes} B"));
+                            if ui.button("Remove").clicked() {
+                                remove = Some(index);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if let Some(index) = remove {
+                    dialog.embedded_files.remove(index);
+                }
+            });
+    });
 }
 
 fn symbol_properties_bottom_bar(
@@ -30635,6 +31588,236 @@ mod tests {
                 .any(|entry| entry.detail.contains("2 libraries"))
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn symbol_editor_action_opens_edits_and_saves_library_symbol() {
+        let directory = temp_dir();
+        write_test_symbol_library(&directory, "parts", "R", "R");
+        let (project_path, root_path) = write_library_project(&directory, &[("Parts", "parts")]);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project_path);
+        app.open_schematic(root_path);
+        app.run_schematic_action(SchematicAction::SymbolEditor);
+        app.symbol_editor.as_mut().expect("editor").select_symbol("R");
+        let state = app.symbol_editor.as_ref().expect("symbol editor opened");
+        assert_eq!(state.libraries.len(), 1);
+        assert_eq!(state.libraries[0].nickname, "Parts");
+        let library = state.library.as_ref().expect("library loaded");
+        assert_eq!(library.symbols.len(), 1);
+        assert_eq!(library.symbols[0].name, "R");
+        assert_eq!(library.symbols[0].pins.len(), 2);
+        assert_eq!(state.selected_symbol().expect("selected").name, "R");
+
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.symbol_editor_window(ctx));
+        let output = context.run(input(), |ctx| app.symbol_editor_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Symbol Editor",
+            "New Symbol",
+            "Delete Symbol",
+            "Save Library",
+            "Close",
+            "Fields",
+            "Pins",
+            "Graphics",
+            "Add Pin",
+            "Add Rectangle",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing symbol editor label {label:?} in {texts:?}"
+            );
+        }
+        {
+            let state = app.symbol_editor.as_mut().expect("state");
+            state
+                .selected_symbol_mut()
+                .expect("selected")
+                .properties
+                .iter_mut()
+                .find(|property| property.name == "Value")
+                .expect("Value")
+                .value = "47k".to_string();
+            state.mark_selected_dirty();
+            state.add_pin().expect("add pin");
+            let status = state.save().expect("save library");
+            assert!(status.contains("1 changed"), "{status}");
+        }
+        let saved = std::fs::read_to_string(directory.join("parts.kicad_sym")).expect("saved");
+        assert!(saved.contains("\"47k\""), "{saved}");
+        assert_eq!(
+            app.symbol_editor
+                .as_ref()
+                .expect("state")
+                .selected_symbol()
+                .expect("reloaded")
+                .pins
+                .len(),
+            3
+        );
+        assert!(app.schematic_catalog.find("Parts:R").is_some());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn symbol_properties_embedded_files_tab_adds_saves_and_undoes_file() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(&fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.open_symbol_properties_dialog();
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        {
+            let dialog = app.symbol_properties_dialog.as_mut().expect("dialog");
+            dialog.tab = SymbolPropertiesTab::EmbeddedFiles;
+            dialog.embedded_files.push(core::symbol::SymbolEmbeddedFile {
+                name: "model.lib".to_string(),
+                file_type: "text/plain".to_string(),
+                data: crate::schematic::base64_encode(b"* model\n"),
+            });
+        }
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.symbol_properties_window(ctx));
+        let output = context.run(input(), |ctx| app.symbol_properties_window(ctx));
+        let texts = rendered_text(&output);
+        assert!(texts.iter().any(|text| text == "model.lib"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Add File..."), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "text/plain"), "{texts:?}");
+        assert!(app.apply_symbol_properties_dialog());
+        let document = app.schematic.as_ref().expect("schematic");
+        let component = document
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+            .expect("component");
+        let symbol = super::resolve_schematic_symbol(document.data(), component).expect("symbol");
+        assert_eq!(symbol.embedded_files.len(), 1);
+        assert_eq!(symbol.embedded_files[0].name, "model.lib");
+        assert_eq!(document.undo_len(), undo_before + 1);
+        app.undo_schematic();
+        let document = app.schematic.as_ref().expect("schematic");
+        let component = document
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+            .expect("component");
+        let symbol = super::resolve_schematic_symbol(document.data(), component).expect("symbol");
+        assert!(symbol.embedded_files.is_empty());
+    }
+
+    #[test]
+    fn field_drag_moves_only_the_field_with_grid_snap_and_undo() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(&fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        let (component_id, original_value, original_reference, value_position) = {
+            let component = &app.schematic.as_ref().expect("schematic").data().components[0];
+            let value = component
+                .property_placements
+                .iter()
+                .find(|placement| placement.name == "Value")
+                .expect("Value placement");
+            let reference = component
+                .property_placements
+                .iter()
+                .find(|placement| placement.name == "Reference")
+                .expect("Reference placement");
+            (component.id, value.position, reference.position, value.position)
+        };
+        let undo_before = app.schematic.as_ref().expect("schematic").undo_len();
+        {
+            let document = app.schematic.as_mut().expect("schematic");
+            assert_eq!(
+                document.field_at(value_position, 0.5, false),
+                Some((component_id, "Value".to_string()))
+            );
+            assert_eq!(
+                document.select_at(value_position, 0.5),
+                Some(SchematicSelection::Component(component_id))
+            );
+        }
+        let transform = {
+            let document = app.schematic.as_ref().expect("schematic");
+            SchematicTransform::for_view(document.data(), 1184.0, 784.0, document.view())
+                .expect("transform")
+        };
+        let rect = schematic_canvas_rect();
+        let pointer = schematic_canvas_point(&transform, value_position);
+        assert!(app.begin_schematic_drag(&transform, pointer, rect));
+        let drag = app.schematic_drag.as_ref().expect("drag");
+        assert!(
+            drag.field
+                .as_ref()
+                .is_some_and(|field| field.name == "Value" && field.component == component_id)
+        );
+        app.update_schematic_drag_preview(
+            Point::new(value_position.x + 2.54, value_position.y),
+            true,
+        );
+        let drag = app.schematic_drag.take().expect("drag");
+        app.commit_schematic_drag(drag);
+        let document = app.schematic.as_ref().expect("schematic");
+        let component = document
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+            .expect("component");
+        let moved = component
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Value")
+            .expect("Value placement");
+        assert!((moved.position.x - (value_position.x + 2.54)).abs() < 1e-6);
+        assert!((moved.position.y - value_position.y).abs() < 1e-6);
+        let reference = component
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Reference")
+            .expect("Reference placement");
+        assert_eq!(reference.position, original_reference);
+        assert_eq!(component.placement.position, Point::new(50.0, 50.0));
+        assert_eq!(document.undo_len(), undo_before + 1);
+        app.undo_schematic();
+        let document = app.schematic.as_ref().expect("schematic");
+        let component = document
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+            .expect("component");
+        let value = component
+            .property_placements
+            .iter()
+            .find(|placement| placement.name == "Value")
+            .expect("Value placement");
+        assert_eq!(value.position, original_value);
     }
 
     #[test]

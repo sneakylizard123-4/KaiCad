@@ -66,6 +66,9 @@ pub struct Symbol {
     /// Whether a power symbol is marked global (`(power global)`).
     #[serde(default)]
     pub power_global: bool,
+    /// Files embedded in the symbol definition, such as models or datasheets.
+    #[serde(default)]
+    pub embedded_files: Vec<SymbolEmbeddedFile>,
 }
 
 impl Default for Symbol {
@@ -82,8 +85,22 @@ impl Default for Symbol {
             properties: Vec::new(),
             power: false,
             power_global: false,
+            embedded_files: Vec::new(),
         }
     }
+}
+
+/// A file embedded in a symbol definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolEmbeddedFile {
+    /// File name stored in the library.
+    pub name: String,
+    /// MIME type stored with the file.
+    #[serde(default)]
+    pub file_type: String,
+    /// File bytes encoded as base64 text.
+    #[serde(default)]
+    pub data: String,
 }
 
 /// A supported symbol draw item.
