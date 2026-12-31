@@ -29,14 +29,15 @@ pub use library_table::{
     save_library_table, write_library_table,
 };
 pub use pcb::{
-    FootprintImport, PcbImport, load_footprint, load_pcb, parse_footprint, parse_pcb,
-    save_footprint, save_pcb, write_footprint, write_pcb,
+    FootprintImport, PcbImport, footprint_property_fields, load_footprint, load_pcb,
+    parse_footprint, parse_pcb, save_footprint, save_pcb, write_footprint, write_pcb,
 };
 pub use project::ProjectBundle;
 pub use schematic::{
-    ProjectFile, SchematicImport, SchematicTitleBlock, load_schematic, load_schematic_hierarchy,
-    paper_size_mm, parse_schematic, read_title_block, save_schematic, save_schematic_hierarchy,
-    set_embedded_symbol, sheet_document, write_schematic, write_title_block,
+    NetClassPattern, ProjectFile, SchematicImport, SchematicTitleBlock, load_schematic,
+    load_schematic_hierarchy, paper_size_mm, parse_schematic, read_title_block, save_schematic,
+    save_schematic_hierarchy, set_embedded_symbol, sheet_document, wildcard_match, write_schematic,
+    write_title_block,
 };
 use uuid::Uuid;
 
@@ -161,6 +162,104 @@ pub fn write_symbol_library_with_source(
     changed: &[String],
     removed: &[String],
 ) -> Result<String, ParseError> {
+    write_symbol_library_with_source_and_extends(
+        library,
+        source,
+        changed,
+        removed,
+        &BTreeMap::new(),
+    )
+}
+
+/// Read the `(extends "base")` map from a `.kicad_sym` source file.
+///
+pub fn symbol_extends(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>, ParseError> {
+    let source = std::fs::read_to_string(path)?;
+    symbol_extends_from_source(&source)
+}
+
+/// Read the `(extends "base")` map from `.kicad_sym` text.
+///
+pub fn symbol_extends_from_source(source: &str) -> Result<BTreeMap<String, String>, ParseError> {
+    let root = parse_document(source)?;
+    let items =
+        root.items().ok_or_else(|| ParseError::Syntax("expected a top-level list".to_string()))?;
+    if items.first().and_then(SExpr::atom) != Some("kicad_symbol_lib") {
+        return Err(ParseError::Unsupported("expected a kicad_symbol_lib document".to_string()));
+    }
+    let mut extends = BTreeMap::new();
+    for item in items.iter().skip(1) {
+        if item.head() != Some("symbol") {
+            continue;
+        }
+        let Some(name) = item.items().and_then(|values| values.get(1)).and_then(SExpr::atom) else {
+            continue;
+        };
+        if let Some(base) = item
+            .child("extends")
+            .and_then(|values| values.get(1))
+            .and_then(SExpr::atom)
+            .map(|value| value.rsplit(':').next().unwrap_or(value).to_string())
+        {
+            extends.insert(name.to_string(), base);
+        }
+    }
+    Ok(extends)
+}
+
+fn symbol_expression_with_extends(
+    symbol: &Symbol,
+    base: Option<&str>,
+) -> Result<SExpr, ParseError> {
+    let Some(base) = base.filter(|base| !base.trim().is_empty()) else {
+        return Ok(schematic::symbol_expression(symbol));
+    };
+    let mut output = String::new();
+    output.push_str(&format!("(symbol {}\n", quote_symbol_text(&symbol.name)));
+    output.push_str(&format!("  (extends {})\n", quote_symbol_text(base)));
+    for property in &symbol.properties {
+        output.push_str(&format!(
+            "  (property {} {} (at 0 0 0) (effects (font (size 1.27 1.27))))\n",
+            quote_symbol_text(&property.name),
+            quote_symbol_text(&property.value)
+        ));
+    }
+    output.push_str(")\n");
+    parse_document(&output)
+}
+
+fn quote_symbol_text(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Render a symbol library, preserving extends relationships.
+///
+pub fn write_symbol_library_with_extends(
+    library: &SymbolLibrary,
+    extends: &BTreeMap<String, String>,
+) -> Result<String, ParseError> {
+    let mut output = String::from("(kicad_symbol_lib (version 20231120) (generator kaicad)\n");
+    for symbol in &library.symbols {
+        let expression =
+            symbol_expression_with_extends(symbol, extends.get(&symbol.name).map(String::as_str))?;
+        output.push_str("  ");
+        output.push_str(&expression.to_source());
+        output.push('\n');
+    }
+    output.push_str(")\n");
+    Ok(output)
+}
+
+/// Render a `.kicad_sym` document and preserve `extends` relationships.
+///
+pub fn write_symbol_library_with_source_and_extends(
+    library: &SymbolLibrary,
+    source: &str,
+    changed: &[String],
+    removed: &[String],
+    extends: &BTreeMap<String, String>,
+) -> Result<String, ParseError> {
     let root = parse_document(source)?;
     let items =
         root.items().ok_or_else(|| ParseError::Syntax("expected a top-level list".to_string()))?;
@@ -190,7 +289,10 @@ pub fn write_symbol_library_with_source(
             }
             if changed_names.contains(name.as_str()) {
                 if let Some(symbol) = library.symbols.iter().find(|item| item.name == name) {
-                    children.push(schematic::symbol_expression(symbol));
+                    children.push(symbol_expression_with_extends(
+                        symbol,
+                        extends.get(&name).map(String::as_str),
+                    )?);
                     written.insert(name);
                 }
                 continue;
@@ -206,7 +308,10 @@ pub fn write_symbol_library_with_source(
             continue;
         }
         if let Some(symbol) = library.symbols.iter().find(|item| item.name == *name) {
-            children.push(schematic::symbol_expression(symbol));
+            children.push(symbol_expression_with_extends(
+                symbol,
+                extends.get(*name).map(String::as_str),
+            )?);
         }
     }
     let mut output = String::from("(kicad_symbol_lib");
@@ -229,6 +334,18 @@ pub fn save_symbol_library(
     changed: &[String],
     removed: &[String],
 ) -> Result<(), ParseError> {
+    save_symbol_library_with_extends(path, library, changed, removed, &BTreeMap::new())
+}
+
+/// Save a symbol library and preserve derived-symbol `extends` links.
+///
+pub fn save_symbol_library_with_extends(
+    path: impl AsRef<Path>,
+    library: &SymbolLibrary,
+    changed: &[String],
+    removed: &[String],
+    extends: &BTreeMap<String, String>,
+) -> Result<(), ParseError> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -237,8 +354,10 @@ pub fn save_symbol_library(
     }
     let existing = std::fs::read_to_string(path).ok();
     let text = match existing.as_deref() {
-        Some(source) => write_symbol_library_with_source(library, source, changed, removed)?,
-        None => write_symbol_library(library)?,
+        Some(source) => write_symbol_library_with_source_and_extends(
+            library, source, changed, removed, extends,
+        )?,
+        None => write_symbol_library_with_extends(library, extends)?,
     };
     if let Some(source) = existing {
         let backup = path.with_extension("kicad_sym.bak");
@@ -1577,5 +1696,65 @@ mod tests {
         assert_eq!(reparsed.symbols[0].embedded_files.len(), 2);
         assert_eq!(reparsed.symbols[0].embedded_files[1].name, "chart.png");
         assert_eq!(reparsed.symbols[0].embedded_files[1].data, "iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn derived_symbol_extends_round_trip_keeps_relationship() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("Device.kicad_sym");
+        std::fs::write(
+            &path,
+            fixture(
+                r#"(symbol "Base" (property "Reference" "U") (property "Value" "Base")
+                     (symbol "Base_1_1"
+                       (pin passive line (at -5.08 0 0) (length 2.54) (name "IN") (number "1"))))
+                   (symbol "Variant" (extends "Base")
+                     (property "Reference" "U") (property "Value" "Variant"))"#,
+            ),
+        )
+        .expect("write fixture");
+        let extends = super::symbol_extends(&path).expect("read extends");
+        assert_eq!(extends.get("Variant").map(String::as_str), Some("Base"));
+        let mut library = parse_symbol_library(&path).expect("parse");
+        let variant =
+            library.symbols.iter().find(|symbol| symbol.name == "Variant").expect("variant");
+        assert_eq!(variant.pins.len(), 1);
+        assert_eq!(variant.pins[0].name, "IN");
+        let variant =
+            library.symbols.iter_mut().find(|symbol| symbol.name == "Variant").expect("variant");
+        variant
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "Value")
+            .expect("Value")
+            .value = "Variant2".to_string();
+        super::save_symbol_library_with_extends(
+            &path,
+            &library,
+            &["Variant".to_string()],
+            &[],
+            &extends,
+        )
+        .expect("save library");
+        let saved = std::fs::read_to_string(&path).expect("read saved");
+        assert!(saved.contains("(extends \"Base\")"), "{saved}");
+        assert!(
+            !saved.contains("Variant_1_1"),
+            "derived symbol should not duplicate pins: {saved}"
+        );
+        let reloaded = parse_symbol_library(&path).expect("reload");
+        let variant =
+            reloaded.symbols.iter().find(|symbol| symbol.name == "Variant").expect("variant");
+        assert_eq!(variant.pins.len(), 1);
+        assert_eq!(
+            variant
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .map(|p| p.value.as_str()),
+            Some("Variant2")
+        );
+        let extends = super::symbol_extends(&path).expect("reload extends");
+        assert_eq!(extends.get("Variant").map(String::as_str), Some("Base"));
     }
 }

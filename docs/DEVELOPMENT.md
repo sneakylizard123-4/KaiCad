@@ -151,16 +151,16 @@ benchmarks; a bare `cargo check` misses them.
 
 ## Tests
 
-`cargo test --workspace` currently runs **819 tests**, all passing:
+`cargo test --workspace` currently runs **854 tests**, all passing:
 
 | Suite | Tests |
 |-------|------:|
 | `ai` (`src/lib.rs`) | 12 |
 | `collab` (`src/lib.rs`) | 27 |
 | `core` (`src/tests.rs`, `edit.rs`, `history.rs` and inline modules) | 71 |
-| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `symbol_editor.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 324 |
-| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 86 |
-| `pcb` (`src/lib.rs`, `drc.rs`, `routing.rs`, `board.rs`, `ratsnest.rs` and modules) | 131 |
+| `gui` (`src/app.rs`, `editor.rs`, `file_picker.rs`, `footprint_catalog.rs`, `launcher.rs`, `launcher_ui.rs`, `local_history.rs`, `project_tree.rs`, `schematic.rs`, `schematic_compare.rs`, `schematic_library.rs`, `schematic_menu.rs`, `schematic_plot.rs`, `symbol_editor.rs`, `theme.rs`, `icons.rs`, `workspace.rs`, `demo.rs`, `document.rs`) | 352 |
+| `kicad-parser` (`src/lib.rs`, `pcb.rs`, `schematic.rs`, `project.rs`, `library_table.rs`, corpus tests) | 91 |
+| `pcb` (`src/lib.rs`, `annotation.rs`, `drc.rs`, `routing.rs`, `board.rs`, `ratsnest.rs` and modules) | 133 |
 | `plugin` (`src/lib.rs` and inline modules) | 18 |
 | `renderer` (`src/lib.rs`, `framebuffer.rs`, `stroke_font.rs` and modules) | 35 |
 | `schematic` (`src/lib.rs` and modules) | 55 |
@@ -360,13 +360,25 @@ global ones, which shadow installed defaults. File → Plot writes SVG, PDF,
 PostScript or HPGL, or all loaded sheets as a bundle. Lasso selection selects fully
 enclosed objects with a freehand polygon; the Net Navigator lists derived
 class assignments; pin-conflict pair overrides and net-class precedence edit in
-Preferences/Schematic Setup. Pin selection, schematic-to-PCB track/clearance rule
-transfer, class-driven colors/DRC, complete rule-area semantics, remaining
-graphic tool dialogs and text boxes/tables/images, derived symbols and a full
-symbol library manager/editor, back annotation and cross-probing are not
-implemented. Forward annotation (Tools → Update PCB from Schematic... or `F8`)
-updates footprints, values, nets, pad nets and net-class membership (with the
-configured precedence) in the project board by reference designator.
+Preferences/Schematic Setup. Pin selection, pin drag semantics, drag-net
+collision markers, derived symbols, user system library tables, File → Print,
+side-by-side Compare, two-way cross-probing (with sibling project/board loading
+on direct open), footprint path links, reference/value back annotation,
+Change Symbols, Rescue Symbols and Remap Legacy Library Symbols (UI-43),
+footprint-assignment/matching-field back annotation and the forward-annotation
+options dialog (UI-44), plus missing-field creation, the removal preview,
+project net-class limit transfer and all-sheet/graphic compare overlays
+(UI-45), and geographic board re-annotation, CMP footprint-association
+files and pad-net/track back annotation (UI-46), plus editable project
+net-class patterns and explicit assignments applied by forward annotation
+(UI-47), are implemented. Class-driven colors/DRC, complete rule-area
+semantics, remaining graphic tool dialogs and text boxes/tables/images and a
+full symbol library manager/editor are not implemented. Forward annotation (Tools → Update PCB
+from Schematic... or `F8`) opens an options dialog with a removal preview and
+updates footprints, values, nets, pad nets, net-class limits and net-class
+membership (with the configured precedence) in the project board, matching
+footprints by path first and then reference designator unless
+re-link-by-reference is chosen.
 
 In the 2D board view, select **Route**, a copper layer, a net and a width, then
 click a start point and a destination. A click within 2 mm of a pad snaps to its
@@ -427,14 +439,24 @@ inside schematics or project-wide file navigation yet.
 | Drop a file on the window | open that board |
 
 Current limits: footprint, pad and via editing are not implemented; the 3D
-view auto-fits the board while the 2D views support zoom and pan; schematic
-drag-net collision handling, remaining graphic
-tool dialogs and text boxes/tables/images, schematic-to-PCB track/clearance
-rule transfer, class-driven colors/DRC, complete
-rule-area semantics, pin selection, derived symbols and a full symbol library
-manager/editor beyond
-the dialog editor, and
-full import/export workflows are not implemented; back annotation and cross-probing are not implemented (forward annotation of footprints, values, nets, pad nets and net-class membership from the schematic is implemented, but it matches by reference designator and has no options dialog);
+view auto-fits the board while the 2D views support zoom and pan; remaining
+graphic tool dialogs and text boxes/tables/images, schematic-to-PCB
+track/clearance rule transfer, class-driven colors/DRC, complete rule-area
+semantics, a full symbol library manager/editor beyond the dialog editor, and
+full import/export workflows and SDF compare are not implemented (project
+net-class patterns and explicit assignment editing landed in UI-47;
+reference/value, footprint-link, field and
+pad/track-net back annotation exist, KiCad CMP footprint-association files
+export and import, PCB geographical re-annotation assigns references from
+position, and forward annotation of footprints, values, nets, pad nets,
+net-class limits and membership matches by footprint path then reference
+designator, with a dialog for re-link-by-reference, deleting unlinked
+footprints and previewing the deletion list). Schematic/board cross-probing
+runs through the persisted `kaicad.cross_probing` preference; direct schematic
+or board open attaches the sibling project and companion document; File → Print
+pipes a plotted PDF to the configured printer command; the Symbol Editor saves
+derived symbols with `(extends)`; and side-by-side Compare draws current and
+compared schematics;
 native open/save
 dialogs use the XDG desktop portal (with zenity fallback) on Linux and system
 dialogs on Windows/macOS; the KiCad-style icons are drawn in code and are not KiCad's original bitmap assets. `.kicad_pcb` and

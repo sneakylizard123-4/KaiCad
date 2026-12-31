@@ -234,7 +234,23 @@ impl SymbolCatalog {
         defaults: Option<&LibraryTable>,
         index: Option<&DefaultSymbolIndex>,
     ) -> Self {
-        let combined = global.map(|global| {
+        Self::load_with_tables_indexed(base, table, global, None, defaults, index)
+    }
+
+    /// Load project, user global, user system and installed default libraries.
+    ///
+    /// Project entries shadow global entries, global entries shadow system
+    /// entries, and all three shadow installed defaults.
+    pub fn load_with_tables_indexed(
+        base: &Path,
+        table: Option<&LibraryTable>,
+        global: Option<&LibraryTable>,
+        system: Option<&LibraryTable>,
+        defaults: Option<&LibraryTable>,
+        index: Option<&DefaultSymbolIndex>,
+    ) -> Self {
+        let combined = if global.is_some() || system.is_some() {
+            let seed_version = global.or(system).and_then(|table| table.version.clone());
             let mut merged = match table {
                 Some(table) => table.clone(),
                 None => {
@@ -242,25 +258,29 @@ impl SymbolCatalog {
                     if path.is_file() {
                         LibraryTable::load(&path).unwrap_or_else(|_| {
                             let mut empty = LibraryTable::new(LibraryTableKind::Symbol);
-                            empty.version = global.version.clone();
+                            empty.version = seed_version.clone();
                             empty
                         })
                     } else {
                         let mut empty = LibraryTable::new(LibraryTableKind::Symbol);
-                        empty.version = global.version.clone();
+                        empty.version = seed_version;
                         empty
                     }
                 }
             };
-            let existing: BTreeSet<String> =
+            let mut existing: BTreeSet<String> =
                 merged.libraries.iter().map(|entry| entry.name.clone()).collect();
-            for entry in &global.libraries {
-                if !existing.contains(&entry.name) {
-                    merged.libraries.push(entry.clone());
+            for layer in [global, system].into_iter().flatten() {
+                for entry in &layer.libraries {
+                    if existing.insert(entry.name.clone()) {
+                        merged.libraries.push(entry.clone());
+                    }
                 }
             }
-            merged
-        });
+            Some(merged)
+        } else {
+            None
+        };
         Self::load_with_defaults_indexed(base, combined.as_ref().or(table), defaults, index)
     }
 
@@ -596,6 +616,146 @@ impl SymbolCatalog {
     }
 }
 
+/// One unresolved symbol that Rescue Symbols copies into a rescue library.
+#[derive(Debug, Clone)]
+pub struct RescueCandidate {
+    /// Schematic component identifier.
+    pub component_id: Uuid,
+    /// Current reference designator.
+    pub reference: String,
+    /// Library link that the catalog cannot resolve.
+    pub old_link: String,
+    /// Local symbol name used inside the rescue library.
+    pub local_name: String,
+    /// Embedded definition copied from the schematic cache.
+    pub symbol: Symbol,
+}
+
+/// Find schematic symbols whose library link does not resolve in `catalog`.
+///
+/// Only components with an embedded definition can be rescued. Rows are in
+/// deterministic link, reference and id order.
+pub fn rescue_candidates(
+    data: &core::project::SchematicData,
+    catalog: &SymbolCatalog,
+) -> Vec<RescueCandidate> {
+    let mut candidates = Vec::new();
+    for component in &data.components {
+        let old_link = crate::schematic::component_library_key(component);
+        if old_link.is_empty() || catalog.find(&old_link).is_some() {
+            continue;
+        }
+        let Some(embedded) = crate::schematic::resolve_schematic_symbol(data, component) else {
+            continue;
+        };
+        let local_name = old_link
+            .rsplit(':')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(embedded.name.as_str())
+            .to_string();
+        let mut symbol = embedded.clone();
+        symbol.name = local_name.clone();
+        symbol.library = "Rescue".to_string();
+        candidates.push(RescueCandidate {
+            component_id: component.id,
+            reference: component.reference_designator.clone(),
+            old_link,
+            local_name,
+            symbol,
+        });
+    }
+    candidates.sort_by(|left, right| {
+        left.old_link
+            .cmp(&right.old_link)
+            .then(left.reference.cmp(&right.reference))
+            .then(left.component_id.cmp(&right.component_id))
+    });
+    candidates
+}
+
+/// Write `candidates` into the rescue `.kicad_sym` file at `path`.
+///
+/// Existing symbols with the same local name are replaced; other symbols in
+/// the file stay untouched. An existing file keeps a `.bak` backup. Returns
+/// the number of symbols written.
+pub fn write_rescue_library(path: &Path, candidates: &[RescueCandidate]) -> Result<usize, String> {
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let existing = path.is_file();
+    let mut library = if existing {
+        kicad_parser::parse_symbol_library(path).map_err(|error| error.to_string())?
+    } else {
+        let mut library = core::SymbolLibrary::new("Rescue");
+        library.source = core::SymbolLibrarySource::KiCad { path: path.display().to_string() };
+        library
+    };
+    let mut changed = Vec::new();
+    for candidate in candidates {
+        let mut symbol = candidate.symbol.clone();
+        symbol.name = candidate.local_name.clone();
+        symbol.library = "Rescue".to_string();
+        match library.symbols.iter_mut().find(|existing| existing.name == symbol.name) {
+            Some(slot) => *slot = symbol,
+            None => library.symbols.push(symbol),
+        }
+        changed.push(candidate.local_name.clone());
+    }
+    changed.sort();
+    changed.dedup();
+    kicad_parser::save_symbol_library(path, &library, &changed, &[])
+        .map_err(|error| error.to_string())?;
+    Ok(changed.len())
+}
+
+/// One proposed remap from an unresolved or legacy library link to a catalog
+/// symbol with the same local name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyRemapCandidate {
+    /// Current library link that the catalog cannot resolve.
+    pub old_link: String,
+    /// Unique catalog link with the same local symbol name.
+    pub new_link: String,
+    /// Number of schematic components that use `old_link`.
+    pub count: usize,
+}
+
+/// Find unresolved symbol links that map to exactly one catalog symbol.
+pub fn legacy_remap_candidates(
+    data: &core::project::SchematicData,
+    catalog: &SymbolCatalog,
+) -> Vec<LegacyRemapCandidate> {
+    let mut by_local: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for entry in catalog.entries() {
+        by_local.entry(entry.name.to_lowercase()).or_default().push(entry.library_id.clone());
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for component in &data.components {
+        let key = crate::schematic::component_library_key(component);
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut rows = Vec::new();
+    for (old_link, count) in counts {
+        if old_link.is_empty() || catalog.find(&old_link).is_some() {
+            continue;
+        }
+        let local = old_link.rsplit(':').next().unwrap_or(old_link.as_str()).to_lowercase();
+        let Some(matches) = by_local.get(&local) else {
+            continue;
+        };
+        let mut unique: Vec<&String> = matches.iter().filter(|link| **link != old_link).collect();
+        unique.sort();
+        unique.dedup();
+        if unique.len() == 1 {
+            rows.push(LegacyRemapCandidate { old_link, new_link: unique[0].clone(), count });
+        }
+    }
+    rows.sort_by(|left, right| left.old_link.cmp(&right.old_link));
+    rows
+}
+
 /// Compare a placed component and its embedded symbol with the catalog.
 ///
 /// The report is deterministic. When the library is missing or disabled the
@@ -845,6 +1005,23 @@ pub fn user_global_symbol_table_path() -> Option<PathBuf> {
 /// Load the user global symbol library table when its file exists.
 pub fn load_user_global_symbol_table() -> Option<LibraryTable> {
     let path = user_global_symbol_table_path()?;
+    if !path.is_file() {
+        return None;
+    }
+    LibraryTable::load(&path).ok()
+}
+
+/// Path of KaiCad's editable user system symbol library table.
+pub fn user_system_symbol_table_path() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(config.join("kaicad").join("system-sym-lib-table"))
+}
+
+/// Load the user system symbol library table when its file exists.
+pub fn load_user_system_symbol_table() -> Option<LibraryTable> {
+    let path = user_system_symbol_table_path()?;
     if !path.is_file() {
         return None;
     }
@@ -1242,6 +1419,93 @@ mod tests {
     }
 
     #[test]
+    fn rescue_candidates_write_unresolved_symbols_to_rescue_library() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-rescue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create temp dir");
+        write_library(&directory);
+        let catalog = SymbolCatalog::load(&directory, None);
+        let component = Component {
+            id: uuid::Uuid::new_v4(),
+            reference_designator: "R1".to_string(),
+            library_id: "Device:R".to_string(),
+            ..Default::default()
+        };
+        let data = core::project::SchematicData {
+            components: vec![component],
+            symbols: vec![Symbol {
+                id: uuid::Uuid::new_v4(),
+                name: "Device:R".to_string(),
+                library: "Device".to_string(),
+                pins: vec![core::Pin { number: "1".to_string(), ..core::Pin::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let candidates = rescue_candidates(&data, &catalog);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].local_name, "R");
+        let rescue_path = directory.join("rescue.kicad_sym");
+        assert_eq!(write_rescue_library(&rescue_path, &candidates).expect("rescue writes"), 1);
+        let table_path = directory.join("sym-lib-table");
+        let mut table = LibraryTable::load(&table_path).expect("table loads");
+        table.libraries.push(LibraryEntry::new("Rescue", "${KIPRJMOD}/rescue.kicad_sym"));
+        table.save(&table_path).expect("table saves");
+        let catalog = SymbolCatalog::load(&directory, None);
+        let rescued = catalog.find("Rescue:R").expect("rescued symbol in catalog");
+        assert_eq!(rescued.symbol.pins.len(), 1);
+        assert_eq!(rescued.symbol.name, "Rescue:R");
+        // Resolved symbols produce no rescue candidates.
+        assert!(
+            rescue_candidates(&data, &SymbolCatalog::default())
+                .iter()
+                .all(|candidate| candidate.old_link == "Device:R")
+        );
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn legacy_remap_candidates_match_unique_local_symbol_names() {
+        let directory = std::env::temp_dir().join(format!("kaicad-remap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create temp dir");
+        write_library(&directory);
+        let catalog = SymbolCatalog::load(&directory, None);
+        let component = |reference: &str, library_id: &str| Component {
+            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, reference.as_bytes()),
+            reference_designator: reference.to_string(),
+            library_id: library_id.to_string(),
+            ..Default::default()
+        };
+        let data = core::project::SchematicData {
+            components: vec![
+                component("R1", "cache:R"),
+                component("R2", "cache:R"),
+                component("R3", "Device:GND"),
+                component("R4", "Parts:R"),
+                component("R5", "cache:Missing"),
+            ],
+            ..Default::default()
+        };
+        let rows = legacy_remap_candidates(&data, &catalog);
+        assert_eq!(
+            rows,
+            vec![
+                LegacyRemapCandidate {
+                    old_link: "Device:GND".to_string(),
+                    new_link: "Parts:GND".to_string(),
+                    count: 1,
+                },
+                LegacyRemapCandidate {
+                    old_link: "cache:R".to_string(),
+                    new_link: "Parts:R".to_string(),
+                    count: 2,
+                },
+            ]
+        );
+        std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
     fn loads_project_libraries_and_filters_power_symbols() {
         let directory =
             std::env::temp_dir().join(format!("kaicad-catalog-{}", uuid::Uuid::new_v4()));
@@ -1509,5 +1773,60 @@ mod tests {
         assert!(catalog.find("Parts:R").is_some());
         assert!(catalog.find("Parts:G").is_none());
         std::fs::remove_dir_all(directory).expect("clean temp dir");
+    }
+
+    #[test]
+    fn system_libraries_load_between_global_and_defaults() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-system-catalog-{}", uuid::Uuid::new_v4()));
+        let project = directory.join("project");
+        let global_dir = directory.join("global");
+        let system_dir = directory.join("system");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::create_dir_all(&global_dir).expect("global dir");
+        std::fs::create_dir_all(&system_dir).expect("system dir");
+        let system_library = system_dir.join("system_parts.kicad_sym");
+        std::fs::write(
+            &system_library,
+            r##"(kicad_symbol_lib (version 20231120)
+              (symbol "S" (property "Reference" "S") (property "Value" "S")
+                (symbol "S_1_1"
+                  (pin passive line (at -3 0 0) (length 2) (name "~") (number "1"))
+                  (pin passive line (at 3 0 180) (length 2) (name "~") (number "2")))))"##,
+        )
+        .expect("write system library");
+        let system = LibraryTable::parse(&format!(
+            "(sym_lib_table (lib (name \"SystemParts\")(type \"KiCad\")(uri \"{}\")))",
+            system_library.display()
+        ))
+        .expect("system table parses");
+        let catalog = SymbolCatalog::load_with_tables_indexed(
+            &project,
+            None,
+            None,
+            Some(&system),
+            None,
+            None,
+        );
+        assert!(catalog.find("SystemParts:S").is_some());
+
+        let shadow_library = global_dir.join("shadow.kicad_sym");
+        std::fs::copy(&system_library, &shadow_library).expect("copy shadow library");
+        let global = LibraryTable::parse(&format!(
+            "(sym_lib_table (lib (name \"SystemParts\")(type \"KiCad\")(uri \"{}\")))",
+            shadow_library.display()
+        ))
+        .expect("global table parses");
+        let catalog = SymbolCatalog::load_with_tables_indexed(
+            &project,
+            None,
+            Some(&global),
+            Some(&system),
+            None,
+            None,
+        );
+        let entry = catalog.find("SystemParts:S").expect("global shadows system");
+        assert_eq!(entry.source_path, shadow_library);
+        let _ = std::fs::remove_dir_all(directory).expect("clean temp dir");
     }
 }

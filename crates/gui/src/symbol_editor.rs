@@ -5,7 +5,7 @@
 //! it back through [`kicad_parser::save_symbol_library`]. Unchanged source
 //! nodes stay verbatim because the save lists only the symbols that changed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use core::Point;
@@ -15,7 +15,7 @@ use core::symbol::{
     SymbolGraphicStyle,
 };
 use core::symbol_library::SymbolLibrary;
-use kicad_parser::{LibraryTable, parse_symbol_library, save_symbol_library};
+use kicad_parser::{LibraryTable, parse_symbol_library};
 use uuid::Uuid;
 
 use crate::schematic_library::resolve_library_uri;
@@ -44,6 +44,8 @@ pub struct SymbolEditorState {
     pub query: String,
     pub selected: Option<usize>,
     pub embed_path: String,
+    /// Derived symbols mapped to their base symbol name.
+    pub derived: BTreeMap<String, String>,
     pub error: Option<String>,
     pub status: Option<String>,
 }
@@ -62,6 +64,7 @@ impl SymbolEditorState {
             query: String::new(),
             selected: None,
             embed_path: String::new(),
+            derived: BTreeMap::new(),
             error: None,
             status: None,
         }
@@ -75,6 +78,7 @@ impl SymbolEditorState {
         let library = parse_symbol_library(&entry.path)
             .map_err(|error| format!("Could not read {}: {error}", entry.path.display()))?;
         self.source_names = library.symbols.iter().map(|symbol| symbol.name.clone()).collect();
+        self.derived = kicad_parser::symbol_extends(&entry.path).unwrap_or_default();
         self.dirty.clear();
         self.selected = (!library.symbols.is_empty()).then_some(0);
         self.library_index = Some(index);
@@ -111,6 +115,77 @@ impl SymbolEditorState {
     pub fn selected_symbol_mut(&mut self) -> Option<&mut Symbol> {
         let selected = self.selected?;
         self.library.as_mut()?.symbols.get_mut(selected)
+    }
+
+    /// Add a derived symbol cloned from the selected symbol, then select it.
+    pub fn derive_selected(&mut self) -> Result<(), String> {
+        let Some(selected) = self.selected else {
+            return Err("Select a symbol first.".to_string());
+        };
+        let Some(library) = self.library.as_mut() else {
+            return Err("Open a library first.".to_string());
+        };
+        let Some(base) = library.symbols.get(selected).cloned() else {
+            return Err("Select a symbol first.".to_string());
+        };
+        let mut index = 1usize;
+        let name = loop {
+            let candidate = if index == 1 {
+                format!("{}_Derived", base.name)
+            } else {
+                format!("{}_Derived{}", base.name, index)
+            };
+            if library.symbols.iter().all(|symbol| symbol.name != candidate) {
+                break candidate;
+            }
+            index += 1;
+        };
+        let mut symbol = base.clone();
+        symbol.name = name.clone();
+        symbol.id = Uuid::new_v5(&base.id, format!("kaicad-derived|{name}").as_bytes());
+        library.symbols.push(symbol);
+        self.selected = Some(library.symbols.len() - 1);
+        self.derived.insert(name.clone(), base.name.clone());
+        self.dirty.insert(name);
+        self.error = None;
+        Ok(())
+    }
+
+    /// Base symbol name of the selected symbol, when it is derived.
+    pub fn selected_base(&self) -> Option<&str> {
+        let symbol = self.selected_symbol()?;
+        self.derived.get(&symbol.name).map(String::as_str)
+    }
+
+    /// Set or clear the base symbol of the selected symbol.
+    pub fn set_selected_base(&mut self, base: Option<String>) -> Result<(), String> {
+        let Some(symbol) = self.selected_symbol() else {
+            return Err("Select a symbol first.".to_string());
+        };
+        let name = symbol.name.clone();
+        let base = base.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        if let Some(base) = &base {
+            if base == &name {
+                return Err("A symbol cannot extend itself.".to_string());
+            }
+            if !self
+                .library
+                .as_ref()
+                .is_some_and(|library| library.symbols.iter().any(|item| &item.name == base))
+            {
+                return Err(format!("Base symbol '{base}' is not in this library."));
+            }
+        }
+        match base {
+            Some(base) => {
+                self.derived.insert(name.clone(), base);
+            }
+            None => {
+                self.derived.remove(&name);
+            }
+        }
+        self.dirty.insert(name);
+        Ok(())
     }
 
     /// Add a new symbol with a body and two pins, then select it.
@@ -202,7 +277,9 @@ impl SymbolEditorState {
 
     /// Validation findings for the open in-memory library.
     pub fn issues(&self) -> Vec<SymbolIssue> {
-        self.library.as_ref().map_or_else(Vec::new, library_issues)
+        self.library
+            .as_ref()
+            .map_or_else(Vec::new, |library| library_issues_with_extends(library, &self.derived))
     }
 
     /// Save the open library. Returns a short status line on success.
@@ -214,7 +291,7 @@ impl SymbolEditorState {
             return Err("Open a library first.".to_string());
         };
         normalize_library(library);
-        validate_library(library)?;
+        validate_library_with_extends(library, &self.derived)?;
         let current: BTreeSet<String> =
             library.symbols.iter().map(|symbol| symbol.name.clone()).collect();
         let removed: Vec<String> = self.source_names.difference(&current).cloned().collect();
@@ -223,12 +300,19 @@ impl SymbolEditorState {
             .filter(|name| !self.source_names.contains(*name) || self.dirty.contains(*name))
             .cloned()
             .collect();
-        save_symbol_library(&path, library, &changed, &removed)
-            .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
+        kicad_parser::save_symbol_library_with_extends(
+            &path,
+            library,
+            &changed,
+            &removed,
+            &self.derived,
+        )
+        .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
         let reloaded = parse_symbol_library(&path).map_err(|error| {
             format!("Saved {} but could not reload it: {error}", path.display())
         })?;
         self.source_names = reloaded.symbols.iter().map(|symbol| symbol.name.clone()).collect();
+        self.derived = kicad_parser::symbol_extends(&path).unwrap_or_default();
         self.dirty.clear();
         let count = reloaded.symbols.len();
         self.library = Some(reloaded);
@@ -415,9 +499,18 @@ pub struct SymbolIssue {
 /// Errors block saving and match [`validate_library`]. Warnings mark symbols
 /// that can be saved but are incomplete, such as a symbol with no pins or no
 /// graphics.
+#[allow(dead_code)]
 pub fn library_issues(library: &SymbolLibrary) -> Vec<SymbolIssue> {
+    library_issues_with_extends(library, &BTreeMap::new())
+}
+
+/// Validation findings with derived-symbol extends relationships.
+pub fn library_issues_with_extends(
+    library: &SymbolLibrary,
+    extends: &BTreeMap<String, String>,
+) -> Vec<SymbolIssue> {
     let mut issues = Vec::new();
-    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let names: BTreeSet<&str> = library.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
     for (index, symbol) in library.symbols.iter().enumerate() {
         let name = symbol.name.as_str();
         let label =
@@ -434,8 +527,34 @@ pub fn library_issues(library: &SymbolLibrary) -> Vec<SymbolIssue> {
         if name.chars().any(char::is_whitespace) {
             issues.push(error(format!("Symbol name '{name}' must not contain whitespace.")));
         }
-        if !names.insert(name) {
-            issues.push(error(format!("Duplicate symbol name '{name}'.")));
+        let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+        for (other_index, other) in library.symbols.iter().enumerate() {
+            if !seen_names.insert(other.name.as_str()) {
+                if other_index == index {
+                    issues.push(error(format!("Duplicate symbol name '{name}'.")));
+                }
+            }
+        }
+        let base = extends.get(name).filter(|base| !base.trim().is_empty());
+        if let Some(base) = base {
+            if base == name {
+                issues.push(error(format!("Symbol '{name}' cannot extend itself.")));
+            } else if !names.contains(base.as_str()) {
+                issues.push(error(format!("Symbol '{name}' extends missing symbol '{base}'.")));
+            } else {
+                let mut visited: BTreeSet<&str> = BTreeSet::new();
+                visited.insert(name);
+                let mut current = base.as_str();
+                while let Some(next) = extends.get(current).map(String::as_str) {
+                    if !visited.insert(current) || next == name {
+                        issues.push(error(format!(
+                            "Symbol '{name}' has a cyclic extends relationship."
+                        )));
+                        break;
+                    }
+                    current = next;
+                }
+            }
         }
         let mut properties: BTreeSet<&str> = BTreeSet::new();
         for property in &symbol.properties {
@@ -485,14 +604,14 @@ pub fn library_issues(library: &SymbolLibrary) -> Vec<SymbolIssue> {
                 }
             }
         }
-        if symbol.pins.is_empty() {
+        if base.is_none() && symbol.pins.is_empty() {
             issues.push(SymbolIssue {
                 symbol: Some(label.clone()),
                 severity: IssueSeverity::Warning,
                 message: format!("Symbol '{name}' has no pins."),
             });
         }
-        if symbol.graphics.is_empty() {
+        if base.is_none() && symbol.graphics.is_empty() {
             issues.push(SymbolIssue {
                 symbol: Some(label.clone()),
                 severity: IssueSeverity::Warning,
@@ -507,8 +626,17 @@ pub fn library_issues(library: &SymbolLibrary) -> Vec<SymbolIssue> {
 ///
 /// Returns the first error from [`library_issues`]. Warnings do not block a
 /// save.
+#[allow(dead_code)]
 pub fn validate_library(library: &SymbolLibrary) -> Result<(), String> {
-    library_issues(library)
+    validate_library_with_extends(library, &BTreeMap::new())
+}
+
+/// Check symbol names, fields, pins and derived links before writing.
+pub fn validate_library_with_extends(
+    library: &SymbolLibrary,
+    extends: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    library_issues_with_extends(library, extends)
         .into_iter()
         .find(|issue| issue.severity == IssueSeverity::Error)
         .map_or(Ok(()), |issue| Err(issue.message))
@@ -758,6 +886,51 @@ mod tests {
                 .iter()
                 .any(|graphic| matches!(graphic, core::symbol::SymbolGraphic::Arc { .. }))
         );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn derive_symbol_writes_extends_and_keeps_inherited_content() {
+        let directory =
+            std::env::temp_dir().join(format!("kaicad-symedit-derived-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = write_library(&directory);
+        let libraries = discover_libraries(&directory, None);
+        let mut state = SymbolEditorState::new(directory.clone(), libraries);
+        state.open(0).expect("open");
+        state.select_symbol("R");
+        state.derive_selected().expect("derive");
+        let derived_name = state.selected_symbol().expect("derived").name.clone();
+        assert!(derived_name.starts_with("R_Derived"));
+        assert_eq!(state.selected_base(), Some("R"));
+        assert!(state.selected_symbol().expect("derived").pins.len() == 2);
+        state
+            .selected_symbol_mut()
+            .expect("derived")
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "Value")
+            .expect("Value")
+            .value = "4k7-Variant".to_string();
+        state.mark_selected_dirty();
+        state.save().expect("save");
+        let saved = std::fs::read_to_string(&path).expect("saved");
+        assert!(saved.contains(&format!("(extends \"R\")")), "{saved}");
+        assert!(saved.contains(&format!("\"{derived_name}\"")), "{saved}");
+        assert!(!saved.contains(&format!("{derived_name}_1_1")), "{saved}");
+        state.select_symbol(&derived_name);
+        let reloaded = state.selected_symbol().expect("reloaded derived");
+        assert_eq!(reloaded.pins.len(), 2);
+        assert_eq!(state.selected_base(), Some("R"));
+        assert_eq!(
+            reloaded
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .map(|property| property.value.as_str()),
+            Some("4k7-Variant")
+        );
+        assert!(state.set_selected_base(Some("Missing".to_string())).is_err());
         let _ = std::fs::remove_dir_all(&directory);
     }
 

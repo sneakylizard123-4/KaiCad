@@ -60,6 +60,7 @@ pub(crate) enum SchematicMenuCommand {
     ImportFootprintAssignments,
     ImportGraphics,
     ExportDrawingToClipboard,
+    ExportFootprintAssignments,
     ExportNetlist,
     ExportSymbols,
     ExportForOlderVersion,
@@ -150,6 +151,7 @@ impl SchematicMenuCommand {
             Self::ImportFootprintAssignments => "Footprint Assignments...",
             Self::ImportGraphics => "Graphics...",
             Self::ExportDrawingToClipboard => "Drawing to Clipboard",
+            Self::ExportFootprintAssignments => "Footprint Associations...",
             Self::ExportNetlist => "Netlist...",
             Self::ExportSymbols => "Symbols...",
             Self::ExportForOlderVersion => "For Older KiCad Version...",
@@ -258,6 +260,8 @@ impl SchematicMenuCommand {
             Self::SaveAs
                 | Self::Quit
                 | Self::Revert
+                | Self::ImportFootprintAssignments
+                | Self::ExportFootprintAssignments
                 | Self::ExportNetlist
                 | Self::Cut
                 | Self::Copy
@@ -294,6 +298,10 @@ impl SchematicMenuCommand {
                 | Self::CompareSchematicWithFile
                 | Self::CompareSchematicWithLocalHistory
                 | Self::UpdatePcbFromSchematic
+                | Self::UpdateSchematicFromPcb
+                | Self::ChangeSymbols
+                | Self::RescueSymbols
+                | Self::RemapLegacyLibrarySymbols
                 | Self::UpdateSymbolsFromLibrary
                 | Self::BulkEditSymbolLibraryLinks
                 | Self::ManageSymbolLibraries
@@ -354,6 +362,7 @@ const IMPORT_SUBMENU: &[MenuEntry] = &[
 const EXPORT_SUBMENU: &[MenuEntry] = &[
     Command(SchematicMenuCommand::ExportDrawingToClipboard),
     Command(SchematicMenuCommand::ExportNetlist),
+    Command(SchematicMenuCommand::ExportFootprintAssignments),
     Command(SchematicMenuCommand::ExportSymbols),
     Command(SchematicMenuCommand::ExportForOlderVersion),
 ];
@@ -679,8 +688,13 @@ mod tests {
             (
                 "File",
                 "Export",
-                &["Drawing to Clipboard", "Netlist...", "Symbols...", "For Older KiCad Version..."]
-                    [..],
+                &[
+                    "Drawing to Clipboard",
+                    "Netlist...",
+                    "Footprint Associations...",
+                    "Symbols...",
+                    "For Older KiCad Version...",
+                ][..],
             ),
             (
                 "Edit",
@@ -749,6 +763,8 @@ mod tests {
         assert!(SchematicMenuCommand::Quit.supported());
         assert!(SchematicMenuCommand::Revert.supported());
         assert!(SchematicMenuCommand::ExportNetlist.supported());
+        assert!(SchematicMenuCommand::ImportFootprintAssignments.supported());
+        assert!(SchematicMenuCommand::ExportFootprintAssignments.supported());
         assert!(SchematicMenuCommand::Delete.supported());
         assert!(SchematicMenuCommand::UnselectAll.supported());
         assert!(SchematicMenuCommand::ExcludeFromBillOfMaterials.supported());
@@ -767,6 +783,10 @@ mod tests {
         assert!(SchematicMenuCommand::ManageSymbolLibraries.supported());
         assert!(SchematicMenuCommand::CompareSymbolWithLibrary.supported());
         assert!(SchematicMenuCommand::UpdatePcbFromSchematic.supported());
+        assert!(SchematicMenuCommand::UpdateSchematicFromPcb.supported());
+        assert!(SchematicMenuCommand::ChangeSymbols.supported());
+        assert!(SchematicMenuCommand::RescueSymbols.supported());
+        assert!(SchematicMenuCommand::RemapLegacyLibrarySymbols.supported());
         assert!(SchematicMenuCommand::UpdateSymbolsFromLibrary.supported());
         assert!(SchematicMenuCommand::BulkEditSymbolLibraryLinks.supported());
         assert!(!SchematicMenuCommand::ConfigurePaths.supported());

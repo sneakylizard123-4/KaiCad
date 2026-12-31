@@ -37,6 +37,16 @@ const NEW_FOOTPRINT_ORIGIN: f64 = 20.0;
 /// Number of new footprints per grid row.
 const NEW_FOOTPRINT_COLUMNS: usize = 10;
 
+/// Options for one forward-annotation run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForwardAnnotationOptions {
+    /// Ignore stored footprint path links and match board footprints by
+    /// reference designator instead. Matched footprints get the current path.
+    pub relink_by_reference: bool,
+    /// Remove board footprints that have no schematic symbol.
+    pub delete_unlinked_footprints: bool,
+}
+
 /// Changes made by one forward-annotation run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForwardAnnotationReport {
@@ -58,6 +68,9 @@ pub struct ForwardAnnotationReport {
     pub unmatched_pins: usize,
     /// Board footprint references that have no schematic symbol.
     pub unlinked_board_footprints: Vec<String>,
+    /// Board footprint references removed because the run deleted unlinked
+    /// footprints.
+    pub deleted_footprints: Vec<String>,
 }
 
 impl ForwardAnnotationReport {
@@ -92,6 +105,12 @@ impl ForwardAnnotationReport {
                 self.unlinked_board_footprints.len()
             ));
         }
+        if !self.deleted_footprints.is_empty() {
+            text.push_str(&format!(
+                "; {} board footprint(s) deleted",
+                self.deleted_footprints.len()
+            ));
+        }
         text
     }
 }
@@ -100,13 +119,162 @@ impl ForwardAnnotationReport {
 ///
 /// `resolve_footprint` is called with a `Library:Footprint` cache key and
 /// returns the parsed library footprint, or `None` when it is unavailable.
-pub fn update_pcb_from_schematic(
+pub fn update_pcb_from_schematic_with_options(
     data: &SchematicData,
     design: &mut PcbDesign,
     resolve_footprint: &mut dyn FnMut(&str) -> Option<Footprint>,
+    options: ForwardAnnotationOptions,
 ) -> ForwardAnnotationReport {
     let netlist = schematic::derive_netlist(data);
-    apply_netlist_to_board(&netlist, data, design, resolve_footprint)
+    apply_netlist_to_board_with_options(&netlist, data, design, resolve_footprint, options)
+}
+
+/// Board footprint references that have no schematic symbol in `data`.
+///
+/// Sorted and without duplicates, matching the list the next forward run
+/// reports and deletes when `delete_unlinked_footprints` is enabled.
+pub fn unlinked_footprint_references(data: &SchematicData, design: &PcbDesign) -> Vec<String> {
+    let references: BTreeSet<&str> =
+        data.components.iter().map(|component| component.reference_designator.as_str()).collect();
+    let mut unlinked: Vec<String> = design
+        .footprints
+        .iter()
+        .filter(|footprint| !references.contains(footprint.reference_designator.as_str()))
+        .map(|footprint| footprint.reference_designator.clone())
+        .collect();
+    unlinked.sort();
+    unlinked.dedup();
+    unlinked
+}
+
+/// Copy clearance, track width, via and differential-pair limits from matching
+/// template classes into board net classes.
+///
+/// A template class with limits creates a missing board class without members.
+/// A class without a limit keeps its board value. The `Default` class is
+/// skipped. Returns the number of board classes created or changed.
+pub fn apply_net_class_limits(
+    design: &mut PcbDesign,
+    template: &[pcb::constraints::NetClass],
+) -> usize {
+    let mut changed = 0usize;
+    for source in template {
+        let name = source.name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("Default") {
+            continue;
+        }
+        let limits = [
+            source.clearance,
+            source.track_width,
+            source.via_diameter,
+            source.via_drill,
+            source.diff_pair_width,
+            source.diff_pair_gap,
+        ];
+        if limits.iter().all(Option::is_none) {
+            continue;
+        }
+        if let Some(class) = design.net_classes.iter_mut().find(|class| class.name == name) {
+            let mut updated = false;
+            for (target, value) in [
+                (&mut class.clearance, source.clearance),
+                (&mut class.track_width, source.track_width),
+                (&mut class.via_diameter, source.via_diameter),
+                (&mut class.via_drill, source.via_drill),
+                (&mut class.diff_pair_width, source.diff_pair_width),
+                (&mut class.diff_pair_gap, source.diff_pair_gap),
+            ] {
+                if let Some(value) = value
+                    && *target != Some(value)
+                {
+                    *target = Some(value);
+                    updated = true;
+                }
+            }
+            if updated {
+                changed += 1;
+            }
+        } else {
+            design.net_classes.push(pcb::constraints::NetClass {
+                name: name.to_string(),
+                members: Vec::new(),
+                clearance: source.clearance,
+                track_width: source.track_width,
+                via_diameter: source.via_diameter,
+                via_drill: source.via_drill,
+                diff_pair_width: source.diff_pair_width,
+                diff_pair_gap: source.diff_pair_gap,
+            });
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Apply project net-class patterns and explicit assignments to board nets.
+///
+/// A net joins every matching pattern class and every explicitly assigned
+/// class. Missing board classes are created without limits; the `Default`
+/// class is skipped. Existing memberships are kept. Returns the number of
+/// board nets whose class membership changed.
+pub fn apply_project_netclass_constraints(
+    design: &mut PcbDesign,
+    patterns: &[(String, String)],
+    assignments: &BTreeMap<String, Vec<String>>,
+) -> usize {
+    let mut desired: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for net in &design.nets {
+        let mut classes: Vec<String> = Vec::new();
+        if let Some(explicit) = assignments.get(&net.name) {
+            for class in explicit {
+                let class = class.trim();
+                if !class.is_empty() && !class.eq_ignore_ascii_case("Default") {
+                    classes.push(class.to_string());
+                }
+            }
+        }
+        for (pattern, class) in patterns {
+            let pattern = pattern.trim();
+            let class = class.trim();
+            if pattern.is_empty() || class.is_empty() || class.eq_ignore_ascii_case("Default") {
+                continue;
+            }
+            if kicad_parser::wildcard_match(pattern, &net.name) {
+                classes.push(class.to_string());
+            }
+        }
+        classes.sort();
+        classes.dedup();
+        if !classes.is_empty() {
+            desired.insert(net.name.clone(), classes);
+        }
+    }
+    let mut changed = 0usize;
+    for (net_name, classes) in desired {
+        let mut membership_changed = false;
+        for class_name in classes {
+            if let Some(class) =
+                design.net_classes.iter_mut().find(|class| class.name == class_name)
+            {
+                if !class.members.iter().any(|member| member == &net_name) {
+                    class.members.push(net_name.clone());
+                    class.members.sort();
+                    membership_changed = true;
+                }
+            } else {
+                design.net_classes.push(pcb::constraints::NetClass {
+                    name: class_name,
+                    members: vec![net_name.clone()],
+                    ..Default::default()
+                });
+                membership_changed = true;
+            }
+        }
+        if membership_changed {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// Transfer schematic net-class assignments to the board.
@@ -176,17 +344,24 @@ pub fn apply_schematic_net_classes(
 }
 
 /// Update `design` from an already derived netlist and its schematic data.
-pub fn apply_netlist_to_board(
+pub fn apply_netlist_to_board_with_options(
     netlist: &schematic::Netlist,
     data: &SchematicData,
     design: &mut PcbDesign,
     resolve_footprint: &mut dyn FnMut(&str) -> Option<Footprint>,
+    options: ForwardAnnotationOptions,
 ) -> ForwardAnnotationReport {
     let mut report = ForwardAnnotationReport::default();
 
     let mut components: HashMap<&str, &Component> = HashMap::new();
     for component in &data.components {
         components.entry(component.reference_designator.as_str()).or_insert(component);
+    }
+    let mut link_paths: HashMap<Uuid, String> = HashMap::new();
+    for component in &data.components {
+        if let Some(path) = component_link_path(data, component) {
+            link_paths.insert(component.id, path);
+        }
     }
 
     let mut pin_owners: HashMap<Uuid, (String, String)> = HashMap::new();
@@ -199,7 +374,7 @@ pub fn apply_netlist_to_board(
     let mut symbols: Vec<&Symbol> = netlist.symbols.iter().collect();
     symbols.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
     let all_references: BTreeSet<String> =
-        symbols.iter().map(|symbol| symbol.name.clone()).collect();
+        data.components.iter().map(|component| component.reference_designator.clone()).collect();
     let mut managed_references: BTreeSet<String> = BTreeSet::new();
 
     let mut slot = 0usize;
@@ -223,13 +398,37 @@ pub fn apply_netlist_to_board(
             .unwrap_or_default()
             .to_string();
 
-        if let Some(index) = design
-            .footprints
-            .iter()
-            .position(|footprint| footprint.reference_designator == reference)
-        {
+        let link_path = component
+            .and_then(|component| link_paths.get(&component.id))
+            .map(String::as_str)
+            .unwrap_or_default();
+        let existing_index = if options.relink_by_reference {
+            design
+                .footprints
+                .iter()
+                .position(|footprint| footprint.reference_designator == reference)
+        } else {
+            (!link_path.is_empty())
+                .then(|| design.footprints.iter().position(|footprint| footprint.path == link_path))
+                .flatten()
+                .or_else(|| {
+                    design
+                        .footprints
+                        .iter()
+                        .position(|footprint| footprint.reference_designator == reference)
+                })
+        };
+        if let Some(index) = existing_index {
             let existing = &mut design.footprints[index];
             let mut changed = false;
+            if existing.reference_designator != reference {
+                existing.reference_designator = reference.to_string();
+                changed = true;
+            }
+            if !link_path.is_empty() && existing.path != link_path {
+                existing.path = link_path.to_string();
+                changed = true;
+            }
             if !footprint_name_matches(&existing.name, footprint_field) {
                 match resolve_footprint(footprint_field) {
                     Some(loaded) => {
@@ -272,6 +471,7 @@ pub fn apply_netlist_to_board(
             let mut footprint = loaded;
             footprint.id = new_footprint_id(design, &symbol.id);
             footprint.reference_designator = reference.to_string();
+            footprint.path = link_path.to_string();
             footprint.value = value;
             footprint.position = new_footprint_position(slot);
             footprint.rotation = 0.0;
@@ -358,9 +558,24 @@ pub fn apply_netlist_to_board(
         .collect();
     report.unlinked_board_footprints.sort();
     report.unlinked_board_footprints.dedup();
+    if options.delete_unlinked_footprints && !report.unlinked_board_footprints.is_empty() {
+        let unlinked: BTreeSet<String> = report.unlinked_board_footprints.iter().cloned().collect();
+        report.deleted_footprints = report.unlinked_board_footprints.clone();
+        design.footprints.retain(|footprint| !unlinked.contains(&footprint.reference_designator));
+    }
     report.skipped_without_footprint.sort();
     report.missing_footprints.sort();
     report
+}
+
+/// Footprint link path for a schematic component, for example
+/// `/root-uuid/sheet-uuid/symbol-uuid`.
+///
+/// Returns `None` when the data has no sheet that owns the component.
+pub(crate) fn component_link_path(data: &SchematicData, component: &Component) -> Option<String> {
+    let sheet = data.sheets.iter().find(|sheet| sheet.components.contains(&component.id))?;
+    let sheet_path = data.sheet_instance_path(sheet.id)?;
+    Some(format!("{sheet_path}/{}", component.id))
 }
 
 fn property<'a>(component: &'a Component, name: &str) -> Option<&'a str> {
@@ -429,6 +644,34 @@ mod tests {
     use core::Point;
     use core::component::ComponentProperty;
     use core::symbol::Pin;
+
+    fn update_pcb_from_schematic(
+        data: &SchematicData,
+        design: &mut PcbDesign,
+        resolve_footprint: &mut dyn FnMut(&str) -> Option<Footprint>,
+    ) -> ForwardAnnotationReport {
+        update_pcb_from_schematic_with_options(
+            data,
+            design,
+            resolve_footprint,
+            ForwardAnnotationOptions::default(),
+        )
+    }
+
+    fn apply_netlist_to_board(
+        netlist: &schematic::Netlist,
+        data: &SchematicData,
+        design: &mut PcbDesign,
+        resolve_footprint: &mut dyn FnMut(&str) -> Option<Footprint>,
+    ) -> ForwardAnnotationReport {
+        apply_netlist_to_board_with_options(
+            netlist,
+            data,
+            design,
+            resolve_footprint,
+            ForwardAnnotationOptions::default(),
+        )
+    }
 
     const RESISTOR_MOD: &str = r#"(footprint "R_0402" (version 20240108) (generator pcbnew)
         (layer "F.Cu")
@@ -756,6 +999,210 @@ mod tests {
         assert!(fast.members.is_empty());
         let power = design.net_classes.iter().find(|class| class.name == "Power").expect("Power");
         assert_eq!(power.members, vec!["SIG".to_string()]);
+    }
+
+    #[test]
+    fn applies_project_netclass_patterns_and_explicit_assignments() {
+        use pcb::constraints::NetClass;
+        let mut design = PcbDesign::default();
+        for name in ["+3V3_A", "+3V3_B", "VIN", "SIG", "GND"] {
+            design.nets.push(PcbNet { id: Uuid::new_v4(), name: name.to_string() });
+        }
+        design.net_classes.push(NetClass {
+            name: "Power".to_string(),
+            members: vec!["GND".to_string()],
+            clearance: Some(0.5),
+            ..Default::default()
+        });
+        let patterns = vec![
+            ("+3V3*".to_string(), "Power".to_string()),
+            ("V?N".to_string(), "Power".to_string()),
+            ("*".to_string(), "Default".to_string()),
+            ("".to_string(), "Fast".to_string()),
+        ];
+        let assignments = BTreeMap::from([
+            ("SIG".to_string(), vec!["Fast".to_string()]),
+            ("VIN".to_string(), vec!["Fast".to_string()]),
+            ("MISSING".to_string(), vec!["Fast".to_string()]),
+        ]);
+        assert_eq!(apply_project_netclass_constraints(&mut design, &patterns, &assignments), 4);
+        let power = design.net_classes.iter().find(|class| class.name == "Power").unwrap();
+        assert_eq!(
+            power.members,
+            vec!["+3V3_A", "+3V3_B", "GND", "VIN"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(power.clearance, Some(0.5));
+        let fast = design.net_classes.iter().find(|class| class.name == "Fast").unwrap();
+        assert_eq!(fast.members, vec!["SIG".to_string(), "VIN".to_string()]);
+        assert!(design.net_classes.iter().all(|class| class.name != "Default"));
+        assert!(design.net_classes.iter().all(|class| class.name != ""));
+        // A second run changes nothing.
+        assert_eq!(apply_project_netclass_constraints(&mut design, &patterns, &assignments), 0);
+    }
+
+    #[test]
+    fn links_footprints_by_path_and_updates_changed_reference() {
+        let first = component("R1", "Resistor_SMD:R_0402", "10k");
+        let mut data = schematic_data(vec![first.clone()]);
+        data.sheets = vec![core::sheet::Sheet {
+            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"root"),
+            name: "Root".to_string(),
+            components: vec![first.id],
+            ..core::sheet::Sheet::default()
+        }];
+        let link_path = component_link_path(&data, &first).expect("link path");
+        assert_eq!(link_path, format!("/{}/{}", data.sheets[0].id, first.id));
+        let initial = netlist(&data.components, &[("SIG", &[("R1", "1")])]);
+        let mut design = PcbDesign::default();
+        let mut resolver = resolve;
+        apply_netlist_to_board(&initial, &data, &mut design, &mut resolver);
+        assert_eq!(design.footprints[0].path, link_path);
+
+        // Rename the symbol: the path link still finds the same footprint.
+        data.components[0].reference_designator = "R7".to_string();
+        let renamed = netlist(&data.components, &[("SIG", &[("R7", "1")])]);
+        let report = apply_netlist_to_board(&renamed, &data, &mut design, &mut resolver);
+        assert_eq!(report.created_footprints, 0);
+        assert_eq!(report.updated_footprints, 1);
+        assert_eq!(design.footprints.len(), 1);
+        assert_eq!(design.footprints[0].reference_designator, "R7");
+        assert_eq!(design.footprints[0].path, link_path);
+        let sig = design.nets.iter().find(|net| net.name == "SIG").expect("SIG");
+        assert_eq!(design.footprints[0].pad_positions[0].net_id, Some(sig.id));
+    }
+
+    #[test]
+    fn unlinked_preview_lists_board_footprints_without_symbols() {
+        let first = component("R1", "Resistor_SMD:R_0402", "10k");
+        let mut data = schematic_data(vec![first.clone()]);
+        data.sheets = vec![core::sheet::Sheet {
+            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"root"),
+            name: "Root".to_string(),
+            components: vec![first.id],
+            ..core::sheet::Sheet::default()
+        }];
+        let mut design = PcbDesign::default();
+        design
+            .footprints
+            .push(Footprint { reference_designator: "R1".to_string(), ..Footprint::default() });
+        design
+            .footprints
+            .push(Footprint { reference_designator: "J9".to_string(), ..Footprint::default() });
+        design
+            .footprints
+            .push(Footprint { reference_designator: "J2".to_string(), ..Footprint::default() });
+        let unlinked = unlinked_footprint_references(&data, &design);
+        assert_eq!(unlinked, vec!["J2".to_string(), "J9".to_string()]);
+    }
+
+    #[test]
+    fn copies_matching_project_net_class_limits_without_changing_members() {
+        let mut design = PcbDesign::default();
+        design.net_classes.push(pcb::constraints::NetClass {
+            name: "Fast".to_string(),
+            members: vec!["SIG".to_string()],
+            clearance: Some(0.1),
+            ..Default::default()
+        });
+        let template = vec![
+            pcb::constraints::NetClass {
+                name: "Power".to_string(),
+                clearance: Some(0.5),
+                track_width: Some(0.4),
+                via_drill: Some(0.3),
+                ..Default::default()
+            },
+            pcb::constraints::NetClass {
+                name: "Fast".to_string(),
+                clearance: Some(0.2),
+                track_width: Some(0.15),
+                ..Default::default()
+            },
+            pcb::constraints::NetClass {
+                name: "Default".to_string(),
+                clearance: Some(0.9),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(apply_net_class_limits(&mut design, &template), 2);
+        let power = design.net_classes.iter().find(|class| class.name == "Power").expect("Power");
+        assert_eq!(power.clearance, Some(0.5));
+        assert_eq!(power.track_width, Some(0.4));
+        assert_eq!(power.via_drill, Some(0.3));
+        assert!(power.members.is_empty());
+        let fast = design.net_classes.iter().find(|class| class.name == "Fast").expect("Fast");
+        assert_eq!(fast.members, vec!["SIG".to_string()]);
+        assert_eq!(fast.clearance, Some(0.2));
+        assert_eq!(fast.track_width, Some(0.15));
+        assert!(design.net_classes.iter().all(|class| class.name != "Default"));
+        // A second run changes nothing.
+        assert_eq!(apply_net_class_limits(&mut design, &template), 0);
+    }
+
+    #[test]
+    fn options_relink_by_reference_and_delete_unlinked_footprints() {
+        let first = component("R1", "Resistor_SMD:R_0402", "10k");
+        let mut data = schematic_data(vec![first.clone()]);
+        data.sheets = vec![core::sheet::Sheet {
+            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, b"root"),
+            name: "Root".to_string(),
+            components: vec![first.id],
+            ..core::sheet::Sheet::default()
+        }];
+        let link_path = component_link_path(&data, &first).expect("link path");
+        let initial = netlist(&data.components, &[("SIG", &[("R1", "1")])]);
+        let mut resolver = resolve;
+        // A linked footprint whose reference was renamed on the board.
+        let mut design = PcbDesign::default();
+        let mut renamed = resolve("Resistor_SMD:R_0402").expect("footprint");
+        renamed.reference_designator = "R9".to_string();
+        renamed.path = link_path.clone();
+        design.footprints.push(renamed);
+
+        // Path-first matching renames the linked footprint and creates nothing.
+        let report = apply_netlist_to_board(&initial, &data, &mut design, &mut resolver);
+        assert_eq!(report.created_footprints, 0);
+        assert!(report.unlinked_board_footprints.is_empty());
+        assert_eq!(design.footprints.len(), 1);
+        assert_eq!(design.footprints[0].reference_designator, "R1");
+
+        // Re-linking by reference ignores the stored path, creates R1 and
+        // keeps the old R9 footprint; deleting unlinked footprints removes R9.
+        let mut design = PcbDesign::default();
+        let mut renamed = resolve("Resistor_SMD:R_0402").expect("footprint");
+        renamed.reference_designator = "R9".to_string();
+        renamed.path = link_path.clone();
+        design.footprints.push(renamed);
+        let options = ForwardAnnotationOptions {
+            relink_by_reference: true,
+            delete_unlinked_footprints: false,
+        };
+        let report = apply_netlist_to_board_with_options(
+            &initial,
+            &data,
+            &mut design,
+            &mut resolver,
+            options,
+        );
+        assert_eq!(report.created_footprints, 1);
+        assert_eq!(design.footprints.len(), 2);
+        assert_eq!(report.unlinked_board_footprints, vec!["R9".to_string()]);
+        let options = ForwardAnnotationOptions { delete_unlinked_footprints: true, ..options };
+        let report = apply_netlist_to_board_with_options(
+            &initial,
+            &data,
+            &mut design,
+            &mut resolver,
+            options,
+        );
+        assert_eq!(report.deleted_footprints, vec!["R9".to_string()]);
+        assert_eq!(design.footprints.len(), 1);
+        assert_eq!(design.footprints[0].reference_designator, "R1");
+        assert_eq!(design.footprints[0].path, link_path);
+        assert!(report.summary().contains("1 board footprint(s) deleted"));
     }
 
     #[test]

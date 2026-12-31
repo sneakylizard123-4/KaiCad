@@ -1691,6 +1691,23 @@ impl TrackEditor {
         Ok(count)
     }
 
+    /// Assign references from footprint positions as one undoable edit.
+    ///
+    /// Returns the `(old reference, new reference)` pairs that changed.
+    pub fn reannotate_geographically(
+        &mut self,
+        design: &mut PcbDesign,
+        options: pcb::GeographicReannotationOptions,
+    ) -> Result<Vec<(String, String)>, SelectionEditError> {
+        let mut candidate = design.clone();
+        let changes = pcb::reannotate_geographically(&mut candidate, options);
+        if changes.is_empty() {
+            return Ok(changes);
+        }
+        self.apply_candidate(design, candidate)?;
+        Ok(changes)
+    }
+
     /// Update a zone or rule area with validated semantic edits.
     pub fn update_zone_properties(
         &mut self,

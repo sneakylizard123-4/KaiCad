@@ -104,7 +104,7 @@ P0, P1 or the integrated-project exit criterion.
 ### M0 — Fidelity and regression baseline
 
 **Status: complete.** The pre-change workspace baseline was 415 passing tests;
-the current verified workspace total is 819.
+the current verified workspace total is 854.
 
 - Preserve the completed launcher, existing CLI entry points and current file
   behavior while introducing the new editing commands.
@@ -702,8 +702,8 @@ Setup/hidden pins, plus component attribute and annotation undo tests.
   lets each group's new link be edited, validates every changed link against
   the catalog and then applies link changes plus embedded catalog definitions
   in one undoable edit without partial changes.
-- Rescue Symbols and Remap Legacy Library Symbols stay visible
-  and disabled.
+- Rescue Symbols and Remap Legacy Library Symbols were visible and disabled at
+  this slice; UI-43 implements both.
 - Default library follow-up: KiCad's installed default `sym-lib-table` is
   discovered automatically from standard Linux prefixes and KiCad path
   environment variables (`KICAD10_TEMPLATE_DIR`, `KICAD_TEMPLATE_DIR`,
@@ -1571,7 +1571,223 @@ and project shadowing; `forward_annotation` tests cover net-class precedence
 transfer; `symbol_editor` tests cover pin unit/body-style and graphic geometry/
 style save/reopen. Total workspace tests: 819.
 
+### UI-42 — Cross-probing, unified open, derived symbols, system table, drag semantics, Print and side-by-side compare
+
+**Status: complete for the documented subset.**
+
+- Opening a schematic directly loads the sibling `.kicad_pro` bundle and the
+  sibling `.kicad_pcb` (when the board is not dirty); opening a board directly
+  loads the sibling project and sibling `.kicad_sch` (when the schematic is not
+  dirty). Project-open activation is unchanged.
+- Cross-probing between schematic and board is always available through the
+  persistent `kaicad.cross_probing` preference (default on). Each frame syncs
+  the schematic component reference to the board footprint and the schematic
+  selected net to the board net, and board footprint/track/via/zone selection
+  back to the schematic component or highlighted net.
+- Derived symbols save as `(symbol "Name" (extends "Base") <properties...>)`
+  with inherited pins and graphics; the Symbol Editor has Derive Symbol and a
+  Derived from base field, and validation rejects self, missing and cyclic
+  bases. Pin and graphic edits on derived symbols are not saved.
+- Manage Symbol Libraries has a System Libraries editor for the user system
+  table at `$XDG_CONFIG_HOME`/`~/.config/kaicad/system-sym-lib-table` (seeded
+  from installed defaults when absent); precedence is project > global > system
+  > installed defaults.
+- Selecting and dragging a schematic pin moves its parent symbol. Connected
+  pointer drags compute non-blocking net-collision and disconnection markers
+  and paint them as red overlays without changing the cursor.
+- File → Print opens a printer-command dialog (default `KAICAD_PRINT_COMMAND`
+  or `lp`), plots the current sheet to PDF and pipes the bytes to
+  `sh -c <command>`; failures show the command error.
+- Compare Schematic renders the current and compared schematics side by side
+  under a Current/Compared heading pair in addition to the text difference list.
+- **Still open:** back annotation, highlighted geometric compare overlays and
+  Netlist/SDF compare, design blocks, variants, SPICE, importers, remaining ERC
+  providers, hierarchy junction maintenance, autoplace and general property
+  dialogs.
+
+**Verified evidence:** `kicad-parser` tests cover derived-symbol extends
+round-trip; `symbol_editor` tests cover derive/save/reopen and invalid base
+bases; `schematic_library` tests cover system/global/default precedence;
+`schematic` tests cover pin drag and collision markers; app headless/unified
+open tests cover sibling loading, two-way selection cross-probe, Print dialog
+labels and PDF piping to `cat`; app compare test covers Current/Compared
+headings and painted shapes. Headless only: this environment has no display,
+Xvfb or `kicad-cli`, so GUI visuals and KiCad re-open are not checked. Total
+workspace tests: 826.
+
+### UI-43 — Back annotation and footprint links, symbol change/rescue/remap, netlist and geometric compare
+
+**Status: complete for the documented subset.**
+
+- Forward annotation writes each board footprint's KiCad link path
+  `/<root>/<sheet...>/<symbol>` into the new `Footprint::path` field and
+  matches footprints by path first, then by reference; a path match updates a
+  renamed footprint reference. The parser reads and writes `(path "...")`
+  without duplicating it.
+- Tools → Update Schematic from PCB... copies board footprint references and
+  values back into the schematic as one undoable edit. Matching uses the path
+  link first and the reference as fallback. Invalid or duplicate board
+  references are skipped and reported; unmatched symbols and unlinked
+  footprints are listed. Only reference and value transfer: footprint field,
+  extra fields, geographic re-annotation, pad-net/track back annotation and
+  KiCad's timestamp link file are not implemented.
+- Tools → Change Symbols... replaces selected or all placed symbols with a
+  chosen catalog symbol, keeping placement, reference, value and footprint
+  fields and embedding the new definition in one undo step.
+- Tools → Rescue Symbols... copies unresolved embedded symbols into
+  `<project>/rescue.kicad_sym`, adds a `Rescue` entry to the project
+  `sym-lib-table` and remaps those components to `Rescue:<name>` in one undo
+  step.
+- Tools → Remap Legacy Library Symbols... lists unresolved links that match
+  exactly one configured catalog symbol by local name and remaps them through
+  the bulk link editor.
+- Compare Schematic adds derived-netlist comparison lines (nets added, removed
+  or with changed pins) and root-sheet geometric differences (added, removed
+  and changed components, wires, buses, bus entries, junctions, no-connects,
+  labels and rule areas). The side-by-side canvases draw non-blocking
+  highlight overlays: red for removed, green for added and amber for changed
+  objects. SDF comparison is not implemented.
+- **Still open:** back annotation of footprint fields beyond reference/value,
+  geographic re-annotation, timestamp link file, library browser and footprint
+  library sync, highlighted compare for child sheets/graphics, SDF compare,
+  design blocks, variants, SPICE, importers, remaining ERC providers,
+  hierarchy junction maintenance, autoplace and general property dialogs.
+
+**Verified evidence:** `kicad-parser` tests cover footprint path round-trip;
+`forward_annotation` tests cover path linking and renaming; `back_annotation`
+tests cover path/reference matching, value/reference transfer, duplicates,
+unmatched symbols and unlinked footprints; `schematic_library` tests cover
+rescue candidates/library writing and legacy remap matching; `schematic_compare`
+tests cover netlist and geometry differences; app headless tests cover the
+Update Schematic from PCB, Remap Legacy Library Symbols, Change Symbols and
+Rescue Symbols commands plus the existing compare window test. Headless only:
+no display, Xvfb or `kicad-cli` are available, so GUI visuals and KiCad re-open
+are not checked. Total workspace tests: 836 at that point.
+
+### UI-44 — Annotation fields and forward-annotation options
+
+**Status: complete for the documented subset.**
+
+- Tools → Update Schematic from PCB... also copies a board footprint
+  `Library:Name` link into the schematic `Footprint` field when it differs.
+  Board footprint `(property ...)` fields update existing symbol fields with
+  the same name (for example Datasheet, Description or custom fields); missing
+  symbol fields are not created. The report and status summary count footprint
+  and field changes.
+- `kicad_parser::footprint_property_fields` reads named preserved footprint
+  properties without changing the model or export format.
+- Tools → Update PCB from Schematic... (`F8`) opens an options dialog instead
+  of running immediately. The two checkboxes choose whether to re-link
+  footprints by reference designator (instead of matching the stored path
+  first) and whether to delete board footprints that have no schematic symbol.
+  The options persist in project `kaicad` settings.
+- **Still open:** a footprint-removal preview, geographic re-annotation, KiCad's
+  timestamp link file, creation of missing symbol fields from board fields,
+  pad-net/track back annotation, track/clearance rule transfer and child-sheet
+  or graphic compare overlays.
+
+**Verified evidence:** `kicad-parser` tests cover named footprint property
+reading; `forward_annotation` tests cover path linking, re-link-by-reference
+and deleting unlinked footprints; `back_annotation` tests cover path and
+reference matching, reference/value/footprint/field transfer, duplicates,
+unmatched symbols and unlinked footprints; app headless tests cover the
+footprint-link back-annotation command and the Update PCB options dialog.
+Headless only: no display, Xvfb or `kicad-cli` are available, so GUI visuals
+and KiCad re-open are not checked. Total workspace tests: 840 at that point.
+
+### UI-45 — Field creation, removal preview, net-class limits and all-sheet compare
+
+**Status: complete for the documented subset.**
+
+- Tools → Update Schematic from PCB creates missing symbol fields from board
+  footprint `(property ...)` fields with a derived text placement. The report
+  counts created fields separately from updated fields.
+- The Update PCB from Schematic dialog previews `Footprints to delete: N` and
+  lists the unlinked board footprint references before the run. The unlinked
+  list compares against all schematic components, including components whose
+  symbol cannot be resolved, so their board footprints are not reported or
+  deleted.
+- Forward annotation copies clearance, track width, via and differential-pair
+  limits from project net settings (`net_settings.classes`, without the
+  `Default` class) into matching board net classes. Missing classes are created
+  without members and existing members stay. `ProjectFile::net_class_limits`
+  exposes the parsed limits.
+- Compare Schematic geometry covers every sheet and also sheet graphics,
+  directive labels and sheet pins. The compare window has a Sheet selector,
+  switches both canvases to the chosen sheet and draws only that sheet's
+  red/green/amber overlays.
+- **Still open:** SDF compare, design blocks, variants, SPICE and importers
+  (geographic re-annotation, the timestamp link file, pad-net/track back
+  annotation and project net-class patterns/assignments landed in UI-46 and
+  UI-47).
+
+**Verified evidence:** `kicad-parser` tests cover named footprint properties and
+project net-class limits; `forward_annotation` tests cover the unlinked
+footprint preview and copying limits; `back_annotation` tests cover created
+fields and placements; `schematic_compare` tests cover child-sheet and sheet
+graphic differences; app headless tests cover the dialog removal preview.
+Headless only: no display, Xvfb or `kicad-cli` are available, so GUI visuals
+and KiCad re-open are not checked. Total workspace tests: 844 at that point.
+
+### UI-46 — Geographic re-annotation, CMP link file and net-name back annotation
+
+**Status: complete for the documented subset.**
+
+- PCB Editor Tools → Geographical Reannotate... opens a window with row-first
+  or column-first order, a position rounding grid and a start number. It sorts
+  each reference prefix by footprint position and assigns references as one
+  undoable board edit. `pcb::reannotate_geographically` exposes the same rule.
+- KiCad footprint-association (`.cmp`) files export from the PCB Editor File
+  menu and from the schematic Export menu, and import through Schematic Editor
+  File → Import → Footprint Assignments. Matching uses the timestamp path link
+  first and the reference second; `Library:Name` assignments update the
+  schematic Footprint field as one undoable edit.
+- Back annotation renames schematic net labels when the board pad or track/via
+  net names of a derived net agree on a different name. Pads without their own
+  net use a touching track or via net. Conflicting names and nets without
+  labels are skipped and reported.
+- **Still open:** SDF compare, design blocks, variants, SPICE, full library
+  browser/sync, complete ERC providers, importers and the other broad parity
+  items.
+
+**Verified evidence:** `pcb` tests cover geographic ordering and undo through
+app headless tests; `footprint_assignment` tests cover CMP export, parse,
+import by timestamp and reference, duplicate/skipped records and report lines;
+`back_annotation` tests cover pad-net label renaming; app headless tests cover
+the geographic window and CMP export/import commands. Headless only: no
+display, Xvfb or `kicad-cli` are available, so GUI visuals and KiCad re-open are
+not checked. Total workspace tests: 851.
+
+### UI-47 — Project net-class patterns and explicit assignments
+
+**Status: complete for the documented subset.**
+
+- Schematic Setup/Preferences edits project net-class patterns (`*` and `?`
+  wildcards) and explicit net-to-class assignments. Patterns and assignments
+  persist under `.kicad_pro` `net_settings`, keeping other project settings;
+  assignments save as lists and accept comma-separated classes for one net.
+- `kicad_parser::ProjectFile` exposes `netclass_patterns`,
+  `netclass_assignments`, `set_netclass_patterns`,
+  `set_netclass_assignments` and `wildcard_match`. `net_classes_for` uses the
+  same normalized data.
+- Update PCB from Schematic applies project patterns and explicit assignments
+  to board nets in the same undoable edit. Each net joins every assigned or
+  matching class; missing classes are created without limits and existing
+  memberships stay.
+- **Still open:** SDF compare, class-driven colors/DRC, design blocks,
+  variants, SPICE and importers.
+
+**Verified evidence:** `kicad-parser` tests cover pattern/assignment
+normalization, string and list forms, wildcard matching and setter
+round-trip; `forward_annotation` tests cover matching, class creation,
+skipped empty/`Default` entries and idempotence; app headless tests cover
+project load and persist. Headless only: no display, Xvfb or `kicad-cli` are
+available, so GUI visuals and KiCad re-open are not checked. Total workspace
+tests: 854.
+
 ### Later — Remaining parity classes
+
+Project net-class patterns and explicit assignments landed in UI-47.
 
 Hierarchical/bus variants, DNP and variant-aware output, custom-pad and library
 editors, 3D/step workflows, simulation, plugins, full compatibility breadth,

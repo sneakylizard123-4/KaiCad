@@ -65,11 +65,11 @@ has no corresponding user-facing workflow.
 
 | Capability | Status | Gap compared with KiCad 10 |
 |----------|--------|----------------------------|
-| Unified schematic/PCB project | **Partial** | The launcher loads a `ProjectBundle` Project Files tree, opens connected schematics and board rows in their editors, and prompts on dirty documents; Studio still opens `.kicad_pcb` as an independent document. There is no unified in-memory project linking schematic, board, libraries and settings. |
-| Update PCB from schematic | **Partial** | The schematic editor's Tools → Update PCB from Schematic... (`F8`) matches footprints by reference designator, creates missing footprints from assigned library footprints on a 10 mm grid, updates values and changed footprint geometry in place, creates nets and reassigns pad nets, and reports missing footprints, unmatched pins and unlinked board footprints. Changes are one undoable board edit that remains unsaved until saved. There is no options/removal-preview dialog, extra-footprint deletion, stable UUID link or design-constraint transfer. |
-| Back annotation | **Missing** | No update of schematic references/fields from board changes or geographical re-annotation workflow. |
+| Unified schematic/PCB project | **Partial** | The launcher loads a `ProjectBundle` Project Files tree, opens connected schematics and board rows in their editors, and prompts on dirty documents. Opening a schematic directly attaches the sibling `.kicad_pro` and sibling `.kicad_pcb` when clean; opening a board attaches the sibling project and schematic when clean. Separate in-memory documents remain, with no shared project undo or library/settings link table. |
+| Update PCB from schematic | **Partial** | The schematic editor's Tools → Update PCB from Schematic... (`F8`) matches footprints by reference designator, creates missing footprints from assigned library footprints on a 10 mm grid, updates values and changed footprint geometry in place, creates nets and reassigns pad nets, and reports missing footprints, unmatched pins and unlinked board footprints. Changes are one undoable board edit that remains unsaved until saved. Footprints carry the KiCad `(path ...)` link to their symbol; matching uses the path first and falls back to the reference designator, and a path match updates a renamed footprint reference. Tools → Update PCB from Schematic... opens an options dialog with re-link-by-reference and delete-unlinked-footprints options, persisted in project settings. The dialog previews the footprints to delete and lists their references. Project net-class clearance, track-width, via and differential-pair limits are copied into matching board classes; custom board constraints are not transferred. |
+| Back annotation | **Partial** | The schematic editor's Tools → Update Schematic from PCB... copies board footprint references, values, `Library:Name` footprint assignments and matching existing symbol fields from board `(property ...)` fields back into the schematic as one undoable edit, matching by footprint path then reference and skipping invalid or duplicate references. Missing symbol fields are created with a derived placement; schematic net labels are renamed when board pad or touching track/via net names agree. PCB Editor Tools → Geographical Reannotate... assigns references from footprint position as one undoable edit, and KiCad CMP footprint-association files export from the PCB Editor File menu and import through the schematic File → Import → Footprint Assignments command using the timestamp path first and reference second. |
 | Netlist/ratsnest workflow | **Partial** | Forward annotation transfers schematic nets to board pads. A dynamic ratsnest groups same-net pads, tracks, arcs, vias and zone fills that touch on a shared copper layer and draws one line per missing connection; Studio recomputes it after board edits, shows the unconnected count in Board summary, and persists the Show ratsnest toggle as `kaicad.show_ratsnest`. Curved/footprint-local connection lines, per-net hide controls and live routing preview lines are missing. |
-| Cross-probing and net highlighting | **Missing** | No synchronized symbol/footprint, pin/pad or net selection/highlighting between schematic, PCB and 3D. |
+| Cross-probing and net highlighting | **Partial** | A persisted `kaicad.cross_probing` preference (default on) syncs schematic component reference to board footprint selection and schematic highlighted net to board net selection, and board footprint/track/via/zone selection back to schematic component selection or highlighted net. Pin/pad, 3D-view and explicit cross-probe highlight synchronization beyond these mappings are missing. |
 | Physical stackup editor | **Missing** | The model stores ordered layer IDs and validates copper order, but has no dielectric/material/thickness/finish data or KiCad-style physical stackup editor. |
 | Layer management | **Partial** | Copper activity and visibility can be controlled in the Appearance dock. Complete non-copper/user-layer enablement, naming, visibility, colors and custom presets are missing. |
 | Rich board setup | **Missing** | No integrated setup for mask/paste expansion, zone defaults, text/graphics defaults, custom fields or embedded project files. |
@@ -171,10 +171,11 @@ and [advanced topics](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#advanced
 
 This is a recommended dependency order, not a delivery schedule.
 
-1. **Connect the schematic and board.** One project document and forward
-   annotation by reference designator exist; add stable symbol/footprint
-   identity, exact identity reconciliation, back annotation, cross-probing,
-   ratnest and bidirectional synchronization.
+1. **Connect the schematic and board.** Forward annotation by reference
+   designator, sibling project/board loading and two-way component/net
+   cross-probing exist; add stable symbol/footprint identity, exact identity
+   reconciliation, back annotation, ratnest and full bidirectional
+   synchronization.
 2. **Add library-driven footprint placement and properties.** Numeric
    footprint/pad/track/via properties and undoable transactions are present;
    add a footprint chooser, richer property dialogs and schematic synchronization.

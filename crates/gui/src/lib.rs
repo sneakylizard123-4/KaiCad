@@ -16,10 +16,12 @@
 //! increments.
 
 mod app;
+mod back_annotation;
 mod demo;
 mod document;
 mod editor;
 mod file_picker;
+mod footprint_assignment;
 mod footprint_catalog;
 mod forward_annotation;
 pub mod icons;

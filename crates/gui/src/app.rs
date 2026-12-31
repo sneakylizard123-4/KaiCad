@@ -509,6 +509,30 @@ impl StudioState {
         }
     }
 
+    /// Reassign board footprint references from their positions.
+    pub fn reannotate_geographically(
+        &mut self,
+        options: pcb::GeographicReannotationOptions,
+    ) -> Result<Vec<(String, String)>, SelectionEditError> {
+        match self.editor.reannotate_geographically(&mut self.design, options) {
+            Ok(changes) if changes.is_empty() => {
+                self.notice = Notice::info("Footprint references are already in geographic order.");
+                Ok(changes)
+            }
+            Ok(changes) => {
+                self.after_selection_edit(format!(
+                    "Reannotated {} footprint(s) from position.",
+                    changes.len()
+                ));
+                Ok(changes)
+            }
+            Err(error) => {
+                self.notice = Notice::error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
     /// Update a zone or rule area with validated semantic edits.
     pub fn update_zone_properties(
         &mut self,
@@ -789,21 +813,41 @@ impl StudioState {
         data: &core::project::SchematicData,
         mut resolve_footprint: impl FnMut(&str) -> Option<pcb::footprint::Footprint>,
         net_class_precedence: &[String],
+        options: crate::forward_annotation::ForwardAnnotationOptions,
+        net_class_templates: &[pcb::constraints::NetClass],
+        net_class_patterns: &[(String, String)],
+        net_class_assignments: &BTreeMap<String, Vec<String>>,
     ) -> crate::forward_annotation::ForwardAnnotationReport {
         let mut candidate = self.design.clone();
-        let report = crate::forward_annotation::update_pcb_from_schematic(
+        let report = crate::forward_annotation::update_pcb_from_schematic_with_options(
             data,
             &mut candidate,
             &mut resolve_footprint,
+            options,
         );
+        let limit_changes =
+            crate::forward_annotation::apply_net_class_limits(&mut candidate, net_class_templates);
         let class_changes = crate::forward_annotation::apply_schematic_net_classes(
             data,
             &mut candidate,
             net_class_precedence,
         );
+        let constraint_changes = crate::forward_annotation::apply_project_netclass_constraints(
+            &mut candidate,
+            net_class_patterns,
+            net_class_assignments,
+        );
         let mut summary = report.summary();
+        if limit_changes > 0 {
+            summary.push_str(&format!("; {limit_changes} net class rule(s) updated"));
+        }
         if class_changes > 0 {
             summary.push_str(&format!("; {class_changes} net class assignment(s) updated"));
+        }
+        if constraint_changes > 0 {
+            summary.push_str(&format!(
+                "; {constraint_changes} net(s) matched project net class constraints"
+            ));
         }
         if candidate == self.design {
             self.notice = Notice::info(summary);
@@ -2597,6 +2641,8 @@ enum FileMode {
     OpenJobset,
     ImportEagle,
     CompareSchematic,
+    ImportCmp,
+    ExportCmp,
 }
 
 impl FileMode {
@@ -2614,6 +2660,8 @@ impl FileMode {
             Self::OpenJobset => "Open Jobset File",
             Self::ImportEagle => "Import EAGLE Schematic",
             Self::CompareSchematic => "Compare KiCad schematic",
+            Self::ImportCmp => "Import Footprint Associations",
+            Self::ExportCmp => "Export Footprint Associations",
         }
     }
 
@@ -2623,8 +2671,9 @@ impl FileMode {
             Self::OpenProject | Self::OpenBoard | Self::OpenSchematic | Self::OpenJobset => "Open",
             Self::SaveBoard | Self::SaveSchematic => "Save",
             Self::ExportNetlist | Self::ExportBom => "Export",
-            Self::ImportEagle => "Import",
+            Self::ImportEagle | Self::ImportCmp => "Import",
             Self::CompareSchematic => "Compare",
+            Self::ExportCmp => "Export",
         }
     }
 }
@@ -2752,6 +2801,13 @@ struct SchematicPlotDialog {
     path: String,
     format: crate::schematic_plot::PlotFormat,
     all_sheets: bool,
+    error: Option<String>,
+}
+
+/// Print dialog state for the active schematic sheet.
+#[derive(Debug, Clone)]
+struct SchematicPrintDialog {
+    command: String,
     error: Option<String>,
 }
 
@@ -3022,6 +3078,7 @@ struct SymbolLibraryRow {
 struct SymbolLibraryManagerState {
     base: PathBuf,
     global: bool,
+    system: bool,
     version: Option<String>,
     preserved: Vec<String>,
     rows: Vec<SymbolLibraryRow>,
@@ -3079,6 +3136,10 @@ impl SymbolLibraryManagerState {
 struct SchematicCompareState {
     heading: String,
     lines: Vec<String>,
+    current: core::project::SchematicData,
+    compared: core::project::SchematicData,
+    geometry: Vec<crate::schematic_compare::GeometryDifference>,
+    selected_sheet: Option<Uuid>,
 }
 
 /// State for Inspect → Compare Symbol with Library.
@@ -3100,6 +3161,22 @@ struct BulkLinkRow {
 #[derive(Debug, Clone)]
 struct BulkLinksState {
     rows: Vec<BulkLinkRow>,
+    error: Option<String>,
+}
+
+/// State for Tools → Change Symbols.
+#[derive(Debug, Clone)]
+struct ChangeSymbolsState {
+    target: String,
+    selected_only: bool,
+    has_selection: bool,
+    error: Option<String>,
+}
+
+/// State for Tools → Remap Legacy Library Symbols.
+#[derive(Debug, Clone)]
+struct LegacyRemapState {
+    rows: Vec<crate::schematic_library::LegacyRemapCandidate>,
     error: Option<String>,
 }
 
@@ -3230,6 +3307,7 @@ pub struct StudioApp {
     sheet_page_number_dialog: Option<SheetPageNumberDialog>,
     schematic_array_dialog: Option<SchematicArrayDialog>,
     schematic_plot_dialog: Option<SchematicPlotDialog>,
+    schematic_print_dialog: Option<SchematicPrintDialog>,
     schematic_hierarchy_drag: Option<Uuid>,
     schematic_hierarchy_row_rects: Vec<(Uuid, egui::Rect)>,
     symbol_properties_dialog: Option<SymbolPropertiesDialog>,
@@ -3266,6 +3344,7 @@ pub struct StudioApp {
     schematic_catalog: SymbolCatalog,
     default_symbol_libraries: Option<kicad_parser::LibraryTable>,
     global_symbol_libraries: Option<kicad_parser::LibraryTable>,
+    system_symbol_libraries: Option<kicad_parser::LibraryTable>,
     default_symbol_index: Option<DefaultSymbolIndex>,
     symbol_chooser: Option<SymbolChooserState>,
     pending_symbol: Option<PendingSymbol>,
@@ -3276,6 +3355,9 @@ pub struct StudioApp {
     show_erc: bool,
     show_net_navigator: bool,
     highlight_nets: bool,
+    cross_probing: bool,
+    last_schematic_probe: (Option<String>, Option<String>),
+    last_board_probe: (Option<String>, Option<String>),
     selected_net: Option<Uuid>,
     show_fields_table: bool,
     fields_table_edits: BTreeMap<(Uuid, String), String>,
@@ -3291,6 +3373,8 @@ pub struct StudioApp {
     erc_severity_overrides: BTreeMap<String, Option<schematic::ViolationSeverity>>,
     erc_pin_conflict_overrides: BTreeMap<String, Option<schematic::ViolationSeverity>>,
     net_class_precedence: Vec<String>,
+    net_class_pattern_rows: Vec<(String, String)>,
+    net_class_assignment_rows: Vec<(String, String)>,
     erc_pin_conflict_a: PinType,
     erc_pin_conflict_b: PinType,
     bom_columns: BTreeSet<String>,
@@ -3323,6 +3407,8 @@ pub struct StudioApp {
     symbol_compare: Option<SymbolCompareState>,
     schematic_compare: Option<SchematicCompareState>,
     bulk_links: Option<BulkLinksState>,
+    change_symbols: Option<ChangeSymbolsState>,
+    legacy_remap: Option<LegacyRemapState>,
     show_annotate_schematic: bool,
     annotation_scope: AnnotationScope,
     annotation_sort_order: AnnotationSortOrder,
@@ -3331,7 +3417,17 @@ pub struct StudioApp {
     annotation_numbering: AnnotationNumbering,
     annotation_start_number: u32,
     annotation_messages: Vec<String>,
+    show_update_pcb: bool,
+    forward_annotation_relink_by_reference: bool,
+    forward_annotation_delete_unlinked: bool,
+    update_pcb_preview: Vec<String>,
+    update_pcb_preview_error: Option<String>,
     show_board_rules: bool,
+    show_geographic_reannotate: bool,
+    geographic_reannotate_row_major: bool,
+    geographic_reannotate_grid: String,
+    geographic_reannotate_start: String,
+    geographic_reannotate_error: Option<String>,
     rule_min_track_width: String,
     rule_clearance: String,
     rule_min_via_drill: String,
@@ -3467,6 +3563,7 @@ impl StudioApp {
             sheet_page_number_dialog: None,
             schematic_array_dialog: None,
             schematic_plot_dialog: None,
+            schematic_print_dialog: None,
             schematic_hierarchy_drag: None,
             schematic_hierarchy_row_rects: Vec::new(),
             symbol_properties_dialog: None,
@@ -3503,6 +3600,7 @@ impl StudioApp {
             schematic_catalog: SymbolCatalog::default(),
             default_symbol_libraries: default_symbol_libraries(),
             global_symbol_libraries: crate::schematic_library::load_user_global_symbol_table(),
+            system_symbol_libraries: crate::schematic_library::load_user_system_symbol_table(),
             default_symbol_index: None,
             symbol_chooser: None,
             pending_symbol: None,
@@ -3513,6 +3611,9 @@ impl StudioApp {
             show_erc: true,
             show_net_navigator: false,
             highlight_nets: true,
+            cross_probing: true,
+            last_schematic_probe: (None, None),
+            last_board_probe: (None, None),
             selected_net: None,
             show_fields_table: false,
             fields_table_edits: BTreeMap::new(),
@@ -3528,6 +3629,8 @@ impl StudioApp {
             erc_severity_overrides: BTreeMap::new(),
             erc_pin_conflict_overrides: BTreeMap::new(),
             net_class_precedence: Vec::new(),
+            net_class_pattern_rows: Vec::new(),
+            net_class_assignment_rows: Vec::new(),
             erc_pin_conflict_a: PinType::Input,
             erc_pin_conflict_b: PinType::Output,
             bom_columns: ["Reference", "Value", "Footprint", "Library", "Sheet", "Do Not Populate"]
@@ -3564,6 +3667,8 @@ impl StudioApp {
             symbol_compare: None,
             schematic_compare: None,
             bulk_links: None,
+            change_symbols: None,
+            legacy_remap: None,
             show_annotate_schematic: false,
             annotation_scope: AnnotationScope::EntireSchematic,
             annotation_sort_order: AnnotationSortOrder::XPosition,
@@ -3572,7 +3677,17 @@ impl StudioApp {
             annotation_numbering: AnnotationNumbering::FirstFreeAfterStart,
             annotation_start_number: 0,
             annotation_messages: Vec::new(),
+            show_update_pcb: false,
+            forward_annotation_relink_by_reference: false,
+            forward_annotation_delete_unlinked: false,
+            update_pcb_preview: Vec::new(),
+            update_pcb_preview_error: None,
             show_board_rules: false,
+            show_geographic_reannotate: false,
+            geographic_reannotate_row_major: true,
+            geographic_reannotate_grid: "1.0".to_string(),
+            geographic_reannotate_start: "1".to_string(),
+            geographic_reannotate_error: None,
             rule_min_track_width: String::new(),
             rule_clearance: String::new(),
             rule_min_via_drill: String::new(),
@@ -3624,6 +3739,125 @@ impl StudioApp {
             self.state.dirty()
         } else {
             self.schematic.as_ref().is_some_and(SchematicDocument::dirty)
+        }
+    }
+
+    fn schematic_probe_key(&self) -> (Option<String>, Option<String>) {
+        let Some(document) = self.schematic.as_ref() else {
+            return (None, None);
+        };
+        let reference = document.selection().and_then(|selection| match selection {
+            SchematicSelection::Component(id) | SchematicSelection::Pin(id, _) => document
+                .data()
+                .components
+                .iter()
+                .find(|component| component.id == id)
+                .map(|component| component.reference_designator.clone()),
+            _ => None,
+        });
+        let net = self.selected_net.and_then(|id| {
+            let connectivity = schematic::derive_connectivity(document.data());
+            connectivity.net(id).map(|net| net.name.clone())
+        });
+        (reference, net)
+    }
+
+    fn board_probe_key(&self) -> (Option<String>, Option<String>) {
+        let design = self.state.design();
+        let selection = self.state.selection();
+        let reference = selection.and_then(|selection| match selection {
+            BoardSelection::Footprint(id) => {
+                design.footprint_by_id(id).map(|footprint| footprint.reference_designator.clone())
+            }
+            _ => None,
+        });
+        let net_name = match selection {
+            Some(BoardSelection::Track(id)) => design
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .and_then(|track| design.net_name(track.net_id).map(str::to_string)),
+            Some(BoardSelection::Via(id)) => design
+                .vias
+                .iter()
+                .find(|via| via.id == id)
+                .and_then(|via| via.net_id)
+                .and_then(|net| design.net_name(net).map(str::to_string)),
+            Some(BoardSelection::Zone(id)) => design
+                .zones
+                .iter()
+                .find(|zone| zone.id == id)
+                .and_then(|zone| zone.net_id)
+                .and_then(|net| design.net_name(net).map(str::to_string)),
+            _ => None,
+        };
+        (reference, net_name)
+    }
+
+    fn sync_cross_probe(&mut self) {
+        if !self.cross_probing {
+            return;
+        }
+        let schematic_key = self.schematic_probe_key();
+        if schematic_key != self.last_schematic_probe {
+            self.last_schematic_probe = schematic_key.clone();
+            if schematic_key.0.is_some() || schematic_key.1.is_some() {
+                if let Some(reference) = &schematic_key.0 {
+                    if let Some(id) = self
+                        .state
+                        .design()
+                        .footprints
+                        .iter()
+                        .find(|footprint| footprint.reference_designator == *reference)
+                        .map(|footprint| footprint.id)
+                    {
+                        self.state.select_footprint(id);
+                    }
+                } else if let Some(net_name) = &schematic_key.1
+                    && let Some(id) = self
+                        .state
+                        .design()
+                        .nets
+                        .iter()
+                        .find(|net| net.name == *net_name)
+                        .map(|net| net.id)
+                {
+                    self.state.select_net(id);
+                }
+                self.last_board_probe = self.board_probe_key();
+            }
+        }
+        let board_key = self.board_probe_key();
+        if board_key != self.last_board_probe {
+            self.last_board_probe = board_key.clone();
+            if board_key.0.is_some() || board_key.1.is_some() {
+                if let Some(reference) = &board_key.0 {
+                    let component_id = self.schematic.as_ref().and_then(|document| {
+                        document
+                            .data()
+                            .components
+                            .iter()
+                            .find(|component| component.reference_designator == *reference)
+                            .map(|component| component.id)
+                    });
+                    if let (Some(component_id), Some(document)) =
+                        (component_id, self.schematic.as_mut())
+                    {
+                        document.select_component(component_id);
+                    }
+                }
+                if let Some(net_name) = &board_key.1 {
+                    let net_id = self.schematic.as_ref().and_then(|document| {
+                        let connectivity = schematic::derive_connectivity(document.data());
+                        connectivity.nets.iter().find(|net| net.name == *net_name).map(|net| net.id)
+                    });
+                    if let Some(net_id) = net_id {
+                        self.selected_net = Some(net_id);
+                        self.highlight_nets = true;
+                    }
+                }
+                self.last_schematic_probe = self.schematic_probe_key();
+            }
         }
     }
 
@@ -3745,6 +3979,17 @@ impl StudioApp {
     }
 
     fn load_project_display_settings(&mut self) {
+        let netclass_settings = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project.as_ref())
+            .map(|project| (project.netclass_patterns(), project.netclass_assignments()));
+        if let Some((patterns, assignments)) = netclass_settings {
+            self.net_class_pattern_rows =
+                patterns.into_iter().map(|pattern| (pattern.pattern, pattern.net_class)).collect();
+            self.net_class_assignment_rows =
+                assignments.into_iter().map(|(net, classes)| (net, classes.join(", "))).collect();
+        }
         let Some(settings) = self
             .loaded_project
             .as_ref()
@@ -3861,6 +4106,9 @@ impl StudioApp {
         if let Some(show) = settings.get("highlight_nets").and_then(serde_json::Value::as_bool) {
             self.highlight_nets = show;
         }
+        if let Some(enabled) = settings.get("cross_probing").and_then(serde_json::Value::as_bool) {
+            self.cross_probing = enabled;
+        }
         if let Some(show) = settings.get("show_hierarchy").and_then(serde_json::Value::as_bool) {
             self.show_hierarchy = show;
         }
@@ -3927,6 +4175,16 @@ impl StudioApp {
         {
             self.annotation_start_number = value;
         }
+        if let Some(relink) =
+            settings.get("forward_annotation_relink").and_then(serde_json::Value::as_bool)
+        {
+            self.forward_annotation_relink_by_reference = relink;
+        }
+        if let Some(delete_unlinked) =
+            settings.get("forward_annotation_delete_unlinked").and_then(serde_json::Value::as_bool)
+        {
+            self.forward_annotation_delete_unlinked = delete_unlinked;
+        }
     }
 
     /// Persist display settings under the `kaicad` key of the project JSON.
@@ -3939,6 +4197,35 @@ impl StudioApp {
         let Ok(mut project) = kicad_parser::ProjectFile::load(&path) else {
             return;
         };
+        let netclass_patterns: Vec<kicad_parser::NetClassPattern> = self
+            .net_class_pattern_rows
+            .iter()
+            .filter(|(pattern, class)| !pattern.trim().is_empty() && !class.trim().is_empty())
+            .map(|(pattern, class)| kicad_parser::NetClassPattern {
+                pattern: pattern.trim().to_string(),
+                net_class: class.trim().to_string(),
+            })
+            .collect();
+        let mut netclass_assignments: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (net, classes) in &self.net_class_assignment_rows {
+            let net = net.trim();
+            if net.is_empty() {
+                continue;
+            }
+            let mut classes: Vec<String> = classes
+                .split(',')
+                .map(str::trim)
+                .filter(|class| !class.is_empty())
+                .map(str::to_string)
+                .collect();
+            classes.sort();
+            classes.dedup();
+            if !classes.is_empty() {
+                netclass_assignments.insert(net.to_string(), classes);
+            }
+        }
+        project.set_netclass_patterns(&netclass_patterns);
+        project.set_netclass_assignments(&netclass_assignments);
         let erc_severities: serde_json::Map<String, serde_json::Value> = self
             .erc_severity_overrides
             .iter()
@@ -3996,6 +4283,7 @@ impl StudioApp {
             "bom_columns": self.bom_columns.iter().cloned().collect::<Vec<_>>(),
             "bom_group_identical": self.bom_group_identical,
             "highlight_nets": self.highlight_nets,
+            "cross_probing": self.cross_probing,
             "show_hierarchy": self.show_hierarchy,
             "show_net_navigator": self.show_net_navigator,
             "show_properties": self.show_properties,
@@ -4022,16 +4310,22 @@ impl StudioApp {
             },
             "annotation_start_number": self.annotation_start_number,
             "annotation_regroup_units": self.annotation_regroup_units,
+            "forward_annotation_relink": self.forward_annotation_relink_by_reference,
+            "forward_annotation_delete_unlinked": self.forward_annotation_delete_unlinked,
         });
         if let Some(object) = project.value.as_object_mut() {
             object.insert("kaicad".to_string(), settings.clone());
         }
+        let saved_net_settings = project.value.get("net_settings").cloned();
         if project.save(&path).is_ok()
             && let Some(loaded) = self.loaded_project.as_mut()
             && let Some(loaded_project) = loaded.project.as_mut()
             && let Some(object) = loaded_project.value.as_object_mut()
         {
             object.insert("kaicad".to_string(), settings);
+            if let Some(net_settings) = saved_net_settings {
+                object.insert("net_settings".to_string(), net_settings);
+            }
         }
     }
 
@@ -4090,10 +4384,11 @@ impl StudioApp {
         let base = self.project_base_dir();
         let table =
             self.loaded_project.as_ref().and_then(|bundle| bundle.symbol_library_table.as_ref());
-        self.schematic_catalog = SymbolCatalog::load_with_global_indexed(
+        self.schematic_catalog = SymbolCatalog::load_with_tables_indexed(
             &base,
             table,
             self.global_symbol_libraries.as_ref(),
+            self.system_symbol_libraries.as_ref(),
             self.default_symbol_libraries.as_ref(),
             self.default_symbol_index.as_ref(),
         );
@@ -4599,6 +4894,9 @@ impl StudioApp {
         self.symbol_compare = None;
         self.bulk_links = None;
         self.show_annotate_schematic = false;
+        self.show_update_pcb = false;
+        self.update_pcb_preview.clear();
+        self.update_pcb_preview_error = None;
         self.annotation_messages.clear();
         self.reset_schematic_theme();
         self.schematic_theme_error = None;
@@ -4886,6 +5184,10 @@ impl StudioApp {
             Ok(()) => {
                 self.path_input = path.display().to_string();
                 self.show_drc_markers = false;
+                self.attach_project_companion(&path);
+                if !self.schematic.as_ref().is_some_and(SchematicDocument::dirty) {
+                    self.load_schematic_companion(&path.with_extension("kicad_sch"));
+                }
                 self.mode = StudioMode::Board;
                 self.sync_board_workspace();
                 self.recent_documents.remember(LauncherDocumentKind::Board, &path);
@@ -4894,6 +5196,84 @@ impl StudioApp {
             }
             Err(error) => {
                 self.report_error(error.to_string());
+            }
+        }
+    }
+
+    /// Load a sibling `.kicad_pro` bundle for a directly opened document.
+    ///
+    /// Project settings, display settings and library tables update without
+    /// discarding the open schematic or board.
+    fn attach_project_companion(&mut self, source: &Path) -> bool {
+        let project_path = source.with_extension("kicad_pro");
+        if !project_path.is_file() {
+            return false;
+        }
+        if self
+            .loaded_project
+            .as_ref()
+            .and_then(|loaded| loaded.project_path.as_deref())
+            .is_some_and(|loaded| same_file_path(loaded, &project_path))
+        {
+            return true;
+        }
+        let Ok(bundle) = kicad_parser::ProjectBundle::load(&project_path) else {
+            return false;
+        };
+        let tree = ProjectTree::from_bundle(&bundle);
+        self.loaded_project = Some(bundle);
+        self.project_tree = Some(tree);
+        self.reset_schematic_theme();
+        self.load_project_display_settings();
+        self.refresh_schematic_catalog();
+        true
+    }
+
+    /// Load a sibling schematic file as the companion of an opened board.
+    ///
+    /// The current board and editor mode stay active. An unsaved schematic
+    /// is never replaced.
+    fn load_schematic_companion(&mut self, path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        if self
+            .schematic
+            .as_ref()
+            .and_then(SchematicDocument::path)
+            .is_some_and(|current| same_file_path(current, path))
+        {
+            return false;
+        }
+        if self.schematic.as_ref().is_some_and(SchematicDocument::dirty) {
+            return false;
+        }
+        let mut document = self.schematic.take().unwrap_or_else(SchematicDocument::empty);
+        match document.open_path(path) {
+            Ok(()) => {
+                self.schematic = Some(document);
+                self.schematic_path_input = path.display().to_string();
+                self.schematic_erc = None;
+                self.selected_erc_marker = None;
+                self.selected_net = None;
+                self.sheet_rename_target = None;
+                self.sheet_delete_target = None;
+                self.sheet_properties_dialog = None;
+                self.schematic_drag = None;
+                self.schematic_box_select = None;
+                self.schematic_lasso_select = None;
+                self.schematic_move_from = None;
+                self.schematic_move_connected = false;
+                self.schematic_interactive_delete = false;
+                self.clear_bus_tool_state();
+                self.apply_schematic_grid();
+                self.clear_schematic_property_editor();
+                self.refresh_schematic_catalog();
+                true
+            }
+            Err(_) => {
+                self.schematic = Some(document);
+                false
             }
         }
     }
@@ -4978,6 +5358,27 @@ impl StudioApp {
                 }
                 if crate::launcher::schematic_autosave_path(&path).is_file() {
                     text.push_str("; autosave backup exists");
+                }
+                let project_loaded = self.attach_project_companion(&path);
+                let board_path = path.with_extension("kicad_pcb");
+                let mut board_loaded = false;
+                if board_path.is_file()
+                    && !self.state.dirty()
+                    && !self
+                        .state
+                        .path()
+                        .is_some_and(|current| same_file_path(current, &board_path))
+                    && self.state.open_path(&board_path).is_ok()
+                {
+                    self.path_input = board_path.display().to_string();
+                    self.sync_board_workspace();
+                    board_loaded = true;
+                }
+                if project_loaded {
+                    text.push_str("; loaded project");
+                }
+                if board_loaded {
+                    text.push_str("; loaded PCB");
                 }
                 self.report_schematic_info(text);
                 self.recent_documents.remember(LauncherDocumentKind::Schematic, &path);
@@ -5152,6 +5553,175 @@ impl StudioApp {
         }
     }
 
+    /// Load the board associated with the open schematic for CMP export.
+    fn associated_board_design(&self) -> Result<PcbDesign, String> {
+        let Some(document) = self.schematic.as_ref() else {
+            return Err("No schematic is open.".to_string());
+        };
+        let schematic_path = document.path().map(Path::to_path_buf);
+        let sibling_board = schematic_path
+            .as_ref()
+            .map(|path| path.with_extension("kicad_pcb"))
+            .filter(|path| path.is_file());
+        let project_board = self.project_tree.as_ref().and_then(|tree| {
+            tree.entries
+                .iter()
+                .find(|entry| entry.kind == ProjectTreeEntryKind::Board && entry.path.is_file())
+                .map(|entry| entry.path.clone())
+        });
+        let target = sibling_board
+            .or(project_board)
+            .or_else(|| self.state.path().filter(|path| path.is_file()).map(Path::to_path_buf))
+            .ok_or_else(|| {
+                "No board file is associated with this schematic. Create or open a board first."
+                    .to_string()
+            })?;
+        if self.state.path() == Some(target.as_path()) {
+            Ok(self.state.design().clone())
+        } else {
+            crate::document::load_design(&target)
+                .map(|loaded| loaded.design)
+                .map_err(|error| format!("Could not read board {}: {error}", target.display()))
+        }
+    }
+
+    /// Export footprint associations in KiCad CMP format.
+    fn export_cmp_file(&mut self, path: &Path) {
+        let design = if self.mode == StudioMode::Board {
+            Ok(self.state.design().clone())
+        } else {
+            self.associated_board_design()
+        };
+        let design = match design {
+            Ok(design) => design,
+            Err(error) => {
+                if self.mode == StudioMode::Board {
+                    self.state.set_status(error, NoticeKind::Error);
+                } else {
+                    self.schematic_notice = Notice::error(error);
+                }
+                return;
+            }
+        };
+        let text = crate::footprint_assignment::export_cmp(&design);
+        match std::fs::write(path, text) {
+            Ok(()) => {
+                let message = format!(
+                    "Exported {} footprint association(s) to {}.",
+                    design.footprints.len(),
+                    path.display()
+                );
+                if self.mode == StudioMode::Board {
+                    self.state.set_status(message, NoticeKind::Info);
+                } else {
+                    self.schematic_notice = Notice::info(message);
+                }
+            }
+            Err(error) => {
+                let message = format!("Could not write footprint associations: {error}");
+                if self.mode == StudioMode::Board {
+                    self.state.set_status(message, NoticeKind::Error);
+                } else {
+                    self.schematic_notice = Notice::error(message);
+                }
+            }
+        }
+    }
+
+    /// Import KiCad CMP footprint assignments into the schematic.
+    fn import_cmp_file(&mut self, path: &Path) {
+        if self.schematic.is_none() {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.schematic_notice =
+                    Notice::error(format!("Could not read {}: {error}", path.display()));
+                return;
+            }
+        };
+        let entries = match crate::footprint_assignment::parse_cmp(&text) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.schematic_notice =
+                    Notice::error(format!("Could not parse {}: {error}", path.display()));
+                return;
+            }
+        };
+        let report = {
+            let Some(document) = self.schematic.as_mut() else {
+                self.schematic_notice = Notice::error("No schematic is open.");
+                return;
+            };
+            let report = document.import_footprint_assignments(&entries);
+            if !report.is_empty() {
+                self.schematic_erc = None;
+                self.selected_erc_marker = None;
+                self.clear_schematic_property_editor();
+                self.sync_schematic_property_editor();
+            }
+            report
+        };
+        let mut summary = report.summary();
+        for skipped in &report.skipped {
+            summary.push_str(&format!("; {skipped}"));
+        }
+        self.schematic_notice = Notice {
+            text: format!("{summary}. Save the schematic to keep the changes."),
+            kind: if report.skipped.is_empty() { NoticeKind::Info } else { NoticeKind::Error },
+        };
+    }
+
+    /// Open Tools > Update PCB from Schematic options before applying.
+    ///
+    /// The dialog previews board footprints that have no schematic symbol, from
+    /// the open board or the associated board file.
+    fn open_update_pcb_dialog(&mut self) {
+        let Some(document) = self.schematic.as_ref() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let data = document.data().clone();
+        let schematic_path = document.path().map(Path::to_path_buf);
+        self.show_update_pcb = true;
+        self.update_pcb_preview.clear();
+        self.update_pcb_preview_error = None;
+        let sibling_board = schematic_path
+            .as_ref()
+            .map(|path| path.with_extension("kicad_pcb"))
+            .filter(|path| path.is_file());
+        let project_board = self.project_tree.as_ref().and_then(|tree| {
+            tree.entries
+                .iter()
+                .find(|entry| entry.kind == ProjectTreeEntryKind::Board && entry.path.is_file())
+                .map(|entry| entry.path.clone())
+        });
+        let target = sibling_board
+            .or(project_board)
+            .or_else(|| self.state.path().filter(|path| path.is_file()).map(Path::to_path_buf));
+        let Some(target) = target else {
+            self.update_pcb_preview_error =
+                Some("No board file is associated with this schematic.".to_string());
+            return;
+        };
+        let design = if self.state.path() == Some(target.as_path()) {
+            self.state.design().clone()
+        } else {
+            match crate::document::load_design(&target) {
+                Ok(loaded) => loaded.design,
+                Err(error) => {
+                    self.update_pcb_preview_error =
+                        Some(format!("Could not read board {}: {error}", target.display()));
+                    return;
+                }
+            }
+        };
+        self.update_pcb_preview =
+            crate::forward_annotation::unlinked_footprint_references(&data, &design);
+    }
+
     /// Apply Tools > Update PCB from Schematic to the board file of this project.
     ///
     /// The board is loaded into the editor state first when it is not already
@@ -5201,6 +5771,33 @@ impl StudioApp {
         let catalog = &self.footprint_catalog;
         let mut resolved: HashMap<String, Option<pcb::footprint::Footprint>> = HashMap::new();
         let net_class_precedence = self.net_class_precedence.clone();
+        let options = crate::forward_annotation::ForwardAnnotationOptions {
+            relink_by_reference: self.forward_annotation_relink_by_reference,
+            delete_unlinked_footprints: self.forward_annotation_delete_unlinked,
+        };
+        let net_class_templates = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.project.as_ref())
+            .map(kicad_parser::ProjectFile::net_class_limits)
+            .unwrap_or_default();
+        let net_class_patterns = self.net_class_pattern_rows.clone();
+        let mut net_class_assignments: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (net, classes) in &self.net_class_assignment_rows {
+            let net = net.trim();
+            if net.is_empty() {
+                continue;
+            }
+            let classes: Vec<String> = classes
+                .split(',')
+                .map(str::trim)
+                .filter(|class| !class.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !classes.is_empty() {
+                net_class_assignments.insert(net.to_string(), classes);
+            }
+        }
         let report = self.state.update_from_schematic(
             &data,
             |library_id| {
@@ -5216,11 +5813,439 @@ impl StudioApp {
                     .clone()
             },
             &net_class_precedence,
+            options,
+            &net_class_templates,
+            &net_class_patterns,
+            &net_class_assignments,
         );
         let _ = report;
         self.schematic_notice = self.state.notice().clone();
         if self.launcher_visible {
             self.launcher_notice = self.schematic_notice.clone();
+        }
+    }
+
+    /// Apply Tools > Update Schematic from PCB (back annotation).
+    ///
+    /// Reads the associated board from the open board state or from disk and
+    /// copies footprint references and values into the schematic as one
+    /// undoable edit. Changes stay unsaved until the schematic is saved.
+    fn update_schematic_from_pcb(&mut self) {
+        let Some(document) = self.schematic.as_ref() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let schematic_path = document.path().map(Path::to_path_buf);
+        let sibling_board = schematic_path
+            .as_ref()
+            .map(|path| path.with_extension("kicad_pcb"))
+            .filter(|path| path.is_file());
+        let project_board = self.project_tree.as_ref().and_then(|tree| {
+            tree.entries
+                .iter()
+                .find(|entry| entry.kind == ProjectTreeEntryKind::Board && entry.path.is_file())
+                .map(|entry| entry.path.clone())
+        });
+        let target = sibling_board
+            .or(project_board)
+            .or_else(|| self.state.path().filter(|path| path.is_file()).map(Path::to_path_buf));
+        let Some(target) = target else {
+            self.schematic_notice = Notice::error(
+                "No board file is associated with this schematic. Create or open a board first.",
+            );
+            return;
+        };
+        let design = if self.state.path() == Some(target.as_path()) {
+            self.state.design().clone()
+        } else {
+            match crate::document::load_design(&target) {
+                Ok(loaded) => loaded.design,
+                Err(error) => {
+                    self.schematic_notice = Notice::error(format!(
+                        "Could not read board {}: {error}",
+                        target.display()
+                    ));
+                    return;
+                }
+            }
+        };
+        let Some(document) = self.schematic.as_mut() else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        let report = document.back_annotate_from_pcb(&design);
+        if !report.is_empty() {
+            self.schematic_erc = None;
+            self.selected_erc_marker = None;
+            self.clear_schematic_property_editor();
+            self.sync_schematic_property_editor();
+        }
+        let mut summary = report.summary();
+        for skipped in &report.skipped {
+            summary.push_str(&format!("; {skipped}"));
+        }
+        self.schematic_notice = Notice {
+            text: format!("{summary}. Save the schematic to keep the changes."),
+            kind: if report.skipped.is_empty() { NoticeKind::Info } else { NoticeKind::Error },
+        };
+    }
+
+    fn open_change_symbols_dialog(&mut self) {
+        if self.schematic.is_none() {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        }
+        let has_selection =
+            self.schematic.as_ref().is_some_and(|document| document.selected_component().is_some());
+        self.refresh_schematic_catalog();
+        self.change_symbols = Some(ChangeSymbolsState {
+            target: String::new(),
+            selected_only: has_selection,
+            has_selection,
+            error: None,
+        });
+    }
+
+    fn apply_change_symbols(&mut self) {
+        let Some(state) = self.change_symbols.clone() else {
+            return;
+        };
+        let target = state.target.trim().to_string();
+        if target.is_empty() || !target.contains(':') {
+            if let Some(current) = self.change_symbols.as_mut() {
+                current.error = Some("Enter a library link such as Device:R.".to_string());
+            }
+            return;
+        }
+        self.refresh_schematic_catalog();
+        self.schematic_catalog.ensure_symbol_loaded(&target);
+        let catalog = self.schematic_catalog.clone();
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.change_symbols(&catalog, &target, state.selected_only));
+        match result {
+            Some(Ok(report)) if !report.missing.is_empty() => {
+                let message = format!(
+                    "Library symbol '{}' was not found in the configured libraries.",
+                    report.missing[0]
+                );
+                if let Some(current) = self.change_symbols.as_mut() {
+                    current.error = Some(message.clone());
+                }
+                self.schematic_notice = Notice::error(message);
+            }
+            Some(Ok(report)) if report.updated > 0 => {
+                self.schematic_erc = None;
+                self.selected_erc_marker = None;
+                self.clear_schematic_property_editor();
+                self.sync_schematic_property_editor();
+                self.change_symbols = None;
+                self.schematic_notice =
+                    Notice::info(format!("Changed {} symbol(s) to {target}.", report.updated));
+            }
+            Some(Ok(_)) => {
+                self.change_symbols = None;
+                self.schematic_notice = Notice::info("No symbols changed.");
+            }
+            Some(Err(SchematicEditError::NoSelection)) => {
+                if let Some(current) = self.change_symbols.as_mut() {
+                    current.error = Some("Select one or more symbols to change.".to_string());
+                }
+            }
+            Some(Err(error)) => {
+                if let Some(current) = self.change_symbols.as_mut() {
+                    current.error = Some(error.to_string());
+                }
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => {
+                self.schematic_notice = Notice::error("No schematic is open.");
+            }
+        }
+    }
+
+    fn change_symbols_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.change_symbols.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut close = false;
+        egui::Window::new("Change Symbols")
+            .id(egui::Id::new("kaicad-change-symbols-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Replace symbols with another library symbol. Reference, value, footprint and placement stay.",
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("New library link:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.target)
+                            .hint_text("Library:Symbol")
+                            .desired_width(220.0),
+                    );
+                });
+                ui.separator();
+                if state.has_selection {
+                    ui.radio_value(
+                        &mut state.selected_only,
+                        true,
+                        "Change selected symbols only",
+                    );
+                }
+                ui.radio_value(&mut state.selected_only, false, "Change all symbols");
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Change").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.change_symbols = None;
+            return;
+        }
+        self.change_symbols = Some(state);
+        if apply {
+            self.apply_change_symbols();
+        }
+    }
+
+    /// Tools > Rescue Symbols: copy unresolved symbols into `rescue.kicad_sym`
+    /// and remap their schematic links to the `Rescue` library.
+    fn rescue_symbols(&mut self) {
+        let Some(data) = self.schematic.as_ref().map(|document| document.data().clone()) else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        self.refresh_schematic_catalog();
+        let candidates =
+            crate::schematic_library::rescue_candidates(&data, &self.schematic_catalog);
+        if candidates.is_empty() {
+            self.schematic_notice = Notice::info("No symbols need rescue.");
+            return;
+        }
+        let base = self.project_base_dir();
+        let rescue_path = base.join("rescue.kicad_sym");
+        let written =
+            match crate::schematic_library::write_rescue_library(&rescue_path, &candidates) {
+                Ok(written) => written,
+                Err(error) => {
+                    self.schematic_notice = Notice::error(format!(
+                        "Could not write {}: {error}",
+                        rescue_path.display()
+                    ));
+                    return;
+                }
+            };
+        let table_path = base.join(kicad_parser::LibraryTableKind::Symbol.file_name());
+        let mut table = self
+            .loaded_project
+            .as_ref()
+            .and_then(|bundle| bundle.symbol_library_table.clone())
+            .or_else(|| kicad_parser::LibraryTable::load(&table_path).ok())
+            .unwrap_or_else(|| {
+                kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol)
+            });
+        if !table.libraries.iter().any(|entry| entry.name == "Rescue") {
+            table.libraries.push(kicad_parser::LibraryEntry {
+                name: "Rescue".to_string(),
+                library_type: "KiCad".to_string(),
+                uri: "${KIPRJMOD}/rescue.kicad_sym".to_string(),
+                options: String::new(),
+                description: "Rescued schematic symbols".to_string(),
+                disabled: false,
+                preserved: Vec::new(),
+            });
+        }
+        if let Err(error) = table.save(&table_path) {
+            self.schematic_notice =
+                Notice::error(format!("Could not save {}: {error}", table_path.display()));
+            return;
+        }
+        if let Some(bundle) = self.loaded_project.as_mut() {
+            bundle.symbol_library_table = Some(table);
+            bundle.symbol_library_table_path = Some(table_path);
+        }
+        if let Some(bundle) = self.loaded_project.as_ref() {
+            self.project_tree = Some(ProjectTree::from_bundle(bundle));
+        }
+        self.refresh_schematic_catalog();
+        let mut pairs: Vec<(String, String)> = candidates
+            .iter()
+            .map(|candidate| {
+                (candidate.old_link.clone(), format!("Rescue:{}", candidate.local_name))
+            })
+            .collect();
+        pairs.sort();
+        pairs.dedup();
+        let catalog = self.schematic_catalog.clone();
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.bulk_edit_symbol_links(&catalog, &pairs));
+        match result {
+            Some(Ok(report)) if !report.missing.is_empty() => {
+                self.schematic_notice = Notice::error(format!(
+                    "Rescued symbols were not found in the rescue library: {}.",
+                    report.missing.join(", ")
+                ));
+            }
+            Some(Ok(report)) => {
+                if report.updated > 0 {
+                    self.schematic_erc = None;
+                    self.selected_erc_marker = None;
+                    self.clear_schematic_property_editor();
+                    self.sync_schematic_property_editor();
+                }
+                self.schematic_notice = Notice::info(format!(
+                    "Rescued {written} symbol(s) into {} and updated {} component(s).",
+                    rescue_path.display(),
+                    report.updated
+                ));
+            }
+            Some(Err(error)) => {
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => {
+                self.schematic_notice = Notice::error("No schematic is open.");
+            }
+        }
+    }
+
+    fn remap_legacy_library_symbols(&mut self) {
+        let Some(data) = self.schematic.as_ref().map(|document| document.data().clone()) else {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        };
+        self.refresh_schematic_catalog();
+        let rows =
+            crate::schematic_library::legacy_remap_candidates(&data, &self.schematic_catalog);
+        if rows.is_empty() {
+            self.legacy_remap = None;
+            self.schematic_notice = Notice::info("No legacy symbol links could be remapped.");
+            return;
+        }
+        self.legacy_remap = Some(LegacyRemapState { rows, error: None });
+    }
+
+    fn apply_legacy_remap(&mut self) {
+        let Some(state) = self.legacy_remap.clone() else {
+            return;
+        };
+        let pairs: Vec<(String, String)> =
+            state.rows.iter().map(|row| (row.old_link.clone(), row.new_link.clone())).collect();
+        for (_, new_link) in &pairs {
+            self.schematic_catalog.ensure_symbol_loaded(new_link);
+        }
+        let catalog = self.schematic_catalog.clone();
+        let result = self
+            .schematic
+            .as_mut()
+            .map(|document| document.bulk_edit_symbol_links(&catalog, &pairs));
+        match result {
+            Some(Ok(report)) if !report.missing.is_empty() => {
+                let message =
+                    format!("Symbol link not found in libraries: {}.", report.missing.join(", "));
+                if let Some(current) = self.legacy_remap.as_mut() {
+                    current.error = Some(message.clone());
+                }
+                self.schematic_notice = Notice::error(message);
+            }
+            Some(Ok(report)) if report.updated > 0 => {
+                self.schematic_erc = None;
+                self.selected_erc_marker = None;
+                self.clear_schematic_property_editor();
+                self.sync_schematic_property_editor();
+                self.legacy_remap = None;
+                self.schematic_notice = Notice::info(format!(
+                    "Remapped {} component(s) to current library links.",
+                    report.updated
+                ));
+            }
+            Some(Ok(_)) => {
+                self.legacy_remap = None;
+                self.schematic_notice = Notice::info("No symbol links changed.");
+            }
+            Some(Err(error)) => {
+                self.schematic_notice = Notice::error(error.to_string());
+            }
+            None => {
+                self.schematic_notice = Notice::error("No schematic is open.");
+            }
+        }
+    }
+
+    fn legacy_remap_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.legacy_remap.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut close = false;
+        egui::Window::new("Remap Legacy Library Symbols")
+            .id(egui::Id::new("kaicad-legacy-remap-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    "These unresolved symbol links match one configured library symbol by name.",
+                );
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
+                        egui::Grid::new("kaicad-legacy-remap-grid")
+                            .striped(true)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Current Link").strong());
+                                ui.label(RichText::new("Components").strong());
+                                ui.label(RichText::new("New Link").strong());
+                                ui.end_row();
+                                for row in &state.rows {
+                                    ui.label(&row.old_link);
+                                    ui.label(row.count.to_string());
+                                    ui.label(&row.new_link);
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Remap").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.legacy_remap = None;
+            return;
+        }
+        self.legacy_remap = Some(state);
+        if apply {
+            self.apply_legacy_remap();
         }
     }
 
@@ -5374,6 +6399,8 @@ impl StudioApp {
             }
             FileMode::ImportEagle => ("EAGLE Schematic", vec!["sch".to_string()], false),
             FileMode::CompareSchematic => ("KiCad Schematic", vec!["kicad_sch".to_string()], false),
+            FileMode::ImportCmp => ("Footprint Associations", vec!["cmp".to_string()], false),
+            FileMode::ExportCmp => ("Footprint Associations", vec!["cmp".to_string()], true),
         };
         let (directory, file_name) = match mode {
             FileMode::NewProject => {
@@ -5386,12 +6413,22 @@ impl StudioApp {
             FileMode::OpenBoard | FileMode::SaveBoard => split_picker_path(&self.suggested_path()),
             FileMode::ExportNetlist => split_picker_path(&self.suggested_export_path("net")),
             FileMode::ExportBom => split_picker_path(&self.suggested_export_path("csv")),
+            FileMode::ExportCmp => {
+                if self.mode == StudioMode::Board {
+                    let mut path = PathBuf::from(self.suggested_path());
+                    path.set_extension("cmp");
+                    split_picker_path(&path.display().to_string())
+                } else {
+                    split_picker_path(&self.suggested_export_path("cmp"))
+                }
+            }
             FileMode::NewJobset => {
                 (std::env::current_dir().ok(), Some("jobs.kicad_jobset".to_string()))
             }
-            FileMode::OpenJobset | FileMode::ImportEagle | FileMode::CompareSchematic => {
-                (std::env::current_dir().ok(), None)
-            }
+            FileMode::OpenJobset
+            | FileMode::ImportEagle
+            | FileMode::CompareSchematic
+            | FileMode::ImportCmp => (std::env::current_dir().ok(), None),
         };
         FilePickerRequest {
             title: mode.title().to_string(),
@@ -5454,6 +6491,17 @@ impl StudioApp {
                 FileMode::ImportEagle => {
                     self.launcher_notice = Notice::error("Enter an EAGLE schematic path first.");
                 }
+                FileMode::ImportCmp => {
+                    self.schematic_notice =
+                        Notice::error("Enter a footprint-association CMP file path first.");
+                }
+                FileMode::ExportCmp => {
+                    if self.mode == StudioMode::Board {
+                        self.state.set_status("Enter an export path first.", NoticeKind::Error);
+                    } else {
+                        self.report_error("Enter an export path first.");
+                    }
+                }
                 FileMode::OpenSchematic => {
                     self.mode = StudioMode::Schematic;
                     self.report_error("Enter a schematic path first.");
@@ -5491,7 +6539,11 @@ impl StudioApp {
                 FileMode::NewProject
                 | FileMode::OpenJobset
                 | FileMode::ImportEagle
-                | FileMode::CompareSchematic => {}
+                | FileMode::CompareSchematic
+                | FileMode::ImportCmp => {}
+                FileMode::ExportCmp => {
+                    path.set_extension("cmp");
+                }
                 FileMode::SaveBoard => {
                     path.set_extension("kicad_pcb");
                 }
@@ -5543,6 +6595,8 @@ impl StudioApp {
             FileMode::OpenJobset => self.open_jobset_from_path(path),
             FileMode::ImportEagle => self.import_eagle_from_path(path),
             FileMode::CompareSchematic => self.compare_schematic_with_file(path),
+            FileMode::ImportCmp => self.import_cmp_file(&path),
+            FileMode::ExportCmp => self.export_cmp_file(&path),
         }
     }
 
@@ -5650,7 +6704,9 @@ impl StudioApp {
             || self.symbol_compare.is_some()
             || self.bulk_links.is_some()
             || self.show_annotate_schematic
-            || (self.mode == StudioMode::Board && self.show_board_rules);
+            || self.show_update_pcb
+            || (self.mode == StudioMode::Board
+                && (self.show_board_rules || self.show_geographic_reannotate));
         if self.mode == StudioMode::Board && !typing && self.file_dialog.is_none() && !modal_open {
             let none = egui::Modifiers::NONE;
             let shift = egui::Modifiers::SHIFT;
@@ -9394,6 +10450,11 @@ impl StudioApp {
                 ui.close();
             }
             ui.separator();
+            if ui.button("Export Footprint Associations (.cmp)...").clicked() {
+                self.request_file_picker(FileMode::ExportCmp);
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Close Project").clicked() {
                 self.close_project();
                 ui.close();
@@ -9580,6 +10641,11 @@ impl StudioApp {
                 self.open_board_rules_editor();
                 ui.close();
             }
+            if ui.button("Geographical Reannotate...").clicked() {
+                self.geographic_reannotate_error = None;
+                self.show_geographic_reannotate = true;
+                ui.close();
+            }
             if ui.button("Pour All Zones").clicked() {
                 let _ = self.state.pour_zones();
                 ui.close();
@@ -9758,6 +10824,7 @@ impl StudioApp {
                 self.schematic.as_ref().and_then(SchematicDocument::path).is_some()
             }
             SchematicMenuCommand::ExportNetlist
+            | SchematicMenuCommand::ImportFootprintAssignments
             | SchematicMenuCommand::IncrementAnnotationsFrom
             | SchematicMenuCommand::UpdatePcbFromSchematic => self.schematic.is_some(),
             SchematicMenuCommand::PreviousSheet => {
@@ -10143,6 +11210,16 @@ impl StudioApp {
             SchematicMenuCommand::ExportNetlist => {
                 self.request_file_picker(FileMode::ExportNetlist);
             }
+            SchematicMenuCommand::ImportFootprintAssignments => {
+                if self.schematic.is_none() {
+                    self.schematic_notice = Notice::error("No schematic is open.");
+                } else {
+                    self.request_file_picker(FileMode::ImportCmp);
+                }
+            }
+            SchematicMenuCommand::ExportFootprintAssignments => {
+                self.request_file_picker(FileMode::ExportCmp);
+            }
             SchematicMenuCommand::IncrementAnnotationsFrom => {
                 if self.schematic.is_none() {
                     self.schematic_notice = Notice::error("No schematic is open.");
@@ -10154,7 +11231,11 @@ impl StudioApp {
                 self.show_increment_annotations = true;
             }
             SchematicMenuCommand::CompareSymbolWithLibrary => self.open_symbol_compare(),
-            SchematicMenuCommand::UpdatePcbFromSchematic => self.update_pcb_from_schematic(),
+            SchematicMenuCommand::UpdatePcbFromSchematic => self.open_update_pcb_dialog(),
+            SchematicMenuCommand::UpdateSchematicFromPcb => self.update_schematic_from_pcb(),
+            SchematicMenuCommand::ChangeSymbols => self.open_change_symbols_dialog(),
+            SchematicMenuCommand::RescueSymbols => self.rescue_symbols(),
+            SchematicMenuCommand::RemapLegacyLibrarySymbols => self.remap_legacy_library_symbols(),
             SchematicMenuCommand::UpdateSymbolsFromLibrary => self.open_update_symbols_dialog(),
             SchematicMenuCommand::BulkEditSymbolLibraryLinks => self.open_bulk_edit_links(),
             SchematicMenuCommand::ManageSymbolLibraries => self.open_symbol_library_manager(),
@@ -11041,6 +12122,7 @@ impl StudioApp {
             }
             SchematicAction::SchematicSetup => self.show_schematic_setup = true,
             SchematicAction::Plot => self.open_schematic_plot_dialog(),
+            SchematicAction::Print => self.open_schematic_print_dialog(),
             SchematicAction::PageSettings => self.open_page_settings(),
             SchematicAction::GenerateBillOfMaterials => {
                 self.request_file_picker(FileMode::ExportBom);
@@ -15038,6 +16120,87 @@ impl StudioApp {
         }
     }
 
+    fn geographic_reannotate_window(&mut self, ctx: &egui::Context) {
+        if !self.show_geographic_reannotate {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new("Geographical Reannotate").open(&mut open).default_width(360.0).show(
+            ctx,
+            |ui| {
+                ui.label("Assign board references from footprint positions.");
+                ui.label(format!("Footprints: {}", self.state.design().footprints.len()));
+                ui.checkbox(
+                    &mut self.geographic_reannotate_row_major,
+                    "Sort rows first (Y, then X)",
+                );
+                egui::Grid::new("kaicad-geographic-reannotate")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Sort grid (mm)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.geographic_reannotate_grid)
+                                .desired_width(100.0),
+                        );
+                        ui.end_row();
+                        ui.label("Start number");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.geographic_reannotate_start)
+                                .desired_width(100.0),
+                        );
+                        ui.end_row();
+                    });
+                if let Some(error) = &self.geographic_reannotate_error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reannotate PCB").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        apply = false;
+                        self.show_geographic_reannotate = false;
+                    }
+                });
+            },
+        );
+        self.show_geographic_reannotate = open;
+        if apply {
+            self.apply_geographic_reannotate();
+        }
+    }
+
+    fn apply_geographic_reannotate(&mut self) {
+        let grid = self.geographic_reannotate_grid.trim().parse::<f64>();
+        let start = self.geographic_reannotate_start.trim().parse::<u32>();
+        match (grid, start) {
+            (Ok(grid), Ok(start)) if grid.is_finite() && grid > 0.0 && start >= 1 => {
+                let options = pcb::GeographicReannotationOptions {
+                    row_major: self.geographic_reannotate_row_major,
+                    grid,
+                    start_number: start,
+                };
+                match self.state.reannotate_geographically(options) {
+                    Ok(_) => {
+                        self.geographic_reannotate_error = None;
+                        self.show_geographic_reannotate = false;
+                    }
+                    Err(error) => {
+                        self.geographic_reannotate_error = Some(error.to_string());
+                    }
+                }
+            }
+            _ => {
+                self.geographic_reannotate_error = Some(
+                    "Enter a positive grid in mm and a start number of 1 or more.".to_string(),
+                );
+            }
+        }
+    }
+
     fn board_rules_window(&mut self, ctx: &egui::Context) {
         if !self.show_board_rules {
             return;
@@ -16341,9 +17504,15 @@ impl StudioApp {
             Ok(loaded) => {
                 let lines =
                     crate::schematic_compare::compare_schematics_lines(&current, &loaded.data);
+                let geometry =
+                    crate::schematic_compare::compare_schematics_geometry(&current, &loaded.data);
                 self.schematic_compare = Some(SchematicCompareState {
                     heading: format!("Current schematic vs {}", path.display()),
                     lines,
+                    current,
+                    compared: loaded.data,
+                    geometry,
+                    selected_sheet: None,
                 });
             }
             Err(error) => {
@@ -16396,10 +17565,18 @@ impl StudioApp {
                     current_document.data(),
                     &imported.data,
                 );
+                let geometry = crate::schematic_compare::compare_schematics_geometry(
+                    current_document.data(),
+                    &imported.data,
+                );
                 let short: String = hash.chars().take(8).collect();
                 self.schematic_compare = Some(SchematicCompareState {
                     heading: format!("Current schematic vs snapshot {short} ({relative})"),
                     lines,
+                    current: current_document.data().clone(),
+                    compared: imported.data,
+                    geometry,
+                    selected_sheet: None,
                 });
             }
             Err(error) => {
@@ -16426,16 +17603,158 @@ impl StudioApp {
         };
         let mut open = true;
         let mut close = false;
+        let palette = self.schematic_colors.clone();
+        let mut current_document = SchematicDocument::from_data(state.current.clone());
+        let mut compared_document = SchematicDocument::from_data(state.compared.clone());
+        let sheets: Vec<(Uuid, String)> =
+            state.current.sheets.iter().map(|sheet| (sheet.id, sheet.name.clone())).collect();
+        let root_sheet = state
+            .current
+            .sheets
+            .iter()
+            .find(|sheet| sheet.parent.is_none())
+            .or_else(|| state.current.sheets.first())
+            .map(|sheet| sheet.id);
+        let mut selected_sheet = state
+            .selected_sheet
+            .filter(|id| sheets.iter().any(|(sheet_id, _)| sheet_id == id))
+            .or(root_sheet)
+            .or_else(|| sheets.first().map(|(id, _)| *id));
         egui::Window::new("Compare Schematic")
             .id(egui::Id::new("kaicad-schematic-compare-window"))
             .collapsible(false)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(980.0)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(RichText::new(&state.heading).strong());
+                if !sheets.is_empty() {
+                    let selected_name = selected_sheet
+                        .and_then(|id| sheets.iter().find(|(sheet_id, _)| *sheet_id == id))
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| "Root".to_string());
+                    ui.horizontal(|ui| {
+                        ui.label("Sheet:");
+                        egui::ComboBox::from_id_salt("kaicad-compare-sheet")
+                            .selected_text(selected_name)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &sheets {
+                                    if ui
+                                        .selectable_label(selected_sheet == Some(*id), name)
+                                        .clicked()
+                                    {
+                                        selected_sheet = Some(*id);
+                                    }
+                                }
+                            });
+                    });
+                }
+                let current_sheet_id = selected_sheet;
+                let compared_sheet_id = selected_sheet.and_then(|id| {
+                    if state.compared.sheets.iter().any(|sheet| sheet.id == id) {
+                        return Some(id);
+                    }
+                    let name = state
+                        .current
+                        .sheets
+                        .iter()
+                        .find(|sheet| sheet.id == id)
+                        .map(|sheet| sheet.name.as_str())?;
+                    state
+                        .compared
+                        .sheets
+                        .iter()
+                        .find(|sheet| sheet.name == name)
+                        .map(|sheet| sheet.id)
+                });
+                if let Some(id) = current_sheet_id {
+                    current_document.set_active_sheet(id);
+                }
+                if let Some(id) = compared_sheet_id {
+                    compared_document.set_active_sheet(id);
+                }
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, false]).show(
+                ui.columns(2, |columns| {
+                    for (index, (title, document)) in
+                        [("Current", &current_document), ("Compared", &compared_document)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let ui = &mut columns[index];
+                        ui.label(RichText::new(title).strong());
+                        let width = ui.available_width().max(200.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(width, 340.0), egui::Sense::hover());
+                        let sheet_id =
+                            if index == 0 { current_sheet_id } else { compared_sheet_id };
+                        if let Some(transform) = SchematicTransform::for_view(
+                            document.data(),
+                            rect.width() as f64,
+                            rect.height() as f64,
+                            document.view(),
+                        ) {
+                            draw_schematic(
+                                ui, rect, transform, document, false, None, false, false, None,
+                                None, &palette,
+                            );
+                            let painter = ui.painter_at(rect);
+                            for difference in &state.geometry {
+                                if Some(difference.sheet_id) != sheet_id {
+                                    continue;
+                                }
+                                let (bounds, color) = match index {
+                                    0 => match difference.change {
+                                        crate::schematic_compare::GeometryChange::Removed => (
+                                            difference.current,
+                                            egui::Color32::from_rgb(214, 48, 49),
+                                        ),
+                                        crate::schematic_compare::GeometryChange::Changed => (
+                                            difference.current,
+                                            egui::Color32::from_rgb(230, 145, 0),
+                                        ),
+                                        crate::schematic_compare::GeometryChange::Added => continue,
+                                    },
+                                    _ => match difference.change {
+                                        crate::schematic_compare::GeometryChange::Added => (
+                                            difference.compared,
+                                            egui::Color32::from_rgb(0, 148, 72),
+                                        ),
+                                        crate::schematic_compare::GeometryChange::Changed => (
+                                            difference.compared,
+                                            egui::Color32::from_rgb(230, 145, 0),
+                                        ),
+                                        crate::schematic_compare::GeometryChange::Removed => {
+                                            continue;
+                                        }
+                                    },
+                                };
+                                let Some([x0, y0, x1, y1]) = bounds else {
+                                    continue;
+                                };
+                                let [left, top] =
+                                    transform.schematic_to_screen(x0.min(x1), y0.min(y1));
+                                let [right, bottom] =
+                                    transform.schematic_to_screen(x0.max(x1), y0.max(y1));
+                                let overlay = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + left as f32, rect.top() + top as f32),
+                                    egui::pos2(
+                                        rect.left() + right as f32,
+                                        rect.top() + bottom as f32,
+                                    ),
+                                )
+                                .expand(4.0);
+                                painter.rect_stroke(
+                                    overlay,
+                                    2.0,
+                                    egui::Stroke::new(1.5_f32, color),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, false]).show(
                     ui,
                     |ui| {
                         for line in &state.lines {
@@ -16450,6 +17769,108 @@ impl StudioApp {
             });
         if close || !open {
             self.schematic_compare = None;
+        } else if let Some(store) = self.schematic_compare.as_mut() {
+            store.selected_sheet = selected_sheet;
+        }
+    }
+
+    fn open_schematic_print_dialog(&mut self) {
+        if self.schematic.is_none() {
+            self.schematic_notice = Notice::error("No schematic is open.");
+            return;
+        }
+        let command = std::env::var("KAICAD_PRINT_COMMAND").unwrap_or_else(|_| "lp".to_string());
+        self.schematic_print_dialog = Some(SchematicPrintDialog { command, error: None });
+    }
+
+    fn run_schematic_print(&mut self, command: &str) -> Result<usize, String> {
+        let command = command.trim();
+        if command.is_empty() {
+            return Err("Enter a printer command.".to_string());
+        }
+        let document =
+            self.schematic.as_ref().ok_or_else(|| "No schematic is open.".to_string())?;
+        let pdf =
+            crate::schematic_plot::plot_document(document, crate::schematic_plot::PlotFormat::Pdf)?;
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("Could not start printer command: {error}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            stdin
+                .write_all(&pdf)
+                .map_err(|error| format!("Could not send plot to printer: {error}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("Could not wait for printer command: {error}"))?;
+        if output.status.success() {
+            Ok(pdf.len())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!("Printer command exited with {}.", output.status)
+            } else {
+                format!("Printer command failed: {stderr}")
+            })
+        }
+    }
+
+    fn schematic_print_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.schematic_print_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut print = false;
+        let mut cancel = false;
+        egui::Window::new("Print Schematic")
+            .id(egui::Id::new("kaicad-schematic-print-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("The current sheet is plotted as PDF and sent to this command on standard input.");
+                ui.horizontal(|ui| {
+                    ui.label("Printer command");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.command)
+                            .desired_width(300.0),
+                    );
+                });
+                if let Some(error) = &dialog.error {
+                    ui.colored_label(ERROR_COLOR, error);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Print").clicked() {
+                        print = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if print {
+            match self.run_schematic_print(&dialog.command) {
+                Ok(bytes) => {
+                    self.schematic_print_dialog = None;
+                    self.schematic_notice =
+                        Notice::info(format!("Printed {bytes} bytes of PDF to the printer."));
+                }
+                Err(error) => {
+                    dialog.error = Some(error);
+                    self.schematic_print_dialog = Some(dialog);
+                }
+            }
+        } else if !open || cancel {
+            self.schematic_print_dialog = None;
+        } else {
+            self.schematic_print_dialog = Some(dialog);
         }
     }
 
@@ -19017,6 +20438,27 @@ impl StudioApp {
                         filtered_erc.as_ref(),
                         &self.schematic_colors,
                     );
+                    if let Some(drag) = self.schematic_drag.as_ref()
+                        && drag.field.is_none()
+                        && drag.wire_vertex.is_none()
+                        && drag.wire_segment.is_none()
+                        && let Some(source) = self.schematic.as_ref()
+                    {
+                        let report = source.drag_net_collision_report(drag.delta);
+                        let map = |point: Point| {
+                            let [x, y] = transform.schematic_to_screen(point.x, point.y);
+                            rect.min + egui::vec2(x as f32, y as f32)
+                        };
+                        let stroke = egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 64, 64));
+                        for point in &report.collisions {
+                            ui.painter().circle_stroke(map(*point), 7.0, stroke);
+                        }
+                        for (start, end) in &report.disconnections {
+                            ui.painter().line_segment([map(*start), map(*end)], stroke);
+                            ui.painter().circle_stroke(map(*start), 5.0, stroke);
+                            ui.painter().circle_stroke(map(*end), 5.0, stroke);
+                        }
+                    }
                 }
                 _ => {
                     ui.painter().text(
@@ -19735,6 +21177,9 @@ impl StudioApp {
                     FileMode::CompareSchematic => {
                         ("Schematic path", "other.kicad_sch")
                     }
+                    FileMode::ImportCmp | FileMode::ExportCmp => {
+                        ("Footprint associations path", "board.cmp")
+                    }
                 };
                 ui.label(label);
                 let response = ui.add(
@@ -19774,6 +21219,12 @@ impl StudioApp {
                     }
                     FileMode::ImportEagle => {
                         "Import parts from an EAGLE XML schematic (.sch). The project is created beside it; nets and boards are not imported yet."
+                    }
+                    FileMode::ImportCmp => {
+                        "Import KiCad CMP footprint assignments (.cmp). Matching uses the timestamp link first and the reference second."
+                    }
+                    FileMode::ExportCmp => {
+                        "Write footprint associations (.cmp) from the board for KiCad or a later import."
                     }
                 };
                 ui.label(RichText::new(hint).weak().small());
@@ -19924,12 +21375,19 @@ impl StudioApp {
                     {
                         state.error = Some(error);
                     }
-                    if ui
-                        .add_enabled(state.selected.is_some(), egui::Button::new("Delete Symbol"))
-                        .clicked()
-                    {
-                        state.delete_selected();
-                    }
+                                                        if ui
+                                        .add_enabled(state.selected.is_some(), egui::Button::new("Derive Symbol"))
+                                        .clicked()
+                                        && let Err(error) = state.derive_selected()
+                                    {
+                                        state.error = Some(error);
+                                    }
+                                    if ui
+                                        .add_enabled(state.selected.is_some(), egui::Button::new("Delete Symbol"))
+                                        .clicked()
+                                    {
+                                        state.delete_selected();
+                                    }
                     if ui
                         .add_enabled(state.library.is_some(), egui::Button::new("Save Library"))
                         .clicked()
@@ -20036,6 +21494,17 @@ impl StudioApp {
                             let mut remove_property = None;
                             let mut add_graphic = None;
                             let mut remove_graphic = None;
+                            let derived_base = state.selected_base().map(str::to_string);
+                            let mut base_edit: Option<String> = None;
+                            if derived_base.is_some() {
+                                ui.label(
+                                    RichText::new(
+                                        "Derived symbol: pin and graphic edits are not saved. Edit the base symbol instead.",
+                                    )
+                                    .color(Color32::from_rgb(230, 180, 80))
+                                    .small(),
+                                );
+                            }
                             if let Some(symbol) = state.selected_symbol_mut() {
                                 ui.label(RichText::new("Preview").strong());
                                 symbol_editor_preview(ui, &*symbol, egui::vec2(780.0, 150.0));
@@ -20050,6 +21519,18 @@ impl StudioApp {
                                         .changed()
                                     {
                                         dirty = true;
+                                    }
+                                    ui.label("Derived from");
+                                    let mut base_value = derived_base.clone().unwrap_or_default();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut base_value)
+                                                .hint_text("(none)")
+                                                .desired_width(110.0),
+                                        )
+                                        .changed()
+                                    {
+                                        base_edit = Some(base_value);
                                     }
                                     if ui.checkbox(&mut symbol.power, "Power symbol").changed() {
                                         dirty = true;
@@ -20641,6 +22122,18 @@ impl StudioApp {
                             } else {
                                 ui.label("Select a symbol to edit it.");
                             }
+                            if let Some(base_value) = base_edit {
+                                let base = if base_value.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(base_value)
+                                };
+                                if let Err(error) = state.set_selected_base(base) {
+                                    state.error = Some(error);
+                                } else {
+                                    dirty = true;
+                                }
+                            }
                             if dirty {
                                 state.mark_selected_dirty();
                             }
@@ -20859,6 +22352,7 @@ impl StudioApp {
         self.symbol_library_manager = Some(SymbolLibraryManagerState {
             base,
             global: false,
+            system: false,
             version: table.version,
             preserved: table.preserved,
             rows,
@@ -20894,6 +22388,44 @@ impl StudioApp {
         self.symbol_library_manager = Some(SymbolLibraryManagerState {
             base,
             global: true,
+            system: false,
+            version: table.version,
+            preserved: table.preserved,
+            rows,
+            selected: None,
+            error: None,
+        });
+    }
+
+    fn open_system_symbol_library_manager(&mut self) {
+        let Some(path) = crate::schematic_library::user_system_symbol_table_path() else {
+            self.schematic_notice =
+                Notice::error("Could not find a user config directory for system libraries.");
+            return;
+        };
+        let table = crate::schematic_library::load_user_system_symbol_table()
+            .or_else(|| self.default_symbol_libraries.clone())
+            .unwrap_or_else(|| {
+                kicad_parser::LibraryTable::new(kicad_parser::LibraryTableKind::Symbol)
+            });
+        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let rows = table
+            .libraries
+            .iter()
+            .map(|entry| SymbolLibraryRow {
+                enabled: !entry.disabled,
+                nickname: entry.name.clone(),
+                library_type: entry.library_type.clone(),
+                uri: entry.uri.clone(),
+                options: entry.options.clone(),
+                description: entry.description.clone(),
+                preserved: entry.preserved.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.symbol_library_manager = Some(SymbolLibraryManagerState {
+            base,
+            global: false,
+            system: true,
             version: table.version,
             preserved: table.preserved,
             rows,
@@ -20953,7 +22485,15 @@ impl StudioApp {
             libraries,
             preserved: state.preserved.clone(),
         };
-        let path = if state.global {
+        let path = if state.system {
+            let Some(path) = crate::schematic_library::user_system_symbol_table_path() else {
+                self.set_symbol_library_error(
+                    "Could not find a user config directory for system libraries.".to_string(),
+                );
+                return;
+            };
+            path
+        } else if state.global {
             let Some(path) = crate::schematic_library::user_global_symbol_table_path() else {
                 self.set_symbol_library_error(
                     "Could not find a user config directory for global libraries.".to_string(),
@@ -20966,6 +22506,14 @@ impl StudioApp {
         };
         if let Err(error) = table.save(&path) {
             self.set_symbol_library_error(format!("Could not save {}: {error}", path.display()));
+            return;
+        }
+        if state.system {
+            self.system_symbol_libraries = Some(table);
+            self.refresh_schematic_catalog();
+            self.symbol_library_manager = None;
+            self.schematic_notice =
+                Notice::info(format!("Saved system symbol library table to {}.", path.display()));
             return;
         }
         if state.global {
@@ -20995,11 +22543,16 @@ impl StudioApp {
         };
         let base = next.base.clone();
         let global = next.global;
+        let system = next.system;
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
         let mut switch_global = false;
-        egui::Window::new(if global {
+        let mut switch_system = false;
+        let mut switch_project = false;
+        egui::Window::new(if system {
+            "System Symbol Library Table"
+        } else if global {
             "Global Symbol Library Table"
         } else {
             "Symbol Library Table"
@@ -21011,12 +22564,34 @@ impl StudioApp {
         .default_height(460.0)
         .open(&mut open)
         .show(ctx, |ui| {
-            if global {
+            if system {
+                ui.heading("System Libraries");
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Editing user system symbol library table at {}",
+                        base.join("system-sym-lib-table").display()
+                    ));
+                    if ui.button("Project Libraries...").clicked() {
+                        switch_project = true;
+                    }
+                    if ui.button("Global Libraries...").clicked() {
+                        switch_global = true;
+                    }
+                });
+            } else if global {
                 ui.heading("Global Libraries");
-                ui.label(format!(
-                    "Editing user global symbol library table at {}",
-                    base.join("global-sym-lib-table").display()
-                ));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Editing user global symbol library table at {}",
+                        base.join("global-sym-lib-table").display()
+                    ));
+                    if ui.button("Project Libraries...").clicked() {
+                        switch_project = true;
+                    }
+                    if ui.button("System Libraries...").clicked() {
+                        switch_system = true;
+                    }
+                });
             } else {
                 ui.heading("Project Specific Libraries");
                 ui.horizontal(|ui| {
@@ -21026,6 +22601,9 @@ impl StudioApp {
                     ));
                     if ui.button("Global Libraries...").clicked() {
                         switch_global = true;
+                    }
+                    if ui.button("System Libraries...").clicked() {
+                        switch_system = true;
                     }
                 });
             }
@@ -21119,8 +22697,12 @@ impl StudioApp {
                 }
             });
         });
-        if switch_global {
+        if switch_system {
+            self.open_system_symbol_library_manager();
+        } else if switch_global {
             self.open_global_symbol_library_manager();
+        } else if switch_project {
+            self.open_symbol_library_manager();
         } else if save {
             next.error = None;
             self.symbol_library_manager = Some(next);
@@ -21685,6 +23267,65 @@ impl StudioApp {
         }
     }
 
+    fn update_pcb_from_schematic_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update_pcb {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut close = false;
+        egui::Window::new("Update PCB from Schematic")
+            .id(egui::Id::new("kaicad-update-pcb-window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Update the project board from the schematic netlist.");
+                ui.separator();
+                ui.checkbox(
+                    &mut self.forward_annotation_relink_by_reference,
+                    "Re-link footprints to schematic symbols by reference designator",
+                );
+                ui.checkbox(
+                    &mut self.forward_annotation_delete_unlinked,
+                    "Delete footprints with no schematic symbol",
+                );
+                ui.separator();
+                if let Some(error) = &self.update_pcb_preview_error {
+                    ui.label(RichText::new(error).color(ERROR_COLOR));
+                } else {
+                    ui.label(format!("Footprints to delete: {}", self.update_pcb_preview.len()));
+                    if !self.update_pcb_preview.is_empty() {
+                        egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                            for reference in &self.update_pcb_preview {
+                                ui.label(format!("  {reference}"));
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Update PCB").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.show_update_pcb = false;
+            self.persist_project_display_settings();
+            return;
+        }
+        if apply {
+            self.show_update_pcb = false;
+            self.persist_project_display_settings();
+            self.update_pcb_from_schematic();
+        }
+    }
+
     fn open_page_settings(&mut self) {
         let Some(document) = self.schematic.as_ref() else {
             self.schematic_notice = Notice::error("No schematic is open.");
@@ -22015,6 +23656,9 @@ impl StudioApp {
         changed |= ui.checkbox(&mut self.show_hidden_fields, "Show hidden fields").changed();
         changed |= ui.checkbox(&mut self.show_hidden_pins, "Show hidden pins").changed();
         changed |= ui.checkbox(&mut self.highlight_nets, "Highlight nets").changed();
+        changed |= ui
+            .checkbox(&mut self.cross_probing, "Cross-probe selection between schematic and board")
+            .changed();
         changed |= ui.checkbox(&mut self.override_locks, "Override locks").changed();
         ui.separator();
         ui.label(RichText::new("ERC markers").strong());
@@ -22123,6 +23767,78 @@ impl StudioApp {
         });
         if let Some(name) = add_class {
             self.net_class_precedence.push(name);
+            changed = true;
+        }
+        ui.separator();
+        ui.label(RichText::new("Net class patterns").strong());
+        ui.label(
+            RichText::new("Net names matching a pattern join its class during forward annotation.")
+                .weak()
+                .small(),
+        );
+        let mut remove_pattern: Option<usize> = None;
+        for (index, (pattern, class)) in self.net_class_pattern_rows.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(pattern)
+                            .desired_width(120.0)
+                            .hint_text("Pattern"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(class)
+                            .desired_width(100.0)
+                            .hint_text("Net class"),
+                    )
+                    .changed();
+                if ui.button("Remove").clicked() {
+                    remove_pattern = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove_pattern {
+            self.net_class_pattern_rows.remove(index);
+            changed = true;
+        }
+        if ui.button("Add pattern").clicked() {
+            self.net_class_pattern_rows.push((String::new(), String::new()));
+            changed = true;
+        }
+        ui.separator();
+        ui.label(RichText::new("Net class assignments").strong());
+        ui.label(
+            RichText::new(
+                "Explicit net assignments use one class name, or several separated by commas.",
+            )
+            .weak()
+            .small(),
+        );
+        let mut remove_assignment: Option<usize> = None;
+        for (index, (net, classes)) in self.net_class_assignment_rows.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(egui::TextEdit::singleline(net).desired_width(120.0).hint_text("Net name"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(classes)
+                            .desired_width(140.0)
+                            .hint_text("Net classes"),
+                    )
+                    .changed();
+                if ui.button("Remove").clicked() {
+                    remove_assignment = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove_assignment {
+            self.net_class_assignment_rows.remove(index);
+            changed = true;
+        }
+        if ui.button("Add assignment").clicked() {
+            self.net_class_assignment_rows.push((String::new(), String::new()));
             changed = true;
         }
         ui.separator();
@@ -22398,10 +24114,7 @@ impl StudioApp {
                      and a schematic workspace with selection, Value/Footprint editing, \
                      undoable wire deletion and grid-snapped wire capture.",
                 );
-                ui.label(
-                    "Footprint placement from a library, pad editing, schematic symbol placement \
-                     and cross-probing are not implemented.",
-                );
+                ui.label("Footprint placement from a library and pad editing are not implemented.");
             });
         self.show_about = open;
     }
@@ -22457,6 +24170,7 @@ impl eframe::App for StudioApp {
             }
         }
         self.handle_input(ctx);
+        self.sync_cross_probe();
         self.menu_bar(ctx);
         self.editor_toolbar(ctx);
         self.left_panel(ctx);
@@ -22484,6 +24198,7 @@ impl eframe::App for StudioApp {
         self.page_settings_window(ctx);
         self.new_schematic_theme_window(ctx);
         self.board_rules_window(ctx);
+        self.geographic_reannotate_window(ctx);
         self.bus_syntax_help_window(ctx);
         self.unfold_bus_chooser_window(ctx);
         self.bus_alias_editor_window(ctx);
@@ -22494,12 +24209,16 @@ impl eframe::App for StudioApp {
         self.symbol_compare_window(ctx);
         self.schematic_compare_window(ctx);
         self.bulk_edit_links_window(ctx);
+        self.change_symbols_window(ctx);
+        self.legacy_remap_window(ctx);
         self.annotate_window(ctx);
+        self.update_pcb_from_schematic_window(ctx);
         self.sheet_properties_window(ctx);
         self.field_edit_window(ctx);
         self.sheet_page_number_window(ctx);
         self.schematic_array_window(ctx);
         self.schematic_plot_window(ctx);
+        self.schematic_print_window(ctx);
         self.symbol_properties_window(ctx);
         self.simulation_model_window(ctx);
         self.footprint_chooser_window(ctx);
@@ -28004,6 +29723,84 @@ mod tests {
         assert!(!app.state.design().graphics.is_empty());
     }
 
+    #[test]
+    fn geographic_reannotate_window_applies_and_undoes() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_demo_board_now();
+        let original: Vec<String> = app
+            .state
+            .design()
+            .footprints
+            .iter()
+            .map(|footprint| footprint.reference_designator.clone())
+            .collect();
+        app.show_geographic_reannotate = true;
+        app.geographic_reannotate_start = "5".to_string();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.geographic_reannotate_window(ctx));
+        let output = context.run(input(), |ctx| app.geographic_reannotate_window(ctx));
+        let texts = rendered_text(&output);
+        assert!(
+            texts.iter().any(|text| text.contains("Geographical Reannotate")),
+            "rendered texts: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "Reannotate PCB"));
+        app.apply_geographic_reannotate();
+        assert!(app.geographic_reannotate_error.is_none());
+        let changed: Vec<String> = app
+            .state
+            .design()
+            .footprints
+            .iter()
+            .map(|footprint| footprint.reference_designator.clone())
+            .collect();
+        assert_ne!(original, changed);
+        assert!(changed.iter().any(|reference| reference.ends_with('5')));
+        assert!(app.state.undo_edit());
+        let restored: Vec<String> = app
+            .state
+            .design()
+            .footprints
+            .iter()
+            .map(|footprint| footprint.reference_designator.clone())
+            .collect();
+        assert_eq!(restored, original);
+        app.geographic_reannotate_grid = "0".to_string();
+        app.apply_geographic_reannotate();
+        assert!(app.geographic_reannotate_error.is_some());
+    }
+
+    #[test]
+    fn cmp_export_and_import_commands_work_headlessly() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.new_demo_board_now();
+        let directory = temp_dir();
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("board.cmp");
+        app.export_cmp_file(&path);
+        assert!(path.is_file());
+        let text = std::fs::read_to_string(&path).expect("cmp file");
+        assert!(text.starts_with("Cmp-Mod V01"));
+        assert!(text.contains("EndListe"));
+
+        app.schematic = Some(SchematicDocument::demo());
+        app.import_cmp_file(&path);
+        assert!(
+            app.schematic_notice.text.contains("Imported footprint assignments"),
+            "{}",
+            app.schematic_notice.text
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     fn write_mod_footprint(
         directory: &Path,
         file_name: &str,
@@ -30438,6 +32235,65 @@ mod tests {
         assert!(!autosave.exists());
         assert!(!app.schematic.as_ref().expect("schematic").dirty());
         assert!(app.schematic_notice.text.contains("backup"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn project_netclass_constraints_load_and_persist_headlessly() {
+        let directory = temp_dir();
+        let (project_path, root_path, _child, _board) = write_project_fixture(&directory);
+        let mut project = kicad_parser::ProjectFile::load(&project_path).expect("fixture project");
+        project.set_netclass_patterns(&[kicad_parser::NetClassPattern {
+            pattern: "+3V3*".to_string(),
+            net_class: "Power".to_string(),
+        }]);
+        project.set_netclass_assignments(&BTreeMap::from([(
+            "VIN".to_string(),
+            vec!["Power".to_string()],
+        )]));
+        project.save(&project_path).expect("project saves");
+
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_project(project_path.clone());
+        app.open_schematic(root_path);
+        assert_eq!(app.net_class_pattern_rows, vec![("+3V3*".to_string(), "Power".to_string())]);
+        assert_eq!(app.net_class_assignment_rows, vec![("VIN".to_string(), "Power".to_string())]);
+
+        app.net_class_pattern_rows.push(("SIG* ".to_string(), " Fast ".to_string()));
+        app.net_class_pattern_rows.push((String::new(), "Ignored".to_string()));
+        app.net_class_assignment_rows.push(("SIG".to_string(), "Fast, Power, Fast".to_string()));
+        app.persist_project_display_settings();
+
+        let saved = kicad_parser::ProjectFile::load(&project_path).expect("project reload");
+        assert_eq!(
+            saved.netclass_patterns(),
+            vec![
+                kicad_parser::NetClassPattern {
+                    pattern: "+3V3*".to_string(),
+                    net_class: "Power".to_string(),
+                },
+                kicad_parser::NetClassPattern {
+                    pattern: "SIG*".to_string(),
+                    net_class: "Fast".to_string(),
+                },
+            ]
+        );
+        let assignments = saved.netclass_assignments();
+        assert_eq!(assignments["VIN"], vec!["Power".to_string()]);
+        assert_eq!(assignments["SIG"], vec!["Fast".to_string(), "Power".to_string()]);
+        assert!(saved.value.get("kaicad").is_some());
+
+        let mut second = StudioApp::from_context(&context, None);
+        second.open_project(project_path);
+        assert_eq!(second.net_class_pattern_rows.len(), 2);
+        assert_eq!(
+            second.net_class_assignment_rows,
+            vec![
+                ("SIG".to_string(), "Fast, Power".to_string()),
+                ("VIN".to_string(), "Power".to_string()),
+            ]
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -33833,6 +35689,14 @@ mod tests {
         let texts = rendered_text(&output);
         assert!(texts.iter().any(|text| text == "Compare Schematic"), "{texts:?}");
         assert!(texts.iter().any(|text| text.contains("Current schematic vs")), "{texts:?}");
+        for label in ["Current", "Compared"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing side-by-side heading {label}: {texts:?}"
+            );
+        }
+        let shapes = output.shapes.len();
+        assert!(shapes > 10, "expected both schematic views to paint shapes, got {shapes}");
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -34557,6 +36421,363 @@ mod tests {
         assert_eq!(lines[0], "Reference,Value");
         assert_eq!(lines.len(), 2, "rows should be grouped in {csv}");
         assert!(lines[1].contains("R1, R2"), "grouped references in {csv}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn unified_project_open_loads_companions_and_cross_probes_selection() {
+        let directory = temp_dir();
+        let (project, root, _child, board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_schematic(root.clone());
+        assert_eq!(
+            app.loaded_project.as_ref().and_then(|bundle| bundle.project_path.as_deref()),
+            Some(project.as_path())
+        );
+        assert_eq!(app.state.path(), Some(board.as_path()));
+        assert_eq!(app.schematic.as_ref().and_then(SchematicDocument::path), Some(root.as_path()));
+
+        let component_id = app.schematic.as_ref().expect("schematic").data().components[0].id;
+        app.select_schematic_component(component_id);
+        app.sync_cross_probe();
+        assert!(matches!(app.state.selection(), Some(BoardSelection::Footprint(_))));
+        let footprint_id = match app.state.selection() {
+            Some(BoardSelection::Footprint(id)) => id,
+            other => panic!("expected footprint selection, got {other:?}"),
+        };
+        let reference = app
+            .state
+            .design()
+            .footprint_by_id(footprint_id)
+            .map(|footprint| footprint.reference_designator.clone())
+            .expect("footprint");
+        assert_eq!(reference, "R1");
+
+        let mut second = StudioApp::from_context(&context, None);
+        second.open_board(board.clone());
+        assert_eq!(
+            second.loaded_project.as_ref().and_then(|bundle| bundle.project_path.as_deref()),
+            Some(project.as_path())
+        );
+        assert_eq!(
+            second.schematic.as_ref().and_then(SchematicDocument::path),
+            Some(root.as_path())
+        );
+        let footprint = second
+            .state
+            .design()
+            .footprints
+            .iter()
+            .find(|footprint| footprint.reference_designator == "R1")
+            .expect("R1 footprint")
+            .id;
+        second.state.select_footprint(footprint);
+        second.sync_cross_probe();
+        assert!(matches!(
+            second.schematic.as_ref().and_then(SchematicDocument::selection),
+            Some(SchematicSelection::Component(_))
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn print_dialog_sends_pdf_to_the_configured_command() {
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.launch_editor();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(fixture).expect("fixture loads").data;
+        app.schematic = Some(SchematicDocument::from_data(data));
+        app.run_schematic_action(SchematicAction::Print);
+        let dialog = app.schematic_print_dialog.as_ref().expect("print dialog");
+        assert_eq!(
+            dialog.command,
+            std::env::var("KAICAD_PRINT_COMMAND").unwrap_or_else(|_| "lp".to_string())
+        );
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 500.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.schematic_print_window(ctx));
+        let output = context.run(input(), |ctx| app.schematic_print_window(ctx));
+        let texts = rendered_text(&output);
+        for label in ["Print Schematic", "Printer command", "Print"] {
+            assert!(texts.iter().any(|text| text == label), "missing {label:?} in {texts:?}");
+        }
+        let output_path = std::env::temp_dir().join(format!("kaicad-print-{}.pdf", Uuid::new_v4()));
+        let command = format!("cat > '{}'", output_path.display());
+        let bytes = app.run_schematic_print(&command).expect("print command");
+        assert!(bytes > 100);
+        let printed = std::fs::read(&output_path).expect("printed file");
+        assert_eq!(printed.len(), bytes);
+        assert!(printed.starts_with(b"%PDF-"));
+        let _ = std::fs::remove_file(&output_path);
+    }
+
+    const TEST_PARTS_LIBRARY: &str = r##"(kicad_symbol_lib (version 20231120)
+      (symbol "R" (property "Reference" "R") (property "Value" "R")
+        (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))))
+      (symbol "GND" (power) (property "Reference" "#PWR") (property "Value" "GND")
+        (symbol "GND_1_1" (pin power_in line (at 0 0 90) (length 0) (name "GND") (number "1")))))"##;
+
+    fn unresolved_schematic_data(link: &str) -> core::project::SchematicData {
+        let component_id = Uuid::new_v4();
+        let root_id = Uuid::new_v4();
+        let embedded = core::Symbol {
+            id: Uuid::new_v4(),
+            name: link.to_string(),
+            library: link.split(':').next().unwrap_or_default().to_string(),
+            pins: vec![core::symbol::Pin { number: "1".to_string(), ..Default::default() }],
+            properties: vec![
+                core::component::ComponentProperty {
+                    name: "Reference".to_string(),
+                    value: "R".to_string(),
+                },
+                core::component::ComponentProperty {
+                    name: "Value".to_string(),
+                    value: "R".to_string(),
+                },
+                core::component::ComponentProperty {
+                    name: "Footprint".to_string(),
+                    value: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        core::project::SchematicData {
+            symbols: vec![embedded],
+            components: vec![core::component::Component {
+                id: component_id,
+                reference_designator: "R1".to_string(),
+                library_id: link.to_string(),
+                properties: vec![
+                    core::component::ComponentProperty {
+                        name: "Reference".to_string(),
+                        value: "R1".to_string(),
+                    },
+                    core::component::ComponentProperty {
+                        name: "Value".to_string(),
+                        value: "10k".to_string(),
+                    },
+                    core::component::ComponentProperty {
+                        name: "Footprint".to_string(),
+                        value: String::new(),
+                    },
+                ],
+                ..Default::default()
+            }],
+            sheets: vec![core::sheet::Sheet {
+                id: root_id,
+                name: "Root".to_string(),
+                components: vec![component_id],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn back_annotation_command_copies_board_reference_and_value() {
+        let directory = temp_dir();
+        let (_project, root, _child, _board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_schematic(root.clone());
+        let data = app.schematic.as_ref().expect("schematic").data().clone();
+        let component_id = data.components[0].id;
+        let root_sheet =
+            data.sheets.iter().find(|sheet| sheet.parent.is_none()).expect("root sheet");
+        let link_path = format!(
+            "{}/{component_id}",
+            data.sheet_instance_path(root_sheet.id).expect("sheet path")
+        );
+        let footprint = app
+            .state
+            .design
+            .footprints
+            .iter_mut()
+            .find(|footprint| footprint.reference_designator == "R1")
+            .expect("R1 footprint");
+        // Forward annotation stores the symbol path on the footprint; the
+        // board user then renames the footprint, changes its value and sets
+        // the library footprint link.
+        footprint.path = link_path;
+        footprint.reference_designator = "R77".to_string();
+        footprint.value = "47k".to_string();
+        footprint.name = "Resistor_SMD:R_0402".to_string();
+
+        app.run_schematic_menu_command(SchematicMenuCommand::UpdateSchematicFromPcb, &context);
+        let component = app
+            .schematic
+            .as_ref()
+            .expect("schematic")
+            .data()
+            .components
+            .iter()
+            .find(|component| component.id == component_id)
+            .expect("component");
+        assert_eq!(component.reference_designator, "R77");
+        let value = component
+            .properties
+            .iter()
+            .find(|property| property.name == "Value")
+            .map(|property| property.value.as_str());
+        assert_eq!(value, Some("47k"));
+        let footprint_field = component
+            .properties
+            .iter()
+            .find(|property| property.name == "Footprint")
+            .map(|property| property.value.as_str());
+        assert_eq!(footprint_field, Some("Resistor_SMD:R_0402"));
+        let notice = &app.schematic_notice.text;
+        assert!(notice.contains("1 reference(s) changed"), "{notice}");
+        assert!(notice.contains("1 footprint(s) changed"), "{notice}");
+
+        // The transfer is one undo step.
+        assert!(app.schematic.as_mut().expect("schematic").undo());
+        let component = &app.schematic.as_ref().expect("schematic").data().components[0];
+        assert_eq!(component.reference_designator, "R1");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remap_rescue_and_change_symbol_commands_fix_unresolved_links() {
+        let directory = temp_dir();
+        let remap_dir = directory.join("remap");
+        std::fs::create_dir_all(&remap_dir).expect("remap dir");
+        std::fs::write(remap_dir.join("parts.kicad_sym"), TEST_PARTS_LIBRARY)
+            .expect("parts library");
+        std::fs::write(
+            remap_dir.join("sym-lib-table"),
+            "(sym_lib_table (version 7)\n  (lib (name \"Parts\")(type \"KiCad\")(uri \"${KIPRJMOD}/parts.kicad_sym\")(options \"\")(descr \"\")))",
+        )
+        .expect("table");
+        let remap_path = remap_dir.join("main.kicad_sch");
+        crate::document::save_schematic(&unresolved_schematic_data("Legacy:R"), &remap_path)
+            .expect("save schematic");
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.default_symbol_libraries = None;
+        app.global_symbol_libraries = None;
+        app.system_symbol_libraries = None;
+        app.open_schematic(remap_path);
+        app.run_schematic_menu_command(SchematicMenuCommand::RemapLegacyLibrarySymbols, &context);
+        let rows = app.legacy_remap.as_ref().expect("remap window").rows.clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].old_link, "Legacy:R");
+        assert_eq!(rows[0].new_link, "Parts:R");
+        app.apply_legacy_remap();
+        assert!(app.legacy_remap.is_none());
+        let component = &app.schematic.as_ref().expect("schematic").data().components[0];
+        assert_eq!(component.reference_designator, "R1");
+        assert_eq!(component.library_id, "Parts:R");
+
+        // Change Symbols swaps to another library symbol and keeps fields.
+        let component_id = component.id;
+        let catalog = app.schematic_catalog.clone();
+        let document = app.schematic.as_mut().expect("schematic");
+        document.select_component(component_id);
+        let report = document.change_symbols(&catalog, "Parts:GND", true).expect("change symbols");
+        assert_eq!(report.updated, 1);
+        let component = &document.data().components[0];
+        assert_eq!(component.library_id, "Parts:GND");
+        assert_eq!(component.reference_designator, "R1");
+        assert_eq!(
+            component
+                .properties
+                .iter()
+                .find(|property| property.name == "Value")
+                .map(|property| property.value.as_str()),
+            Some("10k")
+        );
+        assert!(document.data().symbols.iter().any(|symbol| symbol.name == "Parts:GND"));
+
+        // Rescue copies an unresolved embedded symbol into rescue.kicad_sym.
+        let rescue_dir = directory.join("rescue");
+        std::fs::create_dir_all(&rescue_dir).expect("rescue dir");
+        let rescue_path = rescue_dir.join("main.kicad_sch");
+        crate::document::save_schematic(&unresolved_schematic_data("Ghost:R"), &rescue_path)
+            .expect("save schematic");
+        app.open_schematic_now(rescue_path);
+        app.run_schematic_menu_command(SchematicMenuCommand::RescueSymbols, &context);
+        let component = &app.schematic.as_ref().expect("schematic").data().components[0];
+        assert_eq!(component.library_id, "Rescue:R");
+        assert!(rescue_dir.join("rescue.kicad_sym").is_file());
+        assert!(rescue_dir.join("sym-lib-table").is_file());
+        assert!(
+            app.schematic_notice.text.contains("Rescued 1 symbol"),
+            "{}",
+            app.schematic_notice.text
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn update_pcb_dialog_shows_options_and_applies_delete_unlinked() {
+        let directory = temp_dir();
+        let (_project, root, _child, board) = write_project_fixture(&directory);
+        let context = egui::Context::default();
+        let mut app = StudioApp::from_context(&context, None);
+        app.open_board(board);
+        app.open_schematic(root);
+        app.state.design.footprints.push(pcb::footprint::Footprint {
+            reference_designator: "J9".to_string(),
+            ..Default::default()
+        });
+        app.run_schematic_menu_command(SchematicMenuCommand::UpdatePcbFromSchematic, &context);
+        assert!(app.show_update_pcb);
+        assert!(app.update_pcb_preview.contains(&"J9".to_string()));
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input(), |ctx| app.update_pcb_from_schematic_window(ctx));
+        let output = context.run(input(), |ctx| app.update_pcb_from_schematic_window(ctx));
+        let texts = rendered_text(&output);
+        for label in [
+            "Update PCB from Schematic",
+            "Re-link footprints to schematic symbols by reference designator",
+            "Delete footprints with no schematic symbol",
+            "Update PCB",
+            "Close",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "missing update PCB label {label:?} in {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("Footprints to delete: 5")),
+            "removal preview count missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.trim() == "J9"),
+            "preview reference J9 missing: {texts:?}"
+        );
+        app.forward_annotation_relink_by_reference = true;
+        app.forward_annotation_delete_unlinked = true;
+        app.update_pcb_from_schematic();
+        assert!(
+            app.state
+                .design()
+                .footprints
+                .iter()
+                .all(|footprint| footprint.reference_designator != "J9"),
+            "unlinked footprint J9 was not deleted"
+        );
+        assert!(
+            app.schematic_notice.text.contains("5 board footprint(s) deleted"),
+            "{}",
+            app.schematic_notice.text
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

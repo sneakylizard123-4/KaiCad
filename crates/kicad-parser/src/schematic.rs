@@ -921,6 +921,44 @@ fn write_symbol_pin(output: &mut String, pin: &core::Pin) {
     );
 }
 
+/// Match a KiCad net-name pattern with `*` and `?` wildcards.
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star = None;
+    let mut retry = 0usize;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            retry = t;
+            p += 1;
+        } else if let Some(star) = star {
+            p = star + 1;
+            retry += 1;
+            t = retry;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// One project pattern-based net class assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetClassPattern {
+    /// Net name pattern; `*` matches any run of characters and `?` one.
+    pub pattern: String,
+    /// Net class assigned to matching nets.
+    pub net_class: String,
+}
+
 /// A `.kicad_pro` project file retained as JSON.
 ///
 /// KiCad's project file is JSON with many editor settings KaiCad does not
@@ -1015,25 +1053,18 @@ impl ProjectFile {
             .filter(|value| value.is_finite() && *value > 0.0)
     }
 
-    /// Build board net classes from the project net settings.
+    /// Named `net_settings.classes` entries with their positive limits.
     ///
-    /// Explicit assignments and project patterns are resolved against the
-    /// board's net names. The Default class becomes the board-wide clearance
-    /// in [`ProjectFile::drc_rules`] and is not duplicated here.
-    pub fn net_classes_for(&self, board: &pcb::PcbDesign) -> Vec<pcb::NetClass> {
+    /// Classes without a limit are skipped and the `Default` class is left to
+    /// board-wide rules, as in [`Self::net_classes_for`]. Members are empty;
+    /// use this to copy project rule limits to board net classes that the
+    /// schematic created without limits.
+    pub fn net_class_limits(&self) -> Vec<pcb::constraints::NetClass> {
         let Some(classes) =
             self.value.pointer("/net_settings/classes").and_then(serde_json::Value::as_array)
         else {
             return Vec::new();
         };
-        let assignments = self
-            .value
-            .pointer("/net_settings/netclass_assignments")
-            .and_then(serde_json::Value::as_object);
-        let patterns = self
-            .value
-            .pointer("/net_settings/netclass_patterns")
-            .and_then(serde_json::Value::as_array);
         let positive = |entry: &serde_json::Value, key: &str| {
             entry
                 .get(key)
@@ -1049,60 +1080,197 @@ impl ProjectFile {
             if name.is_empty() || name.eq_ignore_ascii_case("Default") {
                 continue;
             }
-            fn wildcard_matches(pattern: &str, text: &str) -> bool {
-                let pattern = pattern.as_bytes();
-                let text = text.as_bytes();
-                let (mut p, mut t) = (0usize, 0usize);
-                let mut star = None;
-                let mut retry = 0usize;
-                while t < text.len() {
-                    if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
-                        p += 1;
-                        t += 1;
-                    } else if p < pattern.len() && pattern[p] == b'*' {
-                        star = Some(p);
-                        retry = t;
-                        p += 1;
-                    } else if let Some(star) = star {
-                        p = star + 1;
-                        retry += 1;
-                        t = retry;
-                    } else {
-                        return false;
-                    }
-                }
-                while p < pattern.len() && pattern[p] == b'*' {
-                    p += 1;
-                }
-                p == pattern.len()
+            let class = pcb::constraints::NetClass {
+                name: name.to_string(),
+                members: Vec::new(),
+                clearance: positive(entry, "clearance"),
+                track_width: positive(entry, "track_width"),
+                via_diameter: positive(entry, "via_diameter"),
+                via_drill: positive(entry, "via_drill"),
+                diff_pair_width: positive(entry, "diff_pair_width"),
+                diff_pair_gap: positive(entry, "diff_pair_gap"),
+            };
+            let has_limits = class.clearance.is_some()
+                || class.track_width.is_some()
+                || class.via_diameter.is_some()
+                || class.via_drill.is_some()
+                || class.diff_pair_width.is_some()
+                || class.diff_pair_gap.is_some();
+            if has_limits {
+                result.push(class);
+            }
+        }
+        result
+    }
+
+    /// Pattern-based net class assignments from `net_settings.netclass_patterns`.
+    ///
+    /// Empty patterns or class names are skipped. Order follows the project
+    /// file and exact duplicates are removed.
+    pub fn netclass_patterns(&self) -> Vec<NetClassPattern> {
+        let mut patterns = Vec::new();
+        for entry in self
+            .value
+            .pointer("/net_settings/netclass_patterns")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(pattern) =
+                entry.get("pattern").and_then(serde_json::Value::as_str).map(str::trim)
+            else {
+                continue;
+            };
+            let Some(net_class) =
+                entry.get("netclass").and_then(serde_json::Value::as_str).map(str::trim)
+            else {
+                continue;
+            };
+            if pattern.is_empty() || net_class.is_empty() {
+                continue;
+            }
+            let assignment =
+                NetClassPattern { pattern: pattern.to_string(), net_class: net_class.to_string() };
+            if !patterns.contains(&assignment) {
+                patterns.push(assignment);
+            }
+        }
+        patterns
+    }
+
+    /// Explicit net to net-class assignments from `net_settings`.
+    ///
+    /// KiCad 10 writes a list of class names per net; older files use one
+    /// string. Names are trimmed and sorted without duplicates.
+    pub fn netclass_assignments(&self) -> BTreeMap<String, Vec<String>> {
+        let mut assignments: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let Some(entries) = self
+            .value
+            .pointer("/net_settings/netclass_assignments")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return assignments;
+        };
+        for (net, value) in entries {
+            let net = net.trim();
+            if net.is_empty() {
+                continue;
+            }
+            let mut classes: Vec<String> = match value {
+                serde_json::Value::String(class) => vec![class.clone()],
+                serde_json::Value::Array(classes) => classes
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => continue,
+            };
+            classes = classes
+                .into_iter()
+                .map(|class| class.trim().to_string())
+                .filter(|class| !class.is_empty())
+                .collect();
+            classes.sort();
+            classes.dedup();
+            if !classes.is_empty() {
+                assignments.insert(net.to_string(), classes);
+            }
+        }
+        assignments
+    }
+
+    /// Replace `net_settings.netclass_patterns`, keeping other settings.
+    pub fn set_netclass_patterns(&mut self, patterns: &[NetClassPattern]) {
+        let Some(root) = self.value.as_object_mut() else { return };
+        let net_settings = root
+            .entry("net_settings".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(net_settings) = net_settings.as_object_mut() else { return };
+        let entries: Vec<serde_json::Value> = patterns
+            .iter()
+            .filter(|pattern| {
+                !pattern.pattern.trim().is_empty() && !pattern.net_class.trim().is_empty()
+            })
+            .map(|pattern| {
+                serde_json::json!({
+                    "pattern": pattern.pattern.trim(),
+                    "netclass": pattern.net_class.trim(),
+                })
+            })
+            .collect();
+        net_settings.insert("netclass_patterns".to_string(), serde_json::Value::Array(entries));
+    }
+
+    /// Replace `net_settings.netclass_assignments`, keeping other settings.
+    ///
+    /// Values are written in KiCad 10's list form.
+    pub fn set_netclass_assignments(&mut self, assignments: &BTreeMap<String, Vec<String>>) {
+        let Some(root) = self.value.as_object_mut() else { return };
+        let net_settings = root
+            .entry("net_settings".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(net_settings) = net_settings.as_object_mut() else { return };
+        let mut object = serde_json::Map::new();
+        for (net, classes) in assignments {
+            let net = net.trim();
+            if net.is_empty() {
+                continue;
+            }
+            let mut classes: Vec<String> = classes
+                .iter()
+                .map(|class| class.trim().to_string())
+                .filter(|class| !class.is_empty())
+                .collect();
+            classes.sort();
+            classes.dedup();
+            if !classes.is_empty() {
+                object.insert(net.to_string(), serde_json::json!(classes));
+            }
+        }
+        net_settings.insert("netclass_assignments".to_string(), serde_json::Value::Object(object));
+    }
+
+    /// Build board net classes from the project net settings.
+    ///
+    /// Explicit assignments and project patterns are resolved against the
+    /// board's net names. The Default class becomes the board-wide clearance
+    /// in [`ProjectFile::drc_rules`] and is not duplicated here.
+    pub fn net_classes_for(&self, board: &pcb::PcbDesign) -> Vec<pcb::NetClass> {
+        let Some(classes) =
+            self.value.pointer("/net_settings/classes").and_then(serde_json::Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let assignments = self.netclass_assignments();
+        let patterns = self.netclass_patterns();
+        let positive = |entry: &serde_json::Value, key: &str| {
+            entry
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+        };
+        let mut result = Vec::new();
+        for entry in classes {
+            let Some(name) = entry.get("name").and_then(serde_json::Value::as_str).map(str::trim)
+            else {
+                continue;
+            };
+            if name.is_empty() || name.eq_ignore_ascii_case("Default") {
+                continue;
             }
             let mut members = Vec::new();
-            if let Some(assignments) = assignments {
-                for (net, value) in assignments {
-                    let assigned = value.as_str().is_some_and(|class| class.trim() == name)
-                        || value.as_array().is_some_and(|classes| {
-                            classes.iter().any(|class| {
-                                class.as_str().is_some_and(|class| class.trim() == name)
-                            })
-                        });
-                    if assigned && !members.contains(net) {
-                        members.push(net.clone());
-                    }
+            for (net, classes) in &assignments {
+                if classes.iter().any(|class| class == name) && !members.contains(net) {
+                    members.push(net.clone());
                 }
             }
-            if let Some(patterns) = patterns {
-                for pattern in patterns {
-                    if pattern.get("netclass").and_then(serde_json::Value::as_str) != Some(name) {
-                        continue;
-                    }
-                    let Some(pattern) = pattern.get("pattern").and_then(serde_json::Value::as_str)
-                    else {
-                        continue;
-                    };
-                    for net in &board.nets {
-                        if wildcard_matches(pattern, &net.name) && !members.contains(&net.name) {
-                            members.push(net.name.clone());
-                        }
+            for pattern in &patterns {
+                if pattern.net_class != name {
+                    continue;
+                }
+                for net in &board.nets {
+                    if wildcard_match(&pattern.pattern, &net.name) && !members.contains(&net.name) {
+                        members.push(net.name.clone());
                     }
                 }
             }
@@ -3655,8 +3823,9 @@ fn number(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_schematic, parse_schematic, save_schematic, write_schematic};
-    use crate::ProjectFile;
+    use super::{load_schematic, parse_schematic, save_schematic, wildcard_match, write_schematic};
+    use crate::{NetClassPattern, ProjectFile};
+    use std::collections::BTreeMap;
 
     const FIXTURE: &str = r#"(kicad_sch (version 20231120) (generator eeschema)
   (uuid "00000000-0000-0000-0000-000000000001")
@@ -4037,6 +4206,55 @@ mod tests {
     }
 
     #[test]
+    fn project_netclass_patterns_and_assignments_round_trip() {
+        let mut project = ProjectFile::parse(
+            r#"{"net_settings":{"classes":[{"name":"Power"}],
+               "netclass_patterns":[{"pattern":" +3V3* ","netclass":" Power "},
+                 {"pattern":"","netclass":"Power"},{"pattern":"GND?","netclass":"Power"},
+                 {"pattern":" +3V3* ","netclass":"Power"}],
+               "netclass_assignments":{"VIN":[" Power ","HV","HV"],"GND":[],"OLD":"Power"},
+               "meta":{"version":1}}}"#,
+        )
+        .expect("project parses");
+        let patterns = project.netclass_patterns();
+        assert_eq!(
+            patterns,
+            vec![
+                NetClassPattern { pattern: "+3V3*".into(), net_class: "Power".into() },
+                NetClassPattern { pattern: "GND?".into(), net_class: "Power".into() },
+            ]
+        );
+        let assignments = project.netclass_assignments();
+        assert_eq!(assignments["OLD"], vec!["Power".to_string()]);
+        assert_eq!(assignments["VIN"], vec!["HV".to_string(), "Power".to_string()]);
+        assert!(!assignments.contains_key("GND"));
+        assert!(wildcard_match("+3V3*", "+3V3_A"));
+        assert!(wildcard_match("GND?", "GND1"));
+        assert!(!wildcard_match("GND?", "GND12"));
+
+        project.set_netclass_patterns(&[
+            NetClassPattern { pattern: " USB* ".into(), net_class: " Fast ".into() },
+            NetClassPattern { pattern: "".into(), net_class: "Fast".into() },
+        ]);
+        project.set_netclass_assignments(&BTreeMap::from([
+            ("SIG".to_string(), vec!["Fast".to_string(), "Fast".to_string()]),
+            ("NONE".to_string(), Vec::new()),
+        ]));
+        assert_eq!(project.value["net_settings"]["meta"]["version"], 1);
+        assert_eq!(project.value["net_settings"]["classes"][0]["name"], "Power");
+        assert_eq!(
+            project.value["net_settings"]["netclass_patterns"],
+            serde_json::json!([{"pattern":"USB*","netclass":"Fast"}])
+        );
+        assert_eq!(
+            project.value["net_settings"]["netclass_assignments"],
+            serde_json::json!({"SIG":["Fast"]})
+        );
+        assert_eq!(project.netclass_patterns().len(), 1);
+        assert_eq!(project.netclass_assignments()["SIG"], vec!["Fast".to_string()]);
+    }
+
+    #[test]
     fn project_file_lists_sorted_unique_netclass_names() {
         let project = ProjectFile::parse(
             r#"{"net_settings":{"classes":[{"name":"Default"},{"name":" HV "},{"name":"HV"},{"name":""},{"track_width":1}]}}"#,
@@ -4045,6 +4263,23 @@ mod tests {
         assert_eq!(project.netclass_names(), vec!["Default".to_string(), "HV".to_string()]);
         let empty = ProjectFile::parse(r#"{"board":{}}"#).expect("empty project parses");
         assert!(empty.netclass_names().is_empty());
+    }
+
+    #[test]
+    fn project_net_class_limits_skip_default_and_empty_classes() {
+        let project = ProjectFile::parse(
+            r#"{"net_settings":{"classes":[{"name":"Default","clearance":0.1},
+               {"name":"Power","clearance":0.4,"track_width":0.5,"via_drill":0.3},
+               {"name":"Empty","clearance":0.0}]}}"#,
+        )
+        .expect("project parses");
+        let limits = project.net_class_limits();
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].name, "Power");
+        assert_eq!(limits[0].clearance, Some(0.4));
+        assert_eq!(limits[0].track_width, Some(0.5));
+        assert_eq!(limits[0].via_drill, Some(0.3));
+        assert!(limits[0].members.is_empty());
     }
 
     #[test]

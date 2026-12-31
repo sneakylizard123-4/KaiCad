@@ -43,6 +43,13 @@ pub struct Footprint {
     /// Placement of the value field, when the source has one.
     #[serde(default)]
     pub value_text: Option<FootprintText>,
+    /// KiCad footprint link path, for example `/root-uuid/symbol-uuid`.
+    ///
+    /// Forward annotation writes the schematic symbol path here so later
+    /// updates find the footprint by identity even when its reference
+    /// changes. Older documents load with an empty path.
+    #[serde(default)]
+    pub path: String,
     /// Source constructs with no KaiCad model field, retained for export.
     #[serde(default)]
     pub preserved: Vec<core::PreservedNode>,
@@ -110,6 +117,7 @@ impl Default for Footprint {
             graphics: Vec::new(),
             reference_text: None,
             value_text: None,
+            path: String::new(),
             preserved: Vec::new(),
         }
     }

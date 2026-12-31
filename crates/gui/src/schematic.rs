@@ -969,6 +969,23 @@ impl SchematicTransform {
     }
 }
 
+/// Net-collision and disconnection markers shown during a schematic drag.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DragNetCollisionReport {
+    /// Points where dragged pins contact a different net.
+    pub collisions: Vec<Point>,
+    /// Segments from an original pin position to its dragged position when a
+    /// connection is broken.
+    pub disconnections: Vec<(Point, Point)>,
+}
+
+impl DragNetCollisionReport {
+    /// Whether there are no collision or disconnection markers.
+    pub fn is_empty(&self) -> bool {
+        self.collisions.is_empty() && self.disconnections.is_empty()
+    }
+}
+
 /// A loaded schematic, selection, active tool and bounded edit history.
 #[derive(Debug)]
 pub struct SchematicDocument {
@@ -3367,6 +3384,82 @@ impl SchematicDocument {
         Some(preview)
     }
 
+    /// Approximate net-collision markers for a connected drag by `delta`.
+    ///
+    /// A collision marker is placed where a dragged pin contacts a pin from a
+    /// different original net. A disconnection marker joins the original and
+    /// dragged positions of a pin that loses an attached pin connection.
+    pub fn drag_net_collision_report(&self, delta: Point) -> DragNetCollisionReport {
+        let mut report = DragNetCollisionReport::default();
+        let Ok(Some(preview)) = self.translated_candidate(delta, true) else {
+            return report;
+        };
+        let original = ::schematic::derive_connectivity(&self.data);
+        let updated = ::schematic::derive_connectivity(&preview);
+        for net in &updated.nets {
+            let mut original_nets: BTreeSet<Uuid> = BTreeSet::new();
+            for pin in &net.pins {
+                if let Some(original_net) = original.pin_net(pin.component_id, &pin.pin_number) {
+                    original_nets.insert(original_net.id);
+                }
+            }
+            if original_nets.len() > 1 {
+                if let Some(point) = net.pins.first().map(|pin| pin.position)
+                    && !report.collisions.iter().any(|item| item.distance_to(&point) <= 1e-6)
+                {
+                    report.collisions.push(point);
+                }
+            }
+        }
+        let selected_components: BTreeSet<Uuid> = self
+            .selections
+            .iter()
+            .filter_map(|selection| match selection {
+                SchematicSelection::Component(id) | SchematicSelection::Pin(id, _) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if selected_components.is_empty() {
+            return report;
+        }
+        for original_net in &original.nets {
+            let attached: Vec<&::schematic::NetPin> = original_net
+                .pins
+                .iter()
+                .filter(|pin| !selected_components.contains(&pin.component_id))
+                .collect();
+            if attached.is_empty() {
+                continue;
+            }
+            for pin in &original_net.pins {
+                if !selected_components.contains(&pin.component_id) {
+                    continue;
+                }
+                let Some(new_pin) = updated.pin_net(pin.component_id, &pin.pin_number) else {
+                    continue;
+                };
+                let still_connected = attached.iter().any(|other| {
+                    updated
+                        .pin_net(other.component_id, &other.pin_number)
+                        .is_some_and(|net| net.id == new_pin.id)
+                });
+                if !still_connected {
+                    let new_position = new_pin
+                        .pins
+                        .iter()
+                        .find(|item| {
+                            item.component_id == pin.component_id
+                                && item.pin_number == pin.pin_number
+                        })
+                        .map(|item| item.position)
+                        .unwrap_or(pin.position);
+                    report.disconnections.push((pin.position, new_position));
+                }
+            }
+        }
+        report
+    }
+
     fn translated_candidate(
         &self,
         delta: Point,
@@ -3491,7 +3584,7 @@ impl SchematicDocument {
         delta: Point,
     ) -> Result<(), SchematicEditError> {
         match selection {
-            SchematicSelection::Component(id) => {
+            SchematicSelection::Component(id) | SchematicSelection::Pin(id, _) => {
                 let index = candidate
                     .components
                     .iter()
@@ -3509,9 +3602,6 @@ impl SchematicDocument {
                     return Err(SchematicEditError::InvalidPoint);
                 }
                 component.placement.position = next;
-            }
-            SchematicSelection::Pin(_, _) => {
-                return Err(SchematicEditError::InvalidComponentPlacement);
             }
             SchematicSelection::Wire(id) => {
                 let wire = candidate.sheets[root]
@@ -4607,6 +4697,69 @@ impl SchematicDocument {
             }
             let component = &mut candidate.components[index];
             component.library_id = new_link.clone();
+            component.lib_name.clear();
+            component.symbol_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("kicad-schematic-symbol|{new_link}").as_bytes(),
+            );
+            report.updated += 1;
+            changed = true;
+        }
+        if changed {
+            self.commit_candidate(candidate);
+        }
+        Ok(report)
+    }
+
+    /// Change symbols to another catalog symbol, keeping placement and fields.
+    ///
+    /// With `selected_only`, only selected components change; otherwise every
+    /// component that uses a different link changes. The new link must exist
+    /// in the catalog; otherwise nothing changes and the missing link is
+    /// returned. Changes commit as one undoable edit.
+    pub fn change_symbols(
+        &mut self,
+        catalog: &SymbolCatalog,
+        new_link: &str,
+        selected_only: bool,
+    ) -> Result<SymbolUpdateReport, SchematicEditError> {
+        let new_link = new_link.trim();
+        let mut report = SymbolUpdateReport::default();
+        if catalog.find(new_link).is_none() {
+            report.missing.push(new_link.to_string());
+            return Ok(report);
+        }
+        let scope: BTreeSet<Uuid> = if selected_only {
+            let ids: BTreeSet<Uuid> = self
+                .selections
+                .iter()
+                .filter_map(|selection| match selection {
+                    SchematicSelection::Component(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            if ids.is_empty() {
+                return Err(SchematicEditError::NoSelection);
+            }
+            ids
+        } else {
+            self.data.components.iter().map(|component| component.id).collect()
+        };
+        let entry = catalog.find(new_link).expect("validated catalog link");
+        let mut candidate = self.data.clone();
+        let scope_changed = candidate.components.iter().any(|component| {
+            scope.contains(&component.id) && component_library_key(component) != new_link
+        });
+        if scope_changed {
+            kicad_parser::set_embedded_symbol(&mut candidate, &entry.symbol);
+            report.symbols += 1;
+        }
+        let mut changed = false;
+        for component in &mut candidate.components {
+            if !scope.contains(&component.id) || component_library_key(component) == new_link {
+                continue;
+            }
+            component.library_id = new_link.to_string();
             component.lib_name.clear();
             component.symbol_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_OID,
@@ -7962,6 +8115,36 @@ impl SchematicDocument {
         Ok(changed)
     }
 
+    /// Copy board footprint references and values back into the schematic.
+    ///
+    /// Changes commit as one undoable edit when any field differs.
+    pub fn back_annotate_from_pcb(
+        &mut self,
+        design: &pcb::PcbDesign,
+    ) -> crate::back_annotation::BackAnnotationReport {
+        let mut candidate = self.data.clone();
+        let report = crate::back_annotation::apply_back_annotation(&mut candidate, design);
+        if !report.is_empty() {
+            self.commit_candidate(candidate);
+            self.validate_selection();
+        }
+        report
+    }
+
+    /// Import KiCad CMP footprint assignments as one undoable edit.
+    pub fn import_footprint_assignments(
+        &mut self,
+        entries: &[crate::footprint_assignment::CmpEntry],
+    ) -> crate::footprint_assignment::CmpImportReport {
+        let mut candidate = self.data.clone();
+        let report = crate::footprint_assignment::apply_cmp_assignments(&mut candidate, entries);
+        if !report.is_empty() {
+            self.commit_candidate(candidate);
+            self.validate_selection();
+        }
+        report
+    }
+
     /// Restore the schematic before the most recent edit.
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo_stack.pop() else {
@@ -7995,7 +8178,7 @@ impl SchematicDocument {
         };
         for selection in selections {
             match *selection {
-                SchematicSelection::Component(id) => {
+                SchematicSelection::Component(id) | SchematicSelection::Pin(id, _) => {
                     let Some(component) =
                         self.data.components.iter().find(|component| component.id == id)
                     else {
@@ -8049,9 +8232,7 @@ impl SchematicDocument {
                         anchors.push(label.position);
                     }
                 }
-                SchematicSelection::SheetGraphic(_)
-                | SchematicSelection::RuleArea(_)
-                | SchematicSelection::Pin(_, _) => {}
+                SchematicSelection::SheetGraphic(_) | SchematicSelection::RuleArea(_) => {}
             }
         }
         anchors
@@ -8395,7 +8576,11 @@ fn annotation_prefix(reference: &str) -> String {
 ///
 /// Adds a table entry when the table is empty or when the reference changed.
 /// Returns `true` when any value changed.
-fn set_component_reference(component: &mut Component, path: Option<&str>, reference: &str) -> bool {
+pub(crate) fn set_component_reference(
+    component: &mut Component,
+    path: Option<&str>,
+    reference: &str,
+) -> bool {
     let reference_changed = component.reference_designator != reference
         || component
             .properties
@@ -8918,7 +9103,7 @@ fn sheet_graphic_text_box(text: &str, font_size: f64) -> (f64, f64) {
     (width, height)
 }
 
-fn sheet_graphic_bounds(graphic: &SheetGraphic) -> Option<[f64; 4]> {
+pub(crate) fn sheet_graphic_bounds(graphic: &SheetGraphic) -> Option<[f64; 4]> {
     match graphic {
         SheetGraphic::Polyline { points, .. } => points_bounds(points),
         SheetGraphic::Bezier { points, .. } => points_bounds(points),
@@ -14398,5 +14583,65 @@ mod tests {
             .collect();
         assert_eq!(references, ["R1", "R2"]);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn dragging_a_selected_pin_moves_its_symbol() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let data = crate::document::load_schematic(fixture).expect("fixture loads").data;
+        let mut document = SchematicDocument::from_data(data);
+        let component_id = document.data().components[0].id;
+        document.selections = vec![SchematicSelection::Pin(component_id, 0)];
+        let before = document.data().components[0].placement.position;
+        assert!(document.drag_selected(Point::new(1.27, 0.0)).expect("pin drag"));
+        let after = document.data().components[0].placement.position;
+        assert!((after.x - (before.x + 1.27)).abs() < 1e-6);
+        assert!((after.y - before.y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drag_net_collision_report_marks_overlapping_pins() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kicad-parser/tests/fixtures/compat.kicad_sch");
+        let mut data = crate::document::load_schematic(fixture).expect("fixture loads").data;
+        let template = data.components[0].clone();
+        let r1_id = template.id;
+        let delta = Point::new(10.0, 0.0);
+        let symbol = resolve_schematic_symbol(&data, &template).expect("symbol");
+        let pin_one = template.placement.pin_connection(&symbol.pins[0]).expect("pin one");
+        let pin_two = template.placement.pin_connection(&symbol.pins[1]).expect("pin two");
+        let mut cloned = template.clone();
+        cloned.id = Uuid::new_v5(&template.id, b"drag-collision-second");
+        cloned.reference_designator = "R2".to_string();
+        cloned.placement.position = Point::new(
+            template.placement.position.x + delta.x,
+            template.placement.position.y + delta.y,
+        );
+        data.components.push(cloned);
+        let sheet = &mut data.sheets[0];
+        sheet.components.push(Uuid::new_v5(&template.id, b"drag-collision-second"));
+        sheet.labels.push(core::sheet::Label {
+            id: Uuid::new_v5(&r1_id, b"drag-label-a"),
+            name: "A".to_string(),
+            label_type: core::sheet::LabelType::Local,
+            position: core::sheet::LabelPosition { x: pin_one.x, y: pin_one.y, rotation: 0.0 },
+            preserved: Vec::new(),
+        });
+        sheet.labels.push(core::sheet::Label {
+            id: Uuid::new_v5(&r1_id, b"drag-label-b"),
+            name: "B".to_string(),
+            label_type: core::sheet::LabelType::Local,
+            position: core::sheet::LabelPosition {
+                x: pin_two.x + delta.x,
+                y: pin_two.y + delta.y,
+                rotation: 0.0,
+            },
+            preserved: Vec::new(),
+        });
+        let mut document = SchematicDocument::from_data(data);
+        document.selections = vec![SchematicSelection::Component(r1_id)];
+        let report = document.drag_net_collision_report(delta);
+        assert!(!report.collisions.is_empty(), "expected a collision marker: {report:?}");
     }
 }

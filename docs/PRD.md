@@ -214,16 +214,21 @@ Rules Checker window/markers and automatic Selection Filter cover editing,
 bulk field updates and geometry-derived connectivity/ERC. Right-click canvas
 context menus expose common actions, including wire split and single-bend or two-bend 45-degree dogleg.
 Selected wire vertices and whole wire segments drag with live preview; attachments and junctions follow on commit, T connections reshape when their shared point moves, and connected drag previews attached wires and labels live. Field text drags directly on the canvas with grid snap, live preview and undo. Symbol Properties edits Pin Functions rows and opens a Simulation Model dialog for `Sim.*` SPICE fields. The Symbol Editor shows a preview canvas and validation list.
-Standalone Assign Footprints/CvPcb-style batch footprint assignment, theme
-import/export and non-schematic theme colors, derived symbols and installed
-system symbol-library table editing, pin selection, a SPICE simulation engine,
-drag-net collision handling, schematic-to-PCB track/clearance rule transfer,
-class-driven colors/DRC, remaining graphic tools and
-text boxes/tables/images, remaining rule-area semantics, remaining ERC
-providers, remaining dock panels (Version Control, Design Blocks, Remote Symbols,
-Simulator, Message), back annotation, cross-probing, unified project loading,
-manufacturing outputs and full KiCad
-project-file compatibility have not been implemented. The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
+Pin selection and pin drag semantics, derived symbols saved with `(extends)`,
+editable user system symbol-library tables, drag-net collision markers, File →
+Print, side-by-side schematic compare, two-way schematic/board cross-probing
+and sibling project/board loading on direct open are implemented for the
+documented subset. Standalone Assign Footprints/CvPcb-style batch footprint
+assignment, theme import/export and non-schematic theme colors, a SPICE
+simulation engine, class-driven
+colors/DRC, remaining graphic tools and text boxes/tables/images, remaining
+rule-area semantics, remaining ERC providers, remaining dock panels (Version
+Control, Design Blocks, Remote Symbols, Simulator, Message), SDF compare,
+manufacturing outputs and full KiCad project-file compatibility have not been
+implemented. Back annotation, geographic board re-annotation and CMP
+footprint-association files are implemented (UI-46); project net-class patterns
+and explicit assignments edit in Schematic Setup and apply during forward
+annotation (UI-47). The CLI imports and exports supported `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`
 and `.kicad_pro` files. P2 interoperability models zones, keepouts, copper
 arcs, graphics, standard pad shapes and project DRC rules, reads and writes
 library tables, and copies project-local libraries through `project bundle`.

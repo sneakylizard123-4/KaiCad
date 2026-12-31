@@ -170,9 +170,50 @@ Scope:
 selection/grouping, editable pin-conflict overrides, net-class precedence and
 schematic-to-PCB net-class membership transfer, PostScript/HPGL and all-sheet
 bundle plotting, user global symbol-library table editing, and Symbol Editor
-unit/body-style and polyline/arc/stroke/fill editing are implemented. Derived
-symbols, installed system table editing, track/clearance transfer, Print and
-full library synchronization remain open.
+unit/body-style and polyline/arc/stroke/fill editing are implemented.
+
+**UI-42 status:** derived symbols (`extends`), user system symbol-library table
+editing, pin drag semantics, drag-net collision markers, File → Print,
+side-by-side Compare, sibling project/board loading and two-way cross-probing
+are implemented. Track/clearance transfer, deeper back annotation and full
+library synchronization remain open.
+
+**UI-43 status:** board footprint `(path ...)` links and path-first forward
+annotation, Tools → Update Schematic from PCB reference/value back annotation,
+Change Symbols, Rescue Symbols (`rescue.kicad_sym` plus `Rescue` table entry),
+Remap Legacy Library Symbols, netlist compare lines and geometric compare
+highlight overlays are implemented. Track/clearance transfer, footprint-field
+and geographic back annotation, SDF compare, a full library browser and
+footprint library sync remain open.
+
+**UI-44 status:** back annotation copies footprint `Library:Name` assignments
+and updates existing symbol fields that match board footprint `(property ...)`
+fields; forward annotation opens an options dialog with re-link-by-reference
+and delete-unlinked-footprints options persisted in project settings.
+Geographic re-annotation, the timestamp link file, creation of missing symbol
+fields, a removal preview and track/clearance or pad-net/track transfer remain
+open at that point.
+
+**UI-45 status:** back annotation creates missing symbol fields with derived
+placements; the forward-annotation dialog previews the footprints to delete;
+project net-class clearance, track-width, via and differential-pair limits
+copy into matching board classes; compare geometry covers all sheets, sheet
+graphics, directive labels and sheet pins, with a Sheet selector. Geographic
+re-annotation, the timestamp link file, pad-net/track back annotation and
+custom net constraints remain open at that point.
+
+**UI-46 status:** PCB Editor Tools → Geographical Reannotate... assigns board
+references from footprint positions; KiCad CMP footprint-association files
+export and import; back annotation renames schematic net labels from board
+pad and touching track/via net names. SDF compare, a full library browser and
+footprint library sync remain open.
+
+**UI-47 status:** Schematic Setup edits project net-class patterns (`*`/`?`
+wildcards) and explicit net-to-class assignments stored in `.kicad_pro`
+`net_settings`; forward annotation applies them to board nets, creating
+missing classes without limits and keeping existing memberships. SDF compare,
+class-driven colors/DRC, a full library browser and footprint library sync
+remain open.
 
 Gate:
 
@@ -190,18 +231,20 @@ Scope:
 
 - Link components, symbols, footprints and pads with stable identities.
 - Add forward annotation ("Update PCB from Schematic") and back annotation.
-  (Forward annotation now exists through the schematic editor with reference matching; back annotation is still open.)
+  (Forward annotation matches by footprint path then reference, its options dialog can re-link by reference or delete and preview unlinked footprints, and it copies project net-class limits; Tools → Update Schematic from PCB copies references, values, footprint links and matching fields, creates missing fields and renames labels from board pad/track nets. PCB geographical re-annotation and KiCad CMP footprint-association export/import exist; project net-class patterns and explicit assignments are editable and apply during forward annotation.)
 - Add the standalone/batch Assign Footprints workflow and auto-association
   rules, equivalent to CvPcb where required.
-- Add ratsnest generation and display, net and pin cross-probing, and
-  net-class/rule transfer from schematic to board.
+- Add ratsnest generation and display and net-class/rule transfer from
+  schematic to board; component/footprint and net cross-probing exist, while
+  pin/pad highlighting remains open.
 - Make schematic and board share one undoable project history for linked
   operations.
 
 Gate:
 
 - A schematic change updates the board without losing placement or routing.
-- Cross-probing selects the same object in both editors.
+- Cross-probing selects the same component/footprint or net in both editors
+  (implemented for the documented selection mapping).
 - KiCad 10 reopens the linked project with matching nets, footprints and
   references.
 

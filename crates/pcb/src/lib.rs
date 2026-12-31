@@ -1,5 +1,6 @@
 //! KaiCad PCB engine — board outline, layers, stackup, routing and design rules.
 
+pub mod annotation;
 pub mod board;
 pub mod constraints;
 pub mod drc;
@@ -11,6 +12,7 @@ pub mod pour;
 pub mod ratsnest;
 pub mod routing;
 
+pub use annotation::{GeographicReannotationOptions, reannotate_geographically, reference_prefix};
 pub use board::{
     BoardArc, BoardGraphic, BoardGraphicKind, BoardZone, IslandRemoval, ZoneFill, ZoneKeepout,
     sample_arc,

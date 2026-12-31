@@ -207,9 +207,14 @@ pub fn write_footprint(footprint: &Footprint) -> Result<String, ParseError> {
         quote(&footprint.name)
     );
     let _ = writeln!(output, "  (layer {})", quote(layer));
+    if !footprint.path.is_empty() {
+        let _ = writeln!(output, "  (path {})", quote(&footprint.path));
+    }
     for node in &footprint.preserved {
-        if !matches!(node.head.as_str(), "layer" | "at" | "pad" | "version" | "generator" | "uuid")
-        {
+        if !matches!(
+            node.head.as_str(),
+            "layer" | "at" | "pad" | "version" | "generator" | "uuid" | "path"
+        ) {
             if let Some(rewritten) = footprint_field_rewritten_node(
                 node,
                 &footprint.reference_designator,
@@ -426,6 +431,38 @@ fn preserved_has_field(nodes: &[PreservedNode], property: &str, fp_text: &str) -
         };
         node_field_name(node).as_deref() == Some(target)
     })
+}
+
+/// Named `(property "Name" "Value" ...)` fields stored on a board
+/// footprint, in source order.
+///
+/// `Reference` and `Value` are modelled on [`Footprint`] and are skipped.
+/// These fields remain preserved for export; this helper reads their names
+/// and values for tools that compare or annotate footprint fields.
+pub fn footprint_property_fields(footprint: &Footprint) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    for node in &footprint.preserved {
+        if node.head != "property" {
+            continue;
+        }
+        let Ok(expression) = parse_document(&node.source) else {
+            continue;
+        };
+        let Some(items) = expression.items() else {
+            continue;
+        };
+        let Some(name) = items.get(1).and_then(SExpr::atom) else {
+            continue;
+        };
+        if matches!(name, "Reference" | "Value") {
+            continue;
+        }
+        let Some(value) = items.get(2).and_then(SExpr::atom) else {
+            continue;
+        };
+        fields.push((name.to_string(), value.to_string()));
+    }
+    fields
 }
 
 fn parse_layers(
@@ -1283,9 +1320,18 @@ fn parse_footprint_node(
     let mut graphics = Vec::new();
     let mut reference_text = None;
     let mut value_text = None;
+    let mut path = String::new();
     for child in node.items().unwrap_or_default() {
         match child.head() {
             Some("layer" | "at" | "pad" | "uuid") => {}
+            Some("path") => {
+                path = child
+                    .items()
+                    .and_then(|items| items.get(1))
+                    .and_then(SExpr::atom)
+                    .unwrap_or_default()
+                    .to_string();
+            }
             Some("fp_line" | "fp_rect" | "fp_circle" | "fp_arc" | "fp_poly") => {
                 graphics.push(parse_graphic(child, layers, warnings)?);
             }
@@ -1347,6 +1393,7 @@ fn parse_footprint_node(
         graphics,
         reference_text,
         value_text,
+        path,
         preserved,
     })
 }
@@ -2180,8 +2227,11 @@ impl Exporter {
                 number(footprint.position.y),
                 number(footprint.rotation)
             );
+            if !footprint.path.is_empty() {
+                let _ = writeln!(output, "    (path {})", quote(&footprint.path));
+            }
             for node in &footprint.preserved {
-                if node.head != "uuid" {
+                if node.head != "uuid" && node.head != "path" {
                     if let Some(rewritten) = footprint_field_rewritten_node(
                         node,
                         &footprint.reference_designator,
@@ -3344,6 +3394,57 @@ mod tests {
         let numeric_name = parse_pcb(&KICAD10.replace("\"GND\"", "\"1\""))
             .expect("numeric net name is not a code");
         assert_eq!(numeric_name.design.nets[0].name, "1");
+    }
+
+    #[test]
+    fn footprint_link_path_round_trips_without_duplication() {
+        const BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "test")
+          (general (thickness 1.6))
+          (paper "A4")
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user))
+          (setup (pad_to_mask_clearance 0))
+          (net 0 "")
+          (footprint "Test:Part" (layer "F.Cu") (at 5 5) (path "/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222")
+            (property "Reference" "U1" (at 0 -2 0) (layer "F.SilkS"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask")))
+        )"#;
+        let imported = parse_pcb(BOARD).expect("board with footprint path parses");
+        let path = "/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222";
+        assert_eq!(imported.design.footprints[0].path, path);
+        assert!(
+            !imported.design.footprints[0].preserved.iter().any(|node| node.head == "path"),
+            "path is modelled, not preserved"
+        );
+        let document = write_pcb(&imported.design).expect("board writes");
+        assert_eq!(document.matches("(path \"/11111111").count(), 1);
+        let restored = parse_pcb(&document).expect("written board parses").design;
+        assert_eq!(restored.footprints[0].path, path);
+    }
+
+    #[test]
+    fn footprint_property_fields_reads_named_properties() {
+        const BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "test")
+          (general (thickness 1.6))
+          (paper "A4")
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user))
+          (setup (pad_to_mask_clearance 0))
+          (net 0 "")
+          (footprint "Test:Part" (layer "F.Cu") (at 5 5)
+            (property "Reference" "U1" (at 0 -2 0) (layer "F.SilkS"))
+            (property "Value" "10k" (at 0 2 0) (layer "F.Fab"))
+            (property "MPN" "ABC-123" (at 0 0 0) (layer "F.Fab"))
+            (property "Datasheet" "https://example.com" (at 0 0 0) (layer "F.Fab"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask")))
+        )"#;
+        let imported = parse_pcb(BOARD).expect("board with footprint fields parses");
+        let fields = super::footprint_property_fields(&imported.design.footprints[0]);
+        assert_eq!(
+            fields,
+            vec![
+                ("MPN".to_string(), "ABC-123".to_string()),
+                ("Datasheet".to_string(), "https://example.com".to_string()),
+            ]
+        );
     }
 
     #[test]

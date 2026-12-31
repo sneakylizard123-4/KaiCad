@@ -38,7 +38,7 @@
 > sheet-pin sync, geometry-derived nets and KiCad-keyed ERC rules/markers with
 > persisted severities and exclusions, label orientation editing, find/replace,
 > Symbol Fields Table, autosave/backup and per-project display settings. The
-> P2 KiCad interoperability milestone is complete. The workspace has 819 passing
+> P2 KiCad interoperability milestone is complete. The workspace has 854 passing
 > tests.
 
 KaiCad is a Rust workspace containing a shared data model, per-domain engines,
@@ -147,7 +147,7 @@ schematic editor with parsed symbol graphics and hit testing, project-library
 symbol/power placement, recursive child-sheet editing, component transforms and
 deletion, field editing with Show checkboxes, the KiCad-style E Symbol Properties
 dialog (General, Pin Functions and Embedded Files tabs) with Show Name/Italic/Bold style flags, custom-field renaming and embedded files, the library Symbol Editor window with preview canvas and validation list, editable Pin Functions rows and the Simulation Model dialog for `Sim.*` SPICE fields, direct field-text dragging and live connected-drag preview, editable label text and
-orientation, child-sheet properties and sheet pin editing/rename/delete/add/remove/sibling reorder, Symbol Fields Table, modal U/V/F field dialogs, BOM column selection and grouping, SVG/PDF/PostScript/HPGL File → Plot with all-sheet bundle plotting, user global symbol-library table editing, Compare Schematic with File and Local History,
+orientation, child-sheet properties and sheet pin editing/rename/delete/add/remove/sibling reorder, Symbol Fields Table, modal U/V/F field dialogs, BOM column selection and grouping, SVG/PDF/PostScript/HPGL File → Plot with all-sheet bundle plotting, File → Print, user global and system symbol-library table editing, derived symbols (`extends`), Compare Schematic with File and Local History with side-by-side views,
 find/replace, right-click context menus,
 geometry-derived connectivity with Net Navigator and ERC markers with
 persisted rule severities and exclusions, the eight KiCad schematic menus and
@@ -161,11 +161,22 @@ net/component class resolution and `undefined_netclass` ERC, and reused
 child-sheet instances with deterministic cloned object ids, plus Tools → Update
 PCB from Schematic... (`F8`), which transfers footprints, values, nets and pad
 nets from the derived netlist to the project board by reference designator.
-Footprint/pad editing, schematic-to-PCB track/clearance rule transfer,
-class-driven colors/DRC, complete rule-area semantics, remaining graphic
-tool dialogs and text boxes/tables/images, pin selection, derived symbols and
-a full symbol library manager/editor, back annotation and cross-probing remain
-unimplemented.
+Pin selection and dragging, pin drag semantics, non-blocking drag-net
+collision markers, two-way schematic/board cross-probing and sibling
+project/board loading on direct open are implemented. Footprint/pad editing,
+schematic-to-PCB track/clearance rule transfer, class-driven colors/DRC,
+complete rule-area semantics, remaining graphic tool dialogs and
+text boxes/tables/images remain unimplemented. Project net-class patterns and
+explicit assignments edit in Schematic Setup and apply during forward
+annotation (UI-47).
+Reference/value back annotation from board footprints, symbol
+change/rescue/remap and geometric and netlist compare are implemented (UI-43);
+UI-44 adds footprint-assignment and matching-field back annotation plus the
+forward-annotation options dialog (re-link by reference, delete unlinked
+footprints); UI-45 adds missing-field creation, the removal preview, project
+net-class limit transfer and all-sheet/graphic compare overlays; UI-46 adds
+geographic board re-annotation, CMP footprint-association export/import and
+net-name back annotation from pad and track nets.
 The AI and collaboration layers are optional: KaiCad must remain usable without
 AI, network access or external services (`PRD.md` §1.2, §1.3).
 
@@ -532,7 +543,10 @@ KiCad's file format never becomes the internal representation.
 
 - `parse_symbol_library(path) -> Result<core::SymbolLibrary, ParseError>` reads
 a `.kicad_sym` file and maps each top-level `(symbol ...)` to
-  `core::Symbol`, including pins nested inside unit sub-symbols.
+  `core::Symbol`, including pins nested inside unit sub-symbols. Derived
+  symbols inherit pins/graphics/flags; `symbol_extends` reads the extends map
+  and `save_symbol_library_with_extends` rewrites derived symbols with
+  `(extends "Base")` and their own properties only.
 - `parse_pcb(input) -> Result<PcbImport, ParseError>` and `load_pcb(path)` map
   supported `.kicad_pcb` content into `pcb::PcbDesign`; `PcbImport` carries the
   board and deterministic warnings.
@@ -628,7 +642,12 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   native OS file dialogs through `file_picker`, with upstream folder/extension
   rules, `ProjectBundle` loading and persistent project recents.
   New Project writes a root `.kicad_sch` stub alongside the `.kicad_pro`.
-  Connected schematic rows open in the schematic editor. Dirty schematics prompt
+  Opening a schematic directly attaches the sibling `.kicad_pro` and sibling
+  `.kicad_pcb` (when the board is not dirty); opening a board attaches the
+  sibling project and sibling `.kicad_sch` (when the schematic is not dirty).
+  Two-way cross-probing between schematic components/nets and board
+  footprints/nets runs each frame when the persisted
+  `kaicad.cross_probing` preference is on (default on). Connected schematic rows open in the schematic editor. Dirty schematics prompt
   Save/Discard/Cancel before switching, creating, opening or closing documents,
   closing the project, quitting or closing the window; untitled documents defer
   the pending action until Save As completes. The editor Home action returns
@@ -710,7 +729,9 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   Search bottom pane. The Studio canvas previews pointer drag-to-move of the
   selected active-sheet object with 1.27 mm grid snap (Shift bypasses snap) and
   commits one undoable move on release; Esc cancels and dragging elsewhere pans.
-  The
+  A selected pin drags its parent symbol, and connected drags compute a
+  `DragNetCollisionReport` of net collisions and disconnections for red
+  non-blocking canvas markers. The
   inspector edits Reference/Value/Footprint/custom fields with
   visibility/style/position controls atomically, nudges selected active-sheet
   objects by one grid step, rotates/mirrors components and deletes components
@@ -741,8 +762,8 @@ Dependencies: `core`, `pcb`, `renderer`, `kicad-parser`, `serde_json`, `uuid`,
   `common/eda_base_frame.cpp`. Entries map to shared `schematic_ui` actions,
   menu-only commands, session-local Open Recent and panel toggles with explicit
   support flags so unsupported commands render disabled.
-- `schematic_plot` — renders any loaded schematic sheet to a vector scene and writes SVG, PDF, PostScript or HPGL, or plots all loaded sheets as a bundle into a folder (frame, title block, child sheets, components, sheet graphics, labels, buses, wires, junctions and no-connects; SVG embeds PNG images, PDF/PostScript use a placeholder box, and HPGL omits text styling).
-- `schematic_compare` — compares two `SchematicData` values by symbol reference, changed fields and object counts for the Compare Schematic window.
+- `schematic_plot` — renders any loaded schematic sheet to a vector scene and writes SVG, PDF, PostScript or HPGL, or plots all loaded sheets as a bundle into a folder (frame, title block, child sheets, components, sheet graphics, labels, buses, wires, junctions and no-connects; SVG embeds PNG images, PDF/PostScript use a placeholder box, and HPGL omits text styling). File → Print plots the current sheet to PDF and pipes it to a configured printer command (`KAICAD_PRINT_COMMAND` or `lp` by default).
+- `schematic_compare` — compares two `SchematicData` values by symbol reference, changed fields and object counts for the Compare Schematic window, which also draws the current and compared schematics side by side.
 - `local_history` — lists Git snapshots for the project and reads a snapshot file with `git show` for Compare Schematic with Local History.
 - `footprint_catalog` — resolves project, user global and installed KiCad
   footprint library tables (including included `Table` entries and variable
@@ -804,14 +825,22 @@ Simulation Model dialogs, multi-bend dogleg routing and T-interior reshaping
 columns/grouping, editable pin-conflict overrides, net-class precedence and
 schematic-to-PCB net-class membership transfer, PostScript/HPGL and all-sheet
 bundle plotting, user global symbol-library table editing, and Symbol Editor
-unit/body-style and polyline/arc/style editing (UI-41).
-Footprint/pad/via placement, drag-net collision handling, schematic-to-PCB
-track/clearance rule transfer, class-driven colors/DRC, complete rule-area
-semantics, full graphic tool dialogs, derived symbols and a full library
-manager/editor, general preferences, back annotation and cross-probing remain
-unimplemented. Forward
-annotation (`UpdatePcbFromSchematic`) updates the board through
-`forward_annotation::update_pcb_from_schematic` and `StudioState::update_from_schematic`. The window uses eframe/glow for presentation but the board image
+unit/body-style and polyline/arc/style editing (UI-41); UI-42 adds two-way
+schematic/board cross-probing, sibling project/board loading on direct open,
+derived symbols (`extends`), editable user system symbol-library tables, pin
+drag semantics, non-blocking drag-net collision markers, File → Print and
+side-by-side schematic compare.
+Footprint/pad/via placement, class-driven colors/DRC, complete rule-area
+semantics, full graphic tool dialogs, a full library manager/editor, general
+preferences remain unimplemented. Forward annotation copies project net-class
+limits into board classes and applies project net-class patterns and explicit
+assignments (UI-47); back annotation
+renames schematic net labels from board pad and track/via nets. Forward
+annotation (`UpdatePcbFromSchematic`) opens an options dialog and updates the
+board through `forward_annotation::update_pcb_from_schematic_with_options` and
+`StudioState::update_from_schematic`; back annotation uses
+`back_annotation::apply_back_annotation` and
+`SchematicDocument::back_annotate_from_pcb`. The window uses eframe/glow for presentation but the board image
 itself is still the deterministic CPU rasterizer; no Vulkan code is involved.
 
 ### `kai-cad` — application binary
@@ -887,8 +916,8 @@ flowchart LR
 7. **Cross-probing and rendering.** The software renderer draws PCB data to a
    headless framebuffer, and the Studio GUI presents it in a native window.
    The schematic workspace renders and edits supported `.kicad_sch` content;
-   cross-probing between schematic and PCB and view selection synchronization
-   remain unimplemented.
+   two-way component/footprint and net cross-probing runs when the
+   `kaicad.cross_probing` preference is on.
 
 Forward annotation transfers a derived netlist to a board, but there is no code
 path yet that executes steps 4–7 end to end into routed copper.
@@ -1066,7 +1095,7 @@ semantic zones/arcs/graphics, library tables, typed schematic buses/graphics,
 bus aliases, unfolding and bus-net synthesis, reused-sheet instance loading
 with per-path reference/page tables and opaque preservation, a five-file corpus and a
 19-project template validation pass, CI (including a Markdown link check and
-coverage job), and documentation. The workspace has **819 passing tests**.
+coverage job), and documentation. The workspace has **854 passing tests**.
 
 **Next (Week 16):** foundation release hardening. The planned work is:
 
